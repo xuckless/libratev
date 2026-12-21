@@ -14,9 +14,11 @@
 #include <unistd.h>
 
 static int failures;
+static const char *checking = "nothing yet"; // the last check begun
 
 #define CHECK(name, got, want)                                                                    \
     do {                                                                                          \
+        __atomic_store_n(&checking, name, __ATOMIC_RELAXED);                                      \
         long long g_ = (long long)(got), w_ = (long long)(want);                                  \
         if (g_ != w_) {                                                                           \
             __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);                                   \
@@ -114,6 +116,23 @@ static void until(int64_t d, int32_t *results, int n, int any, void *out, size_t
 
 #ifndef _WIN32
 #include <sys/wait.h>
+// A test that hangs says where and fails, instead of stopping the run for good.
+static void hung(int sig) {
+    const char *name = __atomic_load_n(&checking, __ATOMIC_RELAXED);
+    (void)!write(2, "FAIL hung after: ", 17);
+    (void)!write(2, name, strlen(name));
+    (void)!write(2, "\n", 1);
+    _exit(sig);
+}
+// fork, for a test: the child counts its own failures and has a minute.
+static pid_t fork_test(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        failures = 0;
+        alarm(60);
+    }
+    return child;
+}
 // Whether `child`, a forked test, ran to its end with no failure.
 static void joined(const char *name, pid_t child) {
     int status = 1;
@@ -2104,7 +2123,7 @@ static void broken_pipe(void) {
             fprintf(stderr, "skip %s: this kernel has no RWF_NOSIGNAL\n", rows[i].name);
             continue;
         }
-        pid_t child = fork();
+        pid_t child = fork_test();
         if (child) {
             joined(rows[i].name, child);
             continue;
@@ -2155,7 +2174,7 @@ static void forks(int64_t d) {
     uint64_t lent;
     static uint8_t *inherited; // the child leaks it, by contract: static, so LeakSanitizer still finds it held
     CHECK("fork: the parent's buffer", ratev_buf_alloc(lender, 64, &lent, &inherited), 0);
-    pid_t child = fork();
+    pid_t child = fork_test();
     if (child == 0) {
         struct ratev_done done;
         CHECK("push in the child", ratev_driver_push(d, &nop, NULL, 0), -RATEV_EBADF);
@@ -2419,7 +2438,7 @@ void ratev_test_unchoose(void);
 // with io_uring forced, open gives -ENOSYS; unforced, the driver falls back to epoll, whose
 // eventpoll fd it opens, and runs. In a child, which chooses its backend anew.
 static void probe_falls_back(void) {
-    pid_t child = fork();
+    pid_t child = fork_test();
     if (child == 0) {
         __atomic_store_n(&ratev_test_probe_fails, 1, __ATOMIC_RELAXED);
         setenv("RATEV_BACKEND", "uring", 1);
@@ -2520,7 +2539,7 @@ static void uring_only(void) {
         {"an empty list", "", 1},
     };
     for (size_t i = 0; i < sizeof features / sizeof *features; i++) {
-        pid_t child = fork();
+        pid_t child = fork_test();
         if (child == 0) {
             if (features[i].off) setenv("RATEV_URING_OFF", features[i].off, 1);
             else unsetenv("RATEV_URING_OFF");
@@ -2608,6 +2627,10 @@ static void iocp_only(void) {}
 
 int main(void) {
     t_init();
+#ifndef _WIN32
+    signal(SIGALRM, hung);
+    alarm(300);
+#endif
     CHECK("version", ratev_driver_version(), RATEV_DRIVER_VERSION_MAJOR << 16 | RATEV_DRIVER_VERSION_MINOR);
     CHECK("pipe", t_pipe(pipe_fds), 0);
     iocp_only();

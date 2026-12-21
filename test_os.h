@@ -97,12 +97,14 @@ static inline void t_close(int fd) {
     if (closesocket((SOCKET)fd) != 0) CloseHandle(t_handle(fd));
 }
 
-// Fills a socket's send buffer, so a send on it waits; the socket ends blocking.
+// Fills a socket's send buffer, so a send on it waits; the socket ends blocking. TCP moves bytes on to
+// the peer after a send found no room, which makes some: it is full once 50 ms make none.
 static inline void t_fill(int fd) {
     static char junk[65536];
     u_long on = 1, off = 0;
     ioctlsocket((SOCKET)fd, FIONBIO, &on);
-    while (send((SOCKET)fd, junk, sizeof junk, 0) > 0) {}
+    for (int sent = 1; sent; Sleep(50))
+        for (sent = 0; send((SOCKET)fd, junk, sizeof junk, 0) > 0;) sent = 1;
     ioctlsocket((SOCKET)fd, FIONBIO, &off);
 }
 
@@ -203,7 +205,11 @@ static inline void t_close(int fd) {
 
 static inline void t_fill(int fd) {
     static char junk[65536];
-    while (send(fd, junk, sizeof junk, MSG_DONTWAIT) > 0) {}
+    int flags = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    for (int sent = 1; sent; usleep(50000))
+        for (sent = 0; send(fd, junk, sizeof junk, 0) > 0;) sent = 1;
+    fcntl(fd, F_SETFL, flags);
 }
 
 // Moves fd to the number `want` and gives the fd's number: `want`, or -1.
