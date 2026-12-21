@@ -1,6 +1,6 @@
 """libratev: a formally proven C I/O driver, one ABI over io_uring, epoll, kqueue and IOCP."""
 
-module(name = "libratev", version = "2.6")
+module(name = "libratev", version = "2.7")
 
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "rules_cc", version = "0.2.18")
