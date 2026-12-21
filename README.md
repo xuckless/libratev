@@ -29,7 +29,7 @@ What that costs, and how to take each cost back, is in [docs/NERFS.md](docs/NERF
 
 Frama-C/WP with Alt-Ergo 2.6 only (Z3 proved false goals here: [docs/ISSUES.md](docs/ISSUES.md)), no `admit`, no
 cache: `make prove` proves every goal again on each run. Each proved function's preconditions must pass a vacuity
-probe, and 147 mutants of the code and the contracts must each fail their proof. Function by function, in
+probe, and 151 mutants of the code and the contracts must each fail their proof. Function by function, in
 [docs/DRIVER_PROOFS.md](docs/DRIVER_PROOFS.md#status):
 
 | Part | State |
