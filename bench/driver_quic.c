@@ -1,16 +1,16 @@
-// QUIC-sized datagrams (1200 bytes) through libratio_driver (sys/driver.h, 2.3): one process,
+// QUIC-sized datagrams (1200 bytes) through libratev (ratev.h, 2.3): one process,
 // pinned, sends or receives as fast as it can for SECONDS, and prints its datagrams per second,
 // MB/s and its own CPU ms per MB (getrusage: user and system, the loopback's softirq work charged
 // to it included), over the window from 1 s on. A helper on other CPUs makes or takes the
 // traffic with plain syscalls: `blast` sends GSO bursts, `sink` drains with GRO.
 //
-//   make -C sys && cc -O2 -Isys -o driver_quic bench/driver_quic.c sys/build/libratio_driver.a -lpthread
+//   make && cc -O2 -I. -o driver_quic bench/driver_quic.c build/libratev.a -lpthread
 //   taskset -c 16-27 ./driver_quic sink PORT SECONDS &   taskset -c 2 ./driver_quic send PORT MODE SECONDS
 //   taskset -c 16-27 ./driver_quic blast PORT SECONDS &  taskset -c 2 ./driver_quic recv PORT MODE SECONDS
 //
-// RATIO_BACKEND=uring or epoll picks the driver's backend. bench/quic.sh runs the whole matrix.
+// RATEV_BACKEND=uring or epoll picks the driver's backend. bench/quic.sh runs the whole matrix.
 #define _GNU_SOURCE
-#include "driver.h"
+#include "ratev.h"
 
 #include <netinet/in.h>
 #include <netinet/udp.h>
@@ -54,50 +54,50 @@ static double cpu(void) {
     return (double)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
 }
 
-static struct ratio_addr loopback(uint16_t port) {
-    struct ratio_addr a = {.family = RATIO_AF_INET, .port = port};
+static struct ratev_addr loopback(uint16_t port) {
+    struct ratev_addr a = {.family = RATEV_AF_INET, .port = port};
     memcpy(a.bytes, (uint8_t[]){127, 0, 0, 1}, 4);
     return a;
 }
 
 static int bound(uint16_t port) {
-    struct ratio_addr at = loopback(port);
-    int fd = ratio_bind_datagram(&at, sizeof at);
+    struct ratev_addr at = loopback(port);
+    int fd = ratev_bind_datagram(&at, sizeof at);
     if (fd < 0) {
         fprintf(stderr, "bind %u: %d\n", port, fd);
         exit(1);
     }
-    ratio_set_option(fd, RATIO_OPT_RCVBUF, 8 << 20);
-    ratio_set_option(fd, RATIO_OPT_SNDBUF, 8 << 20);
+    ratev_set_option(fd, RATEV_OPT_RCVBUF, 8 << 20);
+    ratev_set_option(fd, RATEV_OPT_SNDBUF, 8 << 20);
     return fd;
 }
 
 // The measured side: keeps the mode's ops in flight on a driver for `seconds`.
 static int measure(int sends, uint16_t port, int m, double seconds) {
     int fd = bound(sends ? port + 1 : port);
-    if (!sends && MODES[m].gro && ratio_set_option(fd, RATIO_OPT_GRO, 1) < 0) return fprintf(stderr, "no GRO\n"), 1;
-    int64_t d = ratio_driver_open(256);
-    static uint8_t data[BURST * DATAGRAM + sizeof(struct ratio_dgram)], out[ROOM];
+    if (!sends && MODES[m].gro && ratev_set_option(fd, RATEV_OPT_GRO, 1) < 0) return fprintf(stderr, "no GRO\n"), 1;
+    int64_t d = ratev_driver_open(256);
+    static uint8_t data[BURST * DATAGRAM + sizeof(struct ratev_dgram)], out[ROOM];
     size_t payload = (size_t)MODES[m].segments * DATAGRAM;
-    struct ratio_dgram meta = {.peer = loopback(port), .segment = MODES[m].segments > 1 ? DATAGRAM : 0}, got;
+    struct ratev_dgram meta = {.peer = loopback(port), .segment = MODES[m].segments > 1 ? DATAGRAM : 0}, got;
     memcpy(data + payload, &meta, sizeof meta);
-    struct ratio_op op = {.fd = fd, .opcode = sends ? RATIO_SENDMSG : RATIO_RECVMSG, .len = MODES[m].gro ? ROOM : 2048};
+    struct ratev_op op = {.fd = fd, .opcode = sends ? RATEV_SENDMSG : RATEV_RECVMSG, .len = MODES[m].gro ? ROOM : 2048};
     for (int u = 1; u <= MODES[m].depth; u++) {
         op.user = (uint64_t)u;
-        ratio_driver_push(d, &op, data, payload + sizeof meta);
+        ratev_driver_push(d, &op, data, payload + sizeof meta);
     }
     double start = now(), from = 0, cpu_from = 0;
     uint64_t datagrams = 0, bytes = 0;
-    struct ratio_done done[64];
+    struct ratev_done done[64];
     for (;;) {
         // Bounded, so the window ends when the helper's traffic does.
-        ratio_driver_wait_min(d, 1, 0, 100000000);
-        int n = ratio_driver_reap(d, done, 64);
+        ratev_driver_wait_min(d, 1, 0, 100000000);
+        int n = ratev_driver_reap(d, done, 64);
         double t = now();
         if (!from && t - start >= 1.0) from = t, cpu_from = cpu(), datagrams = bytes = 0;
         if (t - start >= seconds) break;
         for (int i = 0; i < n; i++) {
-            int r = ratio_driver_take_msg(d, done[i].user, out, sizeof out, &got, sizeof got);
+            int r = ratev_driver_take_msg(d, done[i].user, out, sizeof out, &got, sizeof got);
             if (done[i].result > 0) {
                 uint32_t segment = sends ? (uint32_t)DATAGRAM : got.segment ? got.segment : (uint32_t)done[i].result;
                 datagrams += ((uint64_t)done[i].result + segment - 1) / segment;
@@ -105,7 +105,7 @@ static int measure(int sends, uint16_t port, int m, double seconds) {
             }
             (void)r;
             op.user = done[i].user;
-            ratio_driver_push(d, &op, data, payload + sizeof meta);
+            ratev_driver_push(d, &op, data, payload + sizeof meta);
         }
     }
     double span = now() - from, used = cpu() - cpu_from, mb = (double)bytes / 1e6;
@@ -151,9 +151,9 @@ int main(int argc, char **argv) {
     uint16_t port = (uint16_t)atoi(argv[2]);
     int blasts = !strcmp(argv[1], "blast");
     helper_fd = bound(blasts ? port + 1 : port);
-    struct ratio_addr to = loopback(port);
-    if (blasts) ratio_connect_datagram(helper_fd, &to, sizeof to);
-    else ratio_set_option(helper_fd, RATIO_OPT_GRO, 1);
+    struct ratev_addr to = loopback(port);
+    if (blasts) ratev_connect_datagram(helper_fd, &to, sizeof to);
+    else ratev_set_option(helper_fd, RATEV_OPT_GRO, 1);
     helper_until = now() + atof(argv[3]);
     pthread_t t[2];
     for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, blasts ? blast : sink, NULL);

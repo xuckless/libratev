@@ -2,41 +2,41 @@
 // with generations and owner threads, the fd bitmap, the held table keyed by the low 32
 // bits of a user, the size-class buffers, push's checks and take. common.c defines them;
 // each backend (uring.c, kqueue.c) supplies the hooks at the bottom and its own wait and
-// reap. Not part of the ABI: bindings see only driver.h.
+// reap. Not part of the ABI: bindings see only ratev.h.
 
-#ifndef RATIO_COMMON_H
-#define RATIO_COMMON_H
+#ifndef RATEV_COMMON_H
+#define RATEV_COMMON_H
 
-#include "driver.h"
+#include "ratev.h"
 
 // Where an op's bytes go, by opcode.
 enum data {
     NO_DATA,   // none
     IN_LEN,    // input bytes
-    IN_PEER,   // input: exactly a ratio_addr, held as the OS's sockaddr, whose length the OS
+    IN_PEER,   // input: exactly a ratev_addr, held as the OS's sockaddr, whose length the OS
                // takes apart from the buffer (CONNECT)
-    IN_MSG,    // input: the payload, then a ratio_addr; held as a head, then the payload (SENDTO)
+    IN_MSG,    // input: the payload, then a ratev_addr; held as a head, then the payload (SENDTO)
     OUT_MSG,   // output: a head, then a buffer of op->len bytes (RECVFROM)
-    IN_META,   // input: the payload, then a ratio_dgram; held as a struct mhead, then the payload (SENDMSG)
+    IN_META,   // input: the payload, then a ratev_dgram; held as a struct mhead, then the payload (SENDMSG)
     OUT_META,  // output: a struct mhead, then a buffer of op->len bytes (RECVMSG)
     IN_TIME,   // exactly 16 input bytes: int64_t seconds, nanoseconds (TIMEOUT)
     OUT_LEN,   // output: a buffer of op->len bytes
-    IN_PATH,   // input: a path ending in its only NUL, and op->len its RATIO_O_* flags (OPENAT)
-    OUT_STAT,  // output: STAT_ROOM bytes, for the OS's own stat; reaped as a struct ratio_stat (STATX)
+    IN_PATH,   // input: a path ending in its only NUL, and op->len its RATEV_O_* flags (OPENAT)
+    OUT_STAT,  // output: STAT_ROOM bytes, for the OS's own stat; reaped as a struct ratev_stat (STATX)
     KEY,       // op->addr is a user value (CANCEL's target)
 };
 
 // What the contract says of each opcode, whatever the backend: where its bytes go, whether
-// it closes op->fd, how many bytes take_msg reports of it (a ratio_msg: the flags, RECVFROM's
-// sender too; a ratio_dgram; 0: none), and how many bytes of head its held data begins with,
-// before the payload. A new opcode is one row here, one in driver.h and one in each backend's
+// it closes op->fd, how many bytes take_msg reports of it (a ratev_msg: the flags, RECVFROM's
+// sender too; a ratev_dgram; 0: none), and how many bytes of head its held data begins with,
+// before the payload. A new opcode is one row here, one in ratev.h and one in each backend's
 // own table.
 extern const struct opcode {
     enum data data;
     int closes;
     uint32_t reports;
     uint32_t head;
-} OPCODES[RATIO_OPCODES];
+} OPCODES[RATEV_OPCODES];
 
 // The user value the driver keeps for its own wake. reap never returns it, and push
 // refuses it.
@@ -49,7 +49,7 @@ extern const struct opcode {
 // User 0 tagged: push refuses tagged users, and user 0 holds no data, so no op of a
 // binding's has it in the kernel and no held slot is its.
 #define CUT_USER DATA_TAG
-#define TAGGED(user) ((uint32_t)(user) >= DATA_TAG && (uint32_t)(user) < DATA_TAG + RATIO_MAX_HELD)
+#define TAGGED(user) ((uint32_t)(user) >= DATA_TAG && (uint32_t)(user) < DATA_TAG + RATEV_MAX_HELD)
 
 // The start of the held bytes of an op with a peer (SENDTO, RECVFROM), before its payload:
 // the peer as the OS's sockaddr, and room for the backend's own records of the call, which
@@ -60,7 +60,7 @@ struct head {
     int32_t addr_len;               // its length; RECVFROM: the room, then the sender's
     _Alignas(16) uint8_t os[112];   // uring, kqueue: a msghdr and an iovec; iocp: unused
 };
-_Static_assert(sizeof(struct head) == RATIO_MAX_DATA - RATIO_MAX_DATAGRAM, "a head is what a datagram op gives up");
+_Static_assert(sizeof(struct head) == RATEV_MAX_DATA - RATEV_MAX_DATAGRAM, "a head is what a datagram op gives up");
 
 // The held head of SENDMSG and RECVMSG: a head, and the control messages (cmsgs) that carry a
 // datagram's metadata, in the OS's layout. SENDMSG's are built at push (to_control); a RECVMSG's
@@ -72,24 +72,24 @@ struct mhead {
     uint32_t control_len;
     _Alignas(16) uint8_t control[CONTROL];
 };
-_Static_assert(sizeof(struct mhead) == RATIO_MAX_DATA - RATIO_MAX_DATAGRAM_MSG, "an mhead is what SENDMSG gives up");
+_Static_assert(sizeof(struct mhead) == RATEV_MAX_DATA - RATEV_MAX_DATAGRAM_MSG, "an mhead is what SENDMSG gives up");
 
 // SENDMSG's metadata as the OS's control messages, in `control` (CONTROL bytes) with their length
-// in *len, for `payload` bytes: 0, -RATIO_EOPNOTSUPP (what the OS can't send: GSO, a TOS or a
-// source), -RATIO_EINVAL (a segment above 65535, a source of another family than INET or INET6).
+// in *len, for `payload` bytes: 0, -RATEV_EOPNOTSUPP (what the OS can't send: GSO, a TOS or a
+// source), -RATEV_EINVAL (a segment above 65535, a source of another family than INET or INET6).
 // And back: a RECVMSG's control messages of `len` bytes into `dgram`'s segment, tos, local and
 // ifindex. socket.c, for every backend.
 /*@ requires \valid_read(dgram) && \valid(control + (0 .. CONTROL - 1)) && \valid(len);
     requires \separated(control + (0 .. CONTROL - 1), len);
     assigns control[0 .. CONTROL - 1], *len;
-    ensures \result == 0 || \result == -RATIO_EOPNOTSUPP || \result == -RATIO_EINVAL;
+    ensures \result == 0 || \result == -RATEV_EOPNOTSUPP || \result == -RATEV_EINVAL;
     ensures \result == 0 ==> *len <= CONTROL;
 */
-int to_control(const struct ratio_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len);
+int to_control(const struct ratev_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len);
 /*@ requires \valid_read(control + (0 .. CONTROL - 1)) && \valid(dgram);
     assigns *dgram;
 */
-void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram);
+void from_control(const uint8_t *control, uint32_t len, struct ratev_dgram *dgram);
 
 // The longest Unix socket path the OS takes, with no NUL: sockaddr_un's sun_path (socket.c
 // checks it).
@@ -99,39 +99,39 @@ void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgra
 #define UNIX_PATH 108u
 #endif
 
-// `ratio` as the OS's sockaddr in `addr` (128 bytes) with its length in *len: 0;
-// -RATIO_EAFNOSUPPORT for a family that is no RATIO_AF_*, or NONE; -RATIO_EINVAL for a Unix
+// `ratev` as the OS's sockaddr in `addr` (128 bytes) with its length in *len: 0;
+// -RATEV_EAFNOSUPPORT for a family that is no RATEV_AF_*, or NONE; -RATEV_EINVAL for a Unix
 // path longer than UNIX_PATH. And back, for a sockaddr of `len` bytes, into a whole struct
-// ratio_addr. socket.c, for every backend.
-/*@ requires \valid_read(ratio);
+// ratev_addr. socket.c, for every backend.
+/*@ requires \valid_read(ratev);
     requires \valid((uint8_t *)addr + (0 .. 127)) && \valid(len);
     requires \separated((uint8_t *)addr + (0 .. 127), len);
     assigns ((uint8_t *)addr)[0 .. 127], *len;
-    ensures \result == 0 || \result == -RATIO_EAFNOSUPPORT || \result == -RATIO_EINVAL;
-    ensures \result == -RATIO_EAFNOSUPPORT <==> \old(ratio->family) == RATIO_AF_NONE || \old(ratio->family) > RATIO_AF_UNIX;
-    ensures \result == -RATIO_EINVAL <==> \old(ratio->family) == RATIO_AF_UNIX && \old(ratio->len) > UNIX_PATH;
+    ensures \result == 0 || \result == -RATEV_EAFNOSUPPORT || \result == -RATEV_EINVAL;
+    ensures \result == -RATEV_EAFNOSUPPORT <==> \old(ratev->family) == RATEV_AF_NONE || \old(ratev->family) > RATEV_AF_UNIX;
+    ensures \result == -RATEV_EINVAL <==> \old(ratev->family) == RATEV_AF_UNIX && \old(ratev->len) > UNIX_PATH;
     ensures \result == 0 ==> 0 < *len <= 128;
 */
-int to_sockaddr(const struct ratio_addr *ratio, void *addr, int32_t *len);
-/*@ requires \valid_read((uint8_t *)addr + (0 .. 127)) && \valid(ratio);
-    assigns *ratio;
-    ensures ratio->family <= RATIO_AF_UNIX && ratio->len <= UNIX_PATH;
+int to_sockaddr(const struct ratev_addr *ratev, void *addr, int32_t *len);
+/*@ requires \valid_read((uint8_t *)addr + (0 .. 127)) && \valid(ratev);
+    assigns *ratev;
+    ensures ratev->family <= RATEV_AF_UNIX && ratev->len <= UNIX_PATH;
 */
-void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio);
+void from_sockaddr(const void *addr, int32_t len, struct ratev_addr *ratev);
 
 // STATX's held room: the OS's stat (Linux's struct statx, 256 bytes) goes there, and its struct
-// ratio_stat over its start once reaped.
+// ratev_stat over its start once reaped.
 #define STAT_ROOM 256u
 
 // The file ops on POSIX, for the readiness backends (epoll, kqueue), blocking: OPENAT of the path
-// in `bytes` with RATIO_O_* `flags` and the mode in `offset`, FSYNC of fd with `flags`, STATX of fd
-// into `bytes` (STAT_ROOM), FTRUNCATE of fd to `offset`. Their result. And the RATIO_O_* flags
+// in `bytes` with RATEV_O_* `flags` and the mode in `offset`, FSYNC of fd with `flags`, STATX of fd
+// into `bytes` (STAT_ROOM), FTRUNCATE of fd to `offset`. Their result. And the RATEV_O_* flags
 // push let through, as open(2)'s (close-on-exec), for io_uring's OPENAT too. posix.c.
 int32_t file_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_t offset);
 int open_flags(uint64_t flags);
 
 // Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
-// RATIO_MAX_DATA. take keeps up to SPARE_BYTES of them per driver, and up to SPARES of each
+// RATEV_MAX_DATA. take keeps up to SPARE_BYTES of them per driver, and up to SPARES of each
 // class, for push to reuse, which saves a malloc and a free per op. Only ops already reaped
 // give theirs back.
 #define MIN_SHIFT 6
@@ -159,7 +159,7 @@ struct held {
     uint32_t lent;  // the bytes are lent buffer `lent - 1` (push_buf), or 0: the driver's own
     uint32_t class; // the driver's own: their pool class
     uint32_t opcode;
-    uint32_t flags; // RATIO_MSG_* of an op that reports them, from reaped
+    uint32_t flags; // RATEV_MSG_* of an op that reports them, from reaped
     // [uring] a SEND_ZC's notifications still to come: +1 for each CQE with IORING_CQE_F_MORE,
     // -1 for each notification, whichever comes first, so the bytes are freed only at 0.
     int32_t notifs;
@@ -186,7 +186,7 @@ struct lent {
 #define LENT_SERIALS ((UINT64_C(1) << 34) - 1)
 
 // The part of every backend's driver that common.c keeps. Each backend's
-// `struct ratio_driver` begins with it, so a pointer to one is a pointer to the other.
+// `struct ratev_driver` begins with it, so a pointer to one is a pointer to the other.
 struct shared {
     int fds[2]; // the driver's own fds, in the bitmap; a backend with one gives it twice
     struct held *held;
@@ -253,11 +253,11 @@ struct shared {
     predicate held_val(struct held h, integer i, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
         h.bytes != \null ==>
             (uint32_t)h.user == i &&
-            h.opcode < RATIO_OPCODES &&
+            h.opcode < RATEV_OPCODES &&
             (h.phase == IN_OS || h.phase == NOTIFYING || h.phase == FREED) &&
-            h.len <= RATIO_MAX_DATA &&
+            h.len <= RATEV_MAX_DATA &&
             h.msg == OPCODES[h.opcode].head &&
-            h.len + h.msg <= RATIO_MAX_DATA &&
+            h.len + h.msg <= RATEV_MAX_DATA &&
             h.lent <= lc &&
             (h.lent != 0 ==> h.msg == 0) &&
             (h.lent == 0 ==> block(h.bytes, h.class) && held_size(h) <= \block_length(h.bytes) &&
@@ -270,7 +270,7 @@ struct shared {
         (l.phase == UNLENT || l.phase == LENT || l.phase == HELD) &&
         (l.phase == UNLENT ==> l.next == LENT_NONE || l.next < lc) &&
         (l.phase != UNLENT ==>
-            1 <= l.serial <= LENT_SERIALS && l.size <= RATIO_MAX_DATA && block(l.bytes, l.class) &&
+            1 <= l.serial <= LENT_SERIALS && l.size <= RATEV_MAX_DATA && block(l.bytes, l.class) &&
             l.size <= \block_length(l.bytes) && buf_in(l.bytes, l.size, d, hb, hc, lb, lc) &&
             buf_in(l.bytes, \block_length(l.bytes), d, hb, hc, lb, lc));
 
@@ -283,7 +283,7 @@ struct shared {
     // SHARED_OK's part with no quantifier.
     predicate shape(struct shared *d) =
         \valid(d) &&
-        d->held_cap <= 2 * RATIO_MAX_HELD && d->lent_cap <= RATIO_MAX_HELD &&
+        d->held_cap <= 2 * RATEV_MAX_HELD && d->lent_cap <= RATEV_MAX_HELD &&
         \valid(d->held + (0 .. d->held_cap - 1)) && \valid(d->lent + (0 .. d->lent_cap - 1)) &&
         \separated(d, d->held + (0 .. d->held_cap - 1), d->lent + (0 .. d->lent_cap - 1)) &&
         \base_addr(d) != \base_addr(d->held) && \base_addr(d) != \base_addr(d->lent) &&
@@ -322,7 +322,7 @@ void unlock_table(void);
 int any_driver_fd(int fd);
 
 // Under `table_lock`: marks an fd the backend keeps for the whole process, not one driver's
-// (IOCP's shared completion port and AFD device), so CLOSE and ratio_close refuse it for
+// (IOCP's shared completion port and AFD device), so CLOSE and ratev_close refuse it for
 // good. At most two.
 void keep_driver_fd(int fd);
 
@@ -337,7 +337,7 @@ struct shared *owned(int64_t handle);
 struct held *held_of(struct shared *d, uint64_t user);
 
 // Records that the completion of the op with data under `user` was reaped with `result`
-// and, for an op that reports them, `flags` (RATIO_MSG_TRUNC),
+// and, for an op that reports them, `flags` (RATEV_MSG_TRUNC),
 // so take may free its bytes. Backends call it only for that op's own completion. Gives
 // its held slot, or NULL if none holds `user`.
 /*@ requires SHARED_OK(d);
@@ -345,11 +345,11 @@ struct held *held_of(struct shared *d, uint64_t user);
     ensures SHARED_OK(d);
     ensures holds(d, user) ? \result == &d->held[(uint32_t)user] : \result == \null;
     ensures holds(d, user) ==> \result->phase == FREED && \result->result == result;
-    ensures holds(d, user) ==> \result->flags == flags || \result->flags == (flags | RATIO_MSG_COPIED);
+    ensures holds(d, user) ==> \result->flags == flags || \result->flags == (flags | RATEV_MSG_COPIED);
 */
 struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t flags);
 
-// The native error `e` (errno), as -RATIO_E* (posix.c).
+// The native error `e` (errno), as -RATEV_E* (posix.c).
 int error_of(int e);
 
 // ---- Each backend defines these. -------------------------------------------------------
@@ -357,22 +357,22 @@ int error_of(int e);
 // Whether the OS's sockets are ready to use: [iocp] Winsock started; elsewhere always.
 int sockets_ready(void);
 // Whether the backend's SEND_ZC always copies (kqueue, iocp: it is SEND), so reaped flags
-// every one RATIO_MSG_COPIED. [uring]: 0; reap flags those it sent again as a SEND.
+// every one RATEV_MSG_COPIED. [uring]: 0; reap flags those it sent again as a SEND.
 extern const int ZC_COPIES;
 
 // Under `table_lock`: a new driver for at least `entries` queued ops with its fds in
-// fds[], zeroed but for its own fields, or NULL with -RATIO_E* in *err.
+// fds[], zeroed but for its own fields, or NULL with -RATEV_E* in *err.
 struct shared *backend_open(uint32_t entries, int *err);
 // Under `table_lock`: closes the driver's fds and frees it. common.c has already freed the
 // spare buffers and the held table, not the held bytes (CONTRACT.md §11).
 void backend_close(struct shared *d);
-// Under `table_lock`: ends the owner's current or next wait. 0 or -RATIO_E*.
+// Under `table_lock`: ends the owner's current or next wait. 0 or -RATEV_E*.
 int backend_notify(struct shared *d);
-// Whether `op`, checked by push, fits: 0, -RATIO_EBUSY (queue full) or -RATIO_ENOMEM.
+// Whether `op`, checked by push, fits: 0, -RATEV_EBUSY (queue full) or -RATEV_ENOMEM.
 // Changes nothing a binding can see.
-int backend_room(struct shared *d, const struct ratio_op *op);
+int backend_room(struct shared *d, const struct ratev_op *op);
 // Queues `op`, which push has checked and backend_room made room for. `held` is its slot,
 // with the bytes, or NULL for an op without data.
-void backend_queue(struct shared *d, const struct ratio_op *op, struct held *held);
+void backend_queue(struct shared *d, const struct ratev_op *op, struct held *held);
 
 #endif

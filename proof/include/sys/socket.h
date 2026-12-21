@@ -3,8 +3,8 @@
 // (16 bytes, data at +16): a bound proved over the first would not hold for the second. So the
 // layout, CMSG_FIRSTHDR and __cmsg_nxthdr's body are glibc 2.43's (bits/socket.h, x86-64),
 // copied, so the walk WP proves is the one the driver runs.
-#ifndef RATIO_PROOF_SOCKET_H
-#define RATIO_PROOF_SOCKET_H
+#ifndef RATEV_PROOF_SOCKET_H
+#define RATEV_PROOF_SOCKET_H
 #define cmsghdr fc_cmsghdr
 #define msghdr fc_msghdr
 #include_next <sys/socket.h>

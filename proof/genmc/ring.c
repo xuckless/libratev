@@ -52,8 +52,8 @@ static void reap_to(int want) {
     int got = 0;
     for (int k = 1; k <= OPS; k++) got += taken[k];
     for (int tries = 0; tries < OPS && got < want; tries++) {
-        struct ratio_done done[OPS];
-        int n = ratio_driver_reap(h, done, OPS);
+        struct ratev_done done[OPS];
+        int n = ratev_driver_reap(h, done, OPS);
         assert(n >= 0);
         for (int i = 0; i < n; i++) {
             assert(done[i].user >= 1 && done[i].user <= OPS && !taken[done[i].user]++);
@@ -65,24 +65,24 @@ static void reap_to(int want) {
 }
 
 static void push_nop(uint64_t user) {
-    struct ratio_op nop = {.opcode = RATIO_NOP, .fd = -1, .user = user};
-    __VERIFIER_assume(ratio_driver_push(h, &nop, NULL, 0) == 0);
+    struct ratev_op nop = {.opcode = RATEV_NOP, .fd = -1, .user = user};
+    __VERIFIER_assume(ratev_driver_push(h, &nop, NULL, 0) == 0);
 }
 
 int main(void) {
-    h = ratio_driver_open(ENTRIES);
+    h = ratev_driver_open(ENTRIES);
     assert(h >= 0);
     pthread_t thread;
     pthread_create(&thread, NULL, kernel, NULL);
     push_nop(1);
     push_nop(2);
-    assert(ratio_driver_wait(h, 0) >= 0);
+    assert(ratev_driver_wait(h, 0) >= 0);
     reap_to(2);
     // The third reuses the first's SQE, and its CQE goes where the first's was.
     push_nop(3);
-    assert(ratio_driver_wait(h, 0) >= 0);
+    assert(ratev_driver_wait(h, 0) >= 0);
     reap_to(3);
     pthread_join(thread, NULL);
-    assert(ratio_driver_close(h) == 0);
+    assert(ratev_driver_close(h) == 0);
     return 0;
 }

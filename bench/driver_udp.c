@@ -1,9 +1,9 @@
-// Datagrams on a connected UDP socket through libratio_driver (sys/driver.h): RECVFROM, which
+// Datagrams on a connected UDP socket through libratev (ratev.h): RECVFROM, which
 // copies and converts a sender the socket already knows, against RECV_DGRAM, which asks for
 // none (THROUGHPUT_NERFS.md #20, #21). The receiver is one thread; the sender, another
 // process, sends from PORT+1 to PORT on 127.0.0.1 with plain send(2).
 //
-//   make -C sys && cc -O2 -Isys -o driver_udp bench/driver_udp.c sys/build/libratio_driver.a -lpthread
+//   make && cc -O2 -I. -o driver_udp bench/driver_udp.c build/libratev.a -lpthread
 //   taskset -c 2 ./driver_udp recv PORT MODE FILE &   # MODE: f (RECVFROM) or d (RECV_DGRAM)
 //   taskset -c 16-27 ./driver_udp send PORT SIZE SECONDS FILE
 //
@@ -11,7 +11,7 @@
 // does, and counts the bytes from 1.0 s to 3.5 s after the first datagram, then writes
 // "throughput MODE SIZE MB/s" to FILE. The sender prints FILE when it is done, so a harness
 // that reads the load's output reads the receiver's rate.
-#include "driver.h"
+#include "ratev.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -33,17 +33,17 @@ static double now(void) {
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
-static struct ratio_addr loopback(uint16_t port) {
-    struct ratio_addr a = {.family = RATIO_AF_INET, .port = port};
+static struct ratev_addr loopback(uint16_t port) {
+    struct ratev_addr a = {.family = RATEV_AF_INET, .port = port};
     memcpy(a.bytes, (uint8_t[]){127, 0, 0, 1}, 4);
     return a;
 }
 
 // One end: bound to `port`, connected to `peer`.
 static int end(uint16_t port, uint16_t peer) {
-    struct ratio_addr at = loopback(port), to = loopback(peer);
-    int fd = ratio_bind_datagram(&at, sizeof at);
-    if (fd < 0 || ratio_connect_datagram(fd, &to, sizeof to) < 0) {
+    struct ratev_addr at = loopback(port), to = loopback(peer);
+    int fd = ratev_bind_datagram(&at, sizeof at);
+    if (fd < 0 || ratev_connect_datagram(fd, &to, sizeof to) < 0) {
         fprintf(stderr, "socket on %u: %d\n", port, fd);
         exit(1);
     }
@@ -52,33 +52,33 @@ static int end(uint16_t port, uint16_t peer) {
 
 static int receive(uint16_t port, uint32_t opcode, const char *file) {
     int fd = end(port, port + 1);
-    int64_t d = ratio_driver_open(256);
+    int64_t d = ratev_driver_open(256);
     static uint8_t buf[ROOM];
-    struct ratio_msg msg;
+    struct ratev_msg msg;
     for (uint64_t u = 1; u <= DEPTH; u++) {
-        struct ratio_op op = {.user = u, .len = ROOM, .fd = fd, .opcode = opcode};
-        ratio_driver_push(d, &op, NULL, 0);
+        struct ratev_op op = {.user = u, .len = ROOM, .fd = fd, .opcode = opcode};
+        ratev_driver_push(d, &op, NULL, 0);
     }
     double first = 0, from = 0;
     uint64_t bytes = 0;
-    struct ratio_done done[DEPTH];
+    struct ratev_done done[DEPTH];
     for (;;) {
-        ratio_driver_wait(d, 1);
-        int n = ratio_driver_reap(d, done, DEPTH);
+        ratev_driver_wait(d, 1);
+        int n = ratev_driver_reap(d, done, DEPTH);
         for (int i = 0; i < n; i++) {
-            ratio_driver_take_msg(d, done[i].user, buf, ROOM, &msg, sizeof msg);
+            ratev_driver_take_msg(d, done[i].user, buf, ROOM, &msg, sizeof msg);
             double t = now();
             if (!first) first = t;
             if (t - first >= 1.0 && !from) from = t;
             if (from && done[i].result > 0) bytes += (uint64_t)done[i].result;
             if (from && t - first >= 3.5) {
                 FILE *f = fopen(file, "w");
-                fprintf(f, "throughput %s 0 %.1f\n", opcode == RATIO_RECVFROM ? "recvfrom" : "recv_dgram", (double)bytes / (t - from) / 1e6);
+                fprintf(f, "throughput %s 0 %.1f\n", opcode == RATEV_RECVFROM ? "recvfrom" : "recv_dgram", (double)bytes / (t - from) / 1e6);
                 fclose(f);
                 return 0;
             }
-            struct ratio_op op = {.user = done[i].user, .len = ROOM, .fd = fd, .opcode = opcode};
-            ratio_driver_push(d, &op, NULL, 0);
+            struct ratev_op op = {.user = done[i].user, .len = ROOM, .fd = fd, .opcode = opcode};
+            ratev_driver_push(d, &op, NULL, 0);
         }
     }
 }
@@ -97,7 +97,7 @@ static void *sender(void *unused) {
 
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "recv"))
-        return receive((uint16_t)atoi(argv[2]), argv[3][0] == 'd' ? RATIO_RECV_DGRAM : RATIO_RECVFROM, argv[4]);
+        return receive((uint16_t)atoi(argv[2]), argv[3][0] == 'd' ? RATEV_RECV_DGRAM : RATEV_RECVFROM, argv[4]);
     if (argc != 6 || strcmp(argv[1], "send")) {
         fprintf(stderr, "usage: driver_udp recv PORT f|d FILE, or send PORT SIZE SECONDS FILE\n");
         return 2;

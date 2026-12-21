@@ -6,7 +6,7 @@
 #include "harness.h"
 #include "common.c"
 
-struct ratio_driver {
+struct ratev_driver {
     struct shared shared; // first, as in every backend
     uint64_t wakes;       // the eventfd's counter
 };
@@ -16,8 +16,8 @@ const int ZC_COPIES = 0;
 struct shared *backend_open(uint32_t entries, int *err) {
     (void)entries;
     (void)err;
-    struct ratio_driver *d = malloc(sizeof *d);
-    *d = (struct ratio_driver){.shared.fds = {10, 10}};
+    struct ratev_driver *d = malloc(sizeof *d);
+    *d = (struct ratev_driver){.shared.fds = {10, 10}};
     return &d->shared;
 }
 
@@ -26,12 +26,12 @@ void backend_close(struct shared *d) {
 }
 
 int backend_notify(struct shared *d) {
-    __atomic_add_fetch(&((struct ratio_driver *)d)->wakes, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&((struct ratev_driver *)d)->wakes, 1, __ATOMIC_SEQ_CST);
     return 0;
 }
 
 // Ops and waits: no harness here pushes or waits.
-int backend_room(struct shared *d, const struct ratio_op *op) UNREACHED
-void backend_queue(struct shared *d, const struct ratio_op *op, struct held *held) UNREACHED
-int ratio_driver_wait(int64_t h, uint32_t m) UNREACHED
-int ratio_driver_reap(int64_t h, struct ratio_done *o, size_t c) UNREACHED
+int backend_room(struct shared *d, const struct ratev_op *op) UNREACHED
+void backend_queue(struct shared *d, const struct ratev_op *op, struct held *held) UNREACHED
+int ratev_driver_wait(int64_t h, uint32_t m) UNREACHED
+int ratev_driver_reap(int64_t h, struct ratev_done *o, size_t c) UNREACHED

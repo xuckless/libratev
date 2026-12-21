@@ -3,7 +3,7 @@ load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
-# libratio_driver: the OS driver as a standalone C library, with no Rattle in it.
+# libratev: the OS driver as a standalone C library, with no Rattle in it.
 # The only C in ratio, and the only code that makes syscalls. CONTRACT.md specifies it.
 # The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and FreeBSD, iocp.c on
 # Windows (a mingw-w64 toolchain: iocp.c uses GNU C builtins). common.c and socket.c are
@@ -19,7 +19,7 @@ cc_library(
         },
         no_match_error = "no ratio driver backend for this OS yet (sys/CONTRACT.md, \"Writing a backend\")",
     ),
-    hdrs = ["driver.h"],
+    hdrs = ["ratev.h"],
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
     linkopts = ["-pthread"] + select({
         "@platforms//os:windows": ["-lws2_32", "-lntdll"],
@@ -28,16 +28,16 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
-# The library as files to ship: bazel build //sys:ratio_driver //sys:ratio_driver_shared
-# gives bazel-bin/sys/libratio_driver.a and libratio_driver.so.
+# The library as files to ship: bazel build //sys:ratev_driver //sys:ratev_driver_shared
+# gives bazel-bin/sys/libratev.a and libratev.so.
 cc_static_library(
-    name = "ratio_driver",
+    name = "ratev_driver",
     deps = [":driver"],
 )
 
 cc_shared_library(
-    name = "ratio_driver_shared",
-    shared_lib_name = "libratio_driver.so",
+    name = "ratev_driver_shared",
+    shared_lib_name = "libratev.so",
     deps = [":driver"],
 )
 

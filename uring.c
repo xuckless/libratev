@@ -1,18 +1,18 @@
-// io_uring backend of the ratio driver ABI (driver.h), on raw syscalls. common.c keeps
+// io_uring backend of the libratev ABI (ratev.h), on raw syscalls. common.c keeps
 // the handles, held data and push's checks; this file is the ring.
 
 #define _GNU_SOURCE
 // Linux has two backends behind one ABI: epoll.c picks one at the first open, and calls
-// this file's hooks, its wait and its reap by these names (common.h's and driver.h's
+// this file's hooks, its wait and its reap by these names (common.h's and ratev.h's
 // declarations of them included).
 #define backend_open uring_open
 #define backend_close uring_close
 #define backend_notify uring_notify
 #define backend_room uring_room
 #define backend_queue uring_queue
-#define ratio_driver_wait uring_wait
-#define ratio_driver_wait_min uring_wait_min
-#define ratio_driver_reap uring_reap
+#define ratev_driver_wait uring_wait
+#define ratev_driver_wait_min uring_wait_min
+#define ratev_driver_reap uring_reap
 #include "common.h"
 
 #include <errno.h>
@@ -28,48 +28,48 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-// ratio opcode -> io_uring opcode, its per-op flags, its ioprio flags, and whether
+// libratev opcode -> io_uring opcode, its per-op flags, its ioprio flags, and whether
 // op->offset is a file position; where its bytes go is common.c's OPCODES. Every other SQE
 // field is 0 or the driver's own: axiom: no integer from the caller becomes an address,
 // so `off` (ACCEPT's and SEND's addr2) passes only for READ, WRITE and FTRUNCATE (its length).
-// A new opcode is one row here, one in common.c and one in driver.h.
+// A new opcode is one row here, one in common.c and one in ratev.h.
 static const struct {
     uint8_t op;
     uint32_t op_flags;
     uint16_t ioprio;
     int position;
-} OPS[RATIO_OPCODES] = {
-    [RATIO_NOP] = {IORING_OP_NOP, 0, 0, 0},
-    [RATIO_READ] = {IORING_OP_READ, 0, 0, 1},
-    [RATIO_WRITE] = {IORING_OP_WRITE, 0, 0, 1},
-    [RATIO_ACCEPT] = {IORING_OP_ACCEPT, SOCK_CLOEXEC, IORING_ACCEPT_DONTWAIT, 0},
-    [RATIO_CONNECT] = {IORING_OP_CONNECT, 0, 0, 0},
-    [RATIO_RECV] = {IORING_OP_RECV, 0, 0, 0},
-    [RATIO_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL, 0, 0},
-    [RATIO_CLOSE] = {IORING_OP_CLOSE, 0, 0, 0},
-    [RATIO_TIMEOUT] = {IORING_OP_TIMEOUT, 0, 0, 0},
-    [RATIO_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0, 0, 0},
+} OPS[RATEV_OPCODES] = {
+    [RATEV_NOP] = {IORING_OP_NOP, 0, 0, 0},
+    [RATEV_READ] = {IORING_OP_READ, 0, 0, 1},
+    [RATEV_WRITE] = {IORING_OP_WRITE, 0, 0, 1},
+    [RATEV_ACCEPT] = {IORING_OP_ACCEPT, SOCK_CLOEXEC, IORING_ACCEPT_DONTWAIT, 0},
+    [RATEV_CONNECT] = {IORING_OP_CONNECT, 0, 0, 0},
+    [RATEV_RECV] = {IORING_OP_RECV, 0, 0, 0},
+    [RATEV_SEND] = {IORING_OP_SEND, MSG_NOSIGNAL, 0, 0},
+    [RATEV_CLOSE] = {IORING_OP_CLOSE, 0, 0, 0},
+    [RATEV_TIMEOUT] = {IORING_OP_TIMEOUT, 0, 0, 0},
+    [RATEV_CANCEL] = {IORING_OP_ASYNC_CANCEL, 0, 0, 0},
     // ACCEPT never waits; READABLE waits instead. ACCEPT's own wait is exclusive, and a
     // connection that lands while one is being cancelled wakes only that one (ISSUES.md, kernel 1).
-    [RATIO_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0, 0},
-    [RATIO_SENDTO] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
-    [RATIO_RECVFROM] = {IORING_OP_RECVMSG, 0, 0, 0},
+    [RATEV_READABLE] = {IORING_OP_POLL_ADD, POLLIN, 0, 0},
+    [RATEV_SENDTO] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
+    [RATEV_RECVFROM] = {IORING_OP_RECVMSG, 0, 0, 0},
     // Two CQEs: the result (IORING_CQE_F_MORE if a notification follows), then the
     // notification (IORING_CQE_F_NOTIF) once the kernel is done with the buffer.
-    [RATIO_SEND_ZC] = {IORING_OP_SEND_ZC, MSG_NOSIGNAL, 0, 0},
+    [RATEV_SEND_ZC] = {IORING_OP_SEND_ZC, MSG_NOSIGNAL, 0, 0},
     // MSG_TRUNC: the result is the datagram's whole length, which reap cuts and flags. On a
     // TCP socket it would drop the bytes it counts (tcp(7)), so RECV_DGRAM is for datagrams.
-    [RATIO_RECV_DGRAM] = {IORING_OP_RECV, MSG_TRUNC, 0, 0},
+    [RATEV_RECV_DGRAM] = {IORING_OP_RECV, MSG_TRUNC, 0, 0},
     // A msghdr with control messages: UDP_SEGMENT, IP_TOS, IP_PKTINFO out; UDP_GRO, the TOS and
     // the packet info back in.
-    [RATIO_SENDMSG] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
-    [RATIO_RECVMSG] = {IORING_OP_RECVMSG, 0, 0, 0},
+    [RATEV_SENDMSG] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
+    [RATEV_RECVMSG] = {IORING_OP_RECVMSG, 0, 0, 0},
     // Files (2.5): the kernel runs the blocking ones in its own workers. STATX of the fd itself:
-    // an empty path, and the room as its buffer, which reap turns into a ratio_stat.
-    [RATIO_OPENAT] = {IORING_OP_OPENAT, 0, 0, 0},
-    [RATIO_FSYNC] = {IORING_OP_FSYNC, 0, 0, 0},
-    [RATIO_STATX] = {IORING_OP_STATX, AT_EMPTY_PATH, 0, 0},
-    [RATIO_FTRUNCATE] = {IORING_OP_FTRUNCATE, 0, 0, 1}, // 6.9
+    // an empty path, and the room as its buffer, which reap turns into a ratev_stat.
+    [RATEV_OPENAT] = {IORING_OP_OPENAT, 0, 0, 0},
+    [RATEV_FSYNC] = {IORING_OP_FSYNC, 0, 0, 0},
+    [RATEV_STATX] = {IORING_OP_STATX, AT_EMPTY_PATH, 0, 0},
+    [RATEV_FTRUNCATE] = {IORING_OP_FTRUNCATE, 0, 0, 1}, // 6.9
 };
 _Static_assert(sizeof(struct statx) <= STAT_ROOM, "STATX's room holds a statx");
 
@@ -90,7 +90,7 @@ static const uint32_t SETUP_FLAGS[] = {
 };
 
 // The io_uring features the driver takes where the kernel has them, each with its own fallback
-// and none visible through the ABI. RATIO_URING_OFF, a comma-separated list of their names,
+// and none visible through the ABI. RATEV_URING_OFF, a comma-separated list of their names,
 // turns any off, to measure it (docs/IO_URING.md has each one's numbers, and the features
 // measured and left out). A new feature is a row here and a bit in `features`.
 enum feature { MSG_RING, FEATURES };
@@ -112,7 +112,7 @@ const int ZC_COPIES = 0;
 // The driver's own fds, in shared.fds: the ring and the notify eventfd.
 enum { RING, EVENT };
 
-struct ratio_driver {
+struct ratev_driver {
     struct shared shared;
     uint32_t features; // 1 << enum feature, for each in use
     uint8_t wake;   // enum wake, atomic
@@ -152,25 +152,25 @@ static int sys_enter(int fd, uint32_t submit, uint32_t min_complete, uint32_t fl
     return n < 0 ? -errno : (int)n;
 }
 
-#ifdef RATIO_TEST_HOOKS
+#ifdef RATEV_TEST_HOOKS
 // Test builds only (sys/Makefile's driver_test): 1 makes drivers opened after it act as on a
 // kernel without min_wait_usec.
-int ratio_test_no_min_wait = 0;
-#define NO_MIN_WAIT() __atomic_load_n(&ratio_test_no_min_wait, __ATOMIC_RELAXED)
+int ratev_test_no_min_wait = 0;
+#define NO_MIN_WAIT() __atomic_load_n(&ratev_test_no_min_wait, __ATOMIC_RELAXED)
 // And 1 makes the opcode probe at open find one missing, as on a kernel older than 6.10.
-int ratio_test_probe_fails = 0;
-#define PROBE_FAILS() __atomic_load_n(&ratio_test_probe_fails, __ATOMIC_RELAXED)
+int ratev_test_probe_fails = 0;
+#define PROBE_FAILS() __atomic_load_n(&ratev_test_probe_fails, __ATOMIC_RELAXED)
 #else
 #define NO_MIN_WAIT() 0
 #define PROBE_FAILS() 0
 #endif
 // The features a driver of the calling thread's took (1 << enum feature each), or -EBADF.
-#ifdef RATIO_TEST_HOOKS
-int64_t ratio_test_uring_features(int64_t handle);
+#ifdef RATEV_TEST_HOOKS
+int64_t ratev_test_uring_features(int64_t handle);
 #endif
 // Unmaps and closes what open made.
 void backend_close(struct shared *shared) {
-    struct ratio_driver *d = (struct ratio_driver *)shared;
+    struct ratev_driver *d = (struct ratev_driver *)shared;
     if (d->sqes && d->sqes != MAP_FAILED) munmap(d->sqes, d->sqes_size);
     if (d->ring && d->ring != MAP_FAILED) munmap(d->ring, d->ring_size);
     if (d->shared.fds[EVENT] >= 0) close(d->shared.fds[EVENT]);
@@ -179,7 +179,7 @@ void backend_close(struct shared *shared) {
 }
 
 struct shared *backend_open(uint32_t entries, int *err) {
-    const char *off = getenv("RATIO_URING_OFF");
+    const char *off = getenv("RATEV_URING_OFF");
     uint32_t on = (1u << FEATURES) - 1;
     for (uint32_t f = 0; off && f < FEATURES; f++) {
         size_t n = strlen(FEATURE_NAMES[f]);
@@ -187,8 +187,8 @@ struct shared *backend_open(uint32_t entries, int *err) {
             if ((at == off || at[-1] == ',') && (at[n] == ',' || !at[n])) on &= ~(1u << f);
     }
     struct io_uring_params params;
-    int fd = -RATIO_EINVAL;
-    for (size_t i = 0; i < sizeof SETUP_FLAGS / sizeof *SETUP_FLAGS && fd == -RATIO_EINVAL; i++) {
+    int fd = -RATEV_EINVAL;
+    for (size_t i = 0; i < sizeof SETUP_FLAGS / sizeof *SETUP_FLAGS && fd == -RATEV_EINVAL; i++) {
         memset(&params, 0, sizeof params);
         params.flags = SETUP_FLAGS[i];
         // Two at least, so a CLOSE (two SQEs) fits; 0 stays 0, which the kernel refuses.
@@ -204,16 +204,16 @@ struct shared *backend_open(uint32_t entries, int *err) {
     _Alignas(8) uint8_t probed[sizeof(struct io_uring_probe) + 256 * sizeof(struct io_uring_probe_op)] = {0};
     struct io_uring_probe *probe = (struct io_uring_probe *)probed;
     int has = !PROBE_FAILS() && syscall(__NR_io_uring_register, fd, IORING_REGISTER_PROBE, probe, 256) >= 0 && (params.features & IORING_FEAT_RECVSEND_BUNDLE);
-    for (size_t k = 0; k < RATIO_OPCODES && has; k++) has = OPS[k].op <= probe->last_op && (probe->ops[OPS[k].op].flags & IO_URING_OP_SUPPORTED);
+    for (size_t k = 0; k < RATEV_OPCODES && has; k++) has = OPS[k].op <= probe->last_op && (probe->ops[OPS[k].op].flags & IO_URING_OP_SUPPORTED);
     if (!has || !(params.features & IORING_FEAT_SINGLE_MMAP)) {
         close(fd);
-        *err = -RATIO_ENOSYS;
+        *err = -RATEV_ENOSYS;
         return NULL;
     }
-    struct ratio_driver *d = calloc(1, sizeof *d);
+    struct ratev_driver *d = calloc(1, sizeof *d);
     if (!d) {
         close(fd);
-        *err = -RATIO_ENOMEM;
+        *err = -RATEV_ENOMEM;
         return NULL;
     }
     d->shared.fds[RING] = fd;
@@ -249,15 +249,15 @@ struct shared *backend_open(uint32_t entries, int *err) {
     return &d->shared;
 }
 
-#ifdef RATIO_TEST_HOOKS
-int64_t ratio_test_uring_features(int64_t handle) {
-    struct ratio_driver *d = (struct ratio_driver *)owned(handle);
-    return d ? (int64_t)d->features : -RATIO_EBADF;
+#ifdef RATEV_TEST_HOOKS
+int64_t ratev_test_uring_features(int64_t handle) {
+    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
+    return d ? (int64_t)d->features : -RATEV_EBADF;
 }
 #endif
 
 int backend_notify(struct shared *shared) {
-    struct ratio_driver *d = (struct ratio_driver *)shared;
+    struct ratev_driver *d = (struct ratev_driver *)shared;
     // MSG_RING: a CQE of user NOTIFY_USER and result 0, which the eventfd's READ never gives,
     // unless one is posted and not reaped yet. A kernel that refuses it gets the eventfd from
     // then on, whose READ every wait keeps armed.
@@ -277,12 +277,12 @@ int backend_notify(struct shared *shared) {
 }
 
 // How many SQEs are free.
-static uint32_t free_sqes(struct ratio_driver *d) {
+static uint32_t free_sqes(struct ratev_driver *d) {
     return d->sq_entries - (d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE));
 }
 
 // Takes the next SQE, or NULL if the queue is full.
-static struct io_uring_sqe *next_sqe(struct ratio_driver *d) {
+static struct io_uring_sqe *next_sqe(struct ratev_driver *d) {
     if (!free_sqes(d)) return NULL;
     struct io_uring_sqe *sqe = &d->sqes[d->sq_local_tail & d->sq_mask];
     memset(sqe, 0, sizeof *sqe);
@@ -290,12 +290,12 @@ static struct io_uring_sqe *next_sqe(struct ratio_driver *d) {
 }
 
 // A CLOSE takes two SQEs: the cancel that cuts its fd's ops off, then the close.
-int backend_room(struct shared *d, const struct ratio_op *op) {
-    return free_sqes((struct ratio_driver *)d) > (uint32_t)OPCODES[op->opcode].closes ? 0 : -RATIO_EBUSY;
+int backend_room(struct shared *d, const struct ratev_op *op) {
+    return free_sqes((struct ratev_driver *)d) > (uint32_t)OPCODES[op->opcode].closes ? 0 : -RATEV_EBUSY;
 }
 
-void backend_queue(struct shared *shared, const struct ratio_op *op, struct held *held) {
-    struct ratio_driver *d = (struct ratio_driver *)shared;
+void backend_queue(struct shared *shared, const struct ratev_op *op, struct held *held) {
+    struct ratev_driver *d = (struct ratev_driver *)shared;
     struct io_uring_sqe *sqe = next_sqe(d);
     // A CLOSE first cancels every op of this ring on its fd's file, as kqueue and IOCP cut
     // them off (CONTRACT.md §10). Hard-linked, so the close runs after it whatever it finds
@@ -322,7 +322,7 @@ void backend_queue(struct shared *shared, const struct ratio_op *op, struct held
     uint32_t len = held ? (uint32_t)held->len : 0, target = (uint32_t)op->addr;
     switch (OPCODES[op->opcode].data) {
     case NO_DATA:
-        if (op->opcode == RATIO_FSYNC && (op->len & RATIO_FSYNC_DATA)) sqe->fsync_flags = IORING_FSYNC_DATASYNC;
+        if (op->opcode == RATEV_FSYNC && (op->len & RATEV_FSYNC_DATA)) sqe->fsync_flags = IORING_FSYNC_DATASYNC;
         break;
     case IN_PATH:
         sqe->fd = AT_FDCWD;
@@ -362,7 +362,7 @@ void backend_queue(struct shared *shared, const struct ratio_op *op, struct held
 // Hands the kernel everything it hasn't consumed, so ops left by an enter that failed go
 // too, and waits for `min_complete` completions, or for one past `min_usec`, or for `max_ns`.
 // Without the kernel's min_wait_usec, one completion ends it. With neither time, a plain enter.
-static int submit(struct ratio_driver *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+static int submit(struct ratev_driver *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
     uint32_t pending = d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE);
     __atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELEASE);
     if (min_usec && !d->min_wait && min_complete > 1) min_complete = 1;
@@ -380,13 +380,13 @@ static int submit(struct ratio_driver *d, uint32_t min_complete, uint32_t min_us
     return n == -ETIME ? 0 : n;
 }
 
-int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
-    return ratio_driver_wait_min(handle, min_complete, 0, -1);
+int ratev_driver_wait(int64_t handle, uint32_t min_complete) {
+    return ratev_driver_wait_min(handle, min_complete, 0, -1);
 }
 
-int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
-    struct ratio_driver *d = (struct ratio_driver *)owned(handle);
-    if (!d) return -RATIO_EBADF;
+int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
+    if (!d) return -RATEV_EBADF;
     // A wait without the notify read armed can't be woken: a full queue goes in first
     // to make room for it.
     int first = !d->notify_armed && !next_sqe(d) ? submit(d, 0, 0, -1) : 0;
@@ -411,7 +411,7 @@ int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
 
 // Queues SEND_ZC `held` of `user` again as a plain SEND, making room by submitting if the
 // queue is full. Whether it went: if not, its -ENOMEM is the completion.
-static int resend(struct ratio_driver *d, uint64_t user, struct held *held) {
+static int resend(struct ratev_driver *d, uint64_t user, struct held *held) {
     if (!free_sqes(d)) submit(d, 0, 0, -1);
     struct io_uring_sqe *sqe = next_sqe(d);
     if (!sqe) return 0;
@@ -422,13 +422,13 @@ static int resend(struct ratio_driver *d, uint64_t user, struct held *held) {
     sqe->len = (uint32_t)held->len;
     sqe->user_data = user | DATA_TAG;
     d->sq_local_tail++;
-    held->flags |= RATIO_MSG_COPIED;
+    held->flags |= RATEV_MSG_COPIED;
     return 1;
 }
 
-int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
-    struct ratio_driver *d = (struct ratio_driver *)owned(handle);
-    if (!d) return -RATIO_EBADF;
+int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
+    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
+    if (!d) return -RATEV_EBADF;
     uint32_t head = *d->cq_head;
     uint32_t tail = __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE);
     size_t n = 0;
@@ -459,33 +459,33 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
         if (held && (cqe->flags & IORING_CQE_F_MORE)) held->notifs++;
         // A SEND_ZC that couldn't pin its pages (RLIMIT_MEMLOCK) goes again as a SEND from the
         // same bytes, once: its completion is that SEND's, flagged as copied.
-        if (held && held->opcode == RATIO_SEND_ZC && result == -RATIO_ENOMEM && !(held->flags & RATIO_MSG_COPIED) && resend(d, user, held)) continue;
-        if (held && held->opcode == RATIO_SEND_ZC) flags = held->flags & RATIO_MSG_COPIED;
+        if (held && held->opcode == RATEV_SEND_ZC && result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED) && resend(d, user, held)) continue;
+        if (held && held->opcode == RATEV_SEND_ZC) flags = held->flags & RATEV_MSG_COPIED;
         // A RECVFROM's or RECVMSG's sender and truncation, and a RECVMSG's control messages, from
         // the msghdr the kernel wrote back.
-        if (held && (held->opcode == RATIO_RECVFROM || held->opcode == RATIO_RECVMSG)) {
+        if (held && (held->opcode == RATEV_RECVFROM || held->opcode == RATEV_RECVMSG)) {
             struct head *h = (struct head *)held->bytes;
             struct msg *m = (struct msg *)h->os;
             h->addr_len = (int32_t)m->hdr.msg_namelen;
-            flags = m->hdr.msg_flags & MSG_TRUNC ? RATIO_MSG_TRUNC : 0;
-            if (held->opcode == RATIO_RECVMSG) ((struct mhead *)held->bytes)->control_len = (uint32_t)m->hdr.msg_controllen;
+            flags = m->hdr.msg_flags & MSG_TRUNC ? RATEV_MSG_TRUNC : 0;
+            if (held->opcode == RATEV_RECVMSG) ((struct mhead *)held->bytes)->control_len = (uint32_t)m->hdr.msg_controllen;
         }
         // MSG_TRUNC made a RECV_DGRAM's result the datagram's whole length: cut to the buffer,
         // and flagged.
-        if (held && held->opcode == RATIO_RECV_DGRAM && result > (int64_t)held->len) {
-            flags = RATIO_MSG_TRUNC;
+        if (held && held->opcode == RATEV_RECV_DGRAM && result > (int64_t)held->len) {
+            flags = RATEV_MSG_TRUNC;
             result = (int32_t)held->len;
         }
-        // A STATX's statx, as the ratio_stat that take copies out.
-        if (held && held->opcode == RATIO_STATX && result >= 0) {
+        // A STATX's statx, as the ratev_stat that take copies out.
+        if (held && held->opcode == RATEV_STATX && result >= 0) {
             struct statx sx;
             memcpy(&sx, held->bytes, sizeof sx);
-            memcpy(held->bytes, &(struct ratio_stat){sx.stx_size}, sizeof(struct ratio_stat));
-            result = sizeof(struct ratio_stat);
+            memcpy(held->bytes, &(struct ratev_stat){sx.stx_size}, sizeof(struct ratev_stat));
+            result = sizeof(struct ratev_stat);
         }
         if (held) reaped(&d->shared, user, result, flags);
         if (held && held->notifs > 0) held->phase = NOTIFYING;
-        out[n++] = (struct ratio_done){.user = user, .result = result, .flags = cqe->flags};
+        out[n++] = (struct ratev_done){.user = user, .result = result, .flags = cqe->flags};
     }
     __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);
     return (int)n;

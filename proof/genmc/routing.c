@@ -58,7 +58,7 @@ static void *route(void *arg) {
         struct io *io = completions[i], *orphans = NULL;
         // iocp.c: __atomic_add_fetch(&routing, 1, __ATOMIC_SEQ_CST);
         __atomic_add_fetch(&routing, 1, __ATOMIC_SEQ_CST);
-        // iocp.c: struct ratio_driver *d = __atomic_load_n(&ports[io->index], __ATOMIC_SEQ_CST);
+        // iocp.c: struct ratev_driver *d = __atomic_load_n(&ports[io->index], __ATOMIC_SEQ_CST);
         struct driver *d = __atomic_load_n(&ports[io->index], __ATOMIC_SEQ_CST);
         // iocp.c: if (d && d->serial != io->serial) d = NULL;
         if (d && d->serial != io->serial) d = NULL;

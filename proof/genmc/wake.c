@@ -18,20 +18,20 @@ static int64_t h;
 
 static void *notifier(void *arg) {
     (void)arg;
-    for (int k = 0; k < 3; k++) assert(ratio_driver_notify(h) == 0);
+    for (int k = 0; k < 3; k++) assert(ratev_driver_notify(h) == 0);
     return NULL;
 }
 
 int main(void) {
-    h = ratio_driver_open(ENTRIES);
+    h = ratev_driver_open(ENTRIES);
     assert(h >= 0);
     pthread_t thread;
     pthread_create(&thread, NULL, notifier, NULL);
-    struct ratio_done done[CQES];
-    assert(ratio_driver_reap(h, done, CQES) == 0);
+    struct ratev_done done[CQES];
+    assert(ratev_driver_reap(h, done, CQES) == 0);
     pthread_join(thread, NULL);
     ending = 1;
-    assert(ratio_driver_wait(h, 1) >= 0);
-    assert(ratio_driver_close(h) == 0);
+    assert(ratev_driver_wait(h, 1) >= 0);
+    assert(ratev_driver_close(h) == 0);
     return 0;
 }

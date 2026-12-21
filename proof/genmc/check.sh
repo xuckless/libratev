@@ -20,7 +20,7 @@ failed=0
 # "timeout" or "broken" (it didn't compile or run), its output in $work/out.
 check() {
     out=$work/out
-    (cd "$2" && timeout "$TIMEOUT" "$GENMC" --rc11 --disable-estimation --disable-function-inliner -- -std=c11 -DRATIO_TEST_HOOKS -I"$3" -include cas.h "$1.c") >"$out" 2>&1
+    (cd "$2" && timeout "$TIMEOUT" "$GENMC" --rc11 --disable-estimation --disable-function-inliner -- -std=c11 -DRATEV_TEST_HOOKS -I"$3" -include cas.h "$1.c") >"$out" 2>&1
     status=$?
     if [ $status -eq 124 ]; then echo timeout
     elif grep -q '^No errors were detected' "$out"; then echo ok
@@ -66,7 +66,7 @@ mutant returns common.c 's/r, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;/
 mutant returns common.c 's/__atomic_exchange_n(&table\[d->slot\].returns, then, __ATOMIC_ACQUIRE)/__atomic_exchange_n(\&table[d->slot].returns, then, __ATOMIC_RELAXED)/' "owner's exchange relaxed"
 mutant returns common.c 's/if (r->next == CLOSED) {/if (0) {/' "give-back ignores CLOSED"
 mutant returns common.c 's/free_returns(d, CLOSED);/free_returns(d, NULL);/' "close leaves the stack open"
-mutant notify common.c '/^int ratio_driver_notify/,/^}/{/lock_table();/d;}' "notify without the table lock"
+mutant notify common.c '/^int ratev_driver_notify/,/^}/{/lock_table();/d;}' "notify without the table lock"
 mutant notify common.c 's/d \&\& table\[slot\].generation == generation ? backend_notify/d ? backend_notify/' "notify skips the generation"
 mutant notify memory_backend.h 's/wakes, 1, __ATOMIC_SEQ_CST/wakes, 1, __ATOMIC_RELAXED/' "the model's wake relaxed (OS side)"
 mutant ring uring.c 's/__atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELEASE)/__atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELAXED)/' "sq_tail store relaxed"

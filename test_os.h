@@ -3,8 +3,8 @@
 // where an fd is a HANDLE or SOCKET value (CONTRACT.md, "IOCP"): pipes are overlapped named
 // pipes, socket pairs loopback TCP, and reads and writes never block.
 
-#ifndef RATIO_TEST_OS_H
-#define RATIO_TEST_OS_H
+#ifndef RATEV_TEST_OS_H
+#define RATEV_TEST_OS_H
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -47,7 +47,7 @@ static inline int t_open(int fd) {
 static inline int t_pipe(int fds[2]) {
     static LONG count;
     char name[64];
-    snprintf(name, sizeof name, "\\\\.\\pipe\\ratio-test-%lu-%ld", GetCurrentProcessId(), InterlockedIncrement(&count));
+    snprintf(name, sizeof name, "\\\\.\\pipe\\ratev-test-%lu-%ld", GetCurrentProcessId(), InterlockedIncrement(&count));
     HANDLE r = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, NULL);
     if (r == INVALID_HANDLE_VALUE) return -1;
@@ -129,7 +129,7 @@ static inline int t_nonblock(int fd) {
 static inline void t_path(char *out, size_t n, const char *tag) {
     char dir[MAX_PATH];
     DWORD len = GetTempPathA(sizeof dir, dir);
-    snprintf(out, n, "%.*sratio-%lu-%s", (int)(len < sizeof dir ? len : 0), dir, GetCurrentProcessId(), tag);
+    snprintf(out, n, "%.*sratev-%lu-%s", (int)(len < sizeof dir ? len : 0), dir, GetCurrentProcessId(), tag);
 }
 
 static inline void t_unlink(const char *path) {
@@ -212,7 +212,7 @@ static inline int t_null(void) {
 }
 
 static inline void t_path(char *out, size_t n, const char *tag) {
-    snprintf(out, n, "/tmp/ratio-%ld-%s", (long)getpid(), tag);
+    snprintf(out, n, "/tmp/ratev-%ld-%s", (long)getpid(), tag);
 }
 
 static inline void t_unlink(const char *path) {

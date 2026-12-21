@@ -1,7 +1,7 @@
 // Frama-C/WP and Eva only: Frama-C's sched.h, and glibc's CPU affinity it lacks
-// (bits/cpu-set.h and sched.h of glibc 2.43), for ratio_pin_thread.
-#ifndef RATIO_PROOF_SCHED_H
-#define RATIO_PROOF_SCHED_H
+// (bits/cpu-set.h and sched.h of glibc 2.43), for ratev_pin_thread.
+#ifndef RATEV_PROOF_SCHED_H
+#define RATEV_PROOF_SCHED_H
 #include_next <sched.h>
 #include <string.h>
 

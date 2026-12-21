@@ -1,6 +1,6 @@
-# libratio_driver without Bazel or Rattle: GNU make and a C11 compiler.
+# libratev without Bazel or Rattle: GNU make and a C11 compiler.
 #
-#   make                  build/libratio_driver.a and build/libratio_driver.so (.dll on Windows)
+#   make                  build/libratev.a and build/libratev.so (.dll on Windows)
 #   make test             build and run driver_test
 #   make fuzz             build driver_fuzz (clang) and run it for FUZZ_TIME seconds
 #   make prove            check common.c's and socket.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
@@ -13,7 +13,7 @@
 #
 # Sanitizers: make test OUT=build/san CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
 # Or with no make at all, on Linux:
-#   cc -std=c11 -O2 -fPIC -c uring.c common.c socket.c posix.c version.c && ar rcs libratio_driver.a *.o
+#   cc -std=c11 -O2 -fPIC -c uring.c common.c socket.c posix.c version.c && ar rcs libratev.a *.o
 #
 # The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and the BSDs, iocp.c on
 # Windows (MSYS2's CLANG64 or MINGW64: clang or gcc with mingw-w64). common.c and socket.c
@@ -49,28 +49,28 @@ PIC := $(if $(WINDOWS),,-fPIC)
 SO := $(if $(WINDOWS),dll,so)
 LIBS := $(if $(WINDOWS),-lws2_32 -lntdll)
 
-all: $(OUT)/libratio_driver.a $(OUT)/libratio_driver.$(SO)
+all: $(OUT)/libratev.a $(OUT)/libratev.$(SO)
 
-$(OUT)/%.o: %.c driver.h common.h | $(OUT)
+$(OUT)/%.o: %.c ratev.h common.h | $(OUT)
 	$(CC) $(WARN) $(CFLAGS) $(PIC) -c $< -o $@
 
-$(OUT)/libratio_driver.a: $(OBJS)
+$(OUT)/libratev.a: $(OBJS)
 	$(AR) rcs $@ $^
 
-$(OUT)/libratio_driver.$(SO): $(OBJS)
+$(OUT)/libratev.$(SO): $(OBJS)
 	$(CC) $(CFLAGS) -shared -pthread $^ $(LIBS) -o $@
 
-# From the sources, with the test-only hooks (RATIO_TEST_HOOKS: iocp.c's fault injection).
-$(OUT)/driver_test: driver_test.c test_os.h $(SRCS) driver.h common.h | $(OUT)
-	$(CC) $(WARN) $(CFLAGS) -DRATIO_TEST_HOOKS -pthread driver_test.c $(SRCS) $(LIBS) -o $@
+# From the sources, with the test-only hooks (RATEV_TEST_HOOKS: iocp.c's fault injection).
+$(OUT)/driver_test: driver_test.c test_os.h $(SRCS) ratev.h common.h | $(OUT)
+	$(CC) $(WARN) $(CFLAGS) -DRATEV_TEST_HOOKS -pthread driver_test.c $(SRCS) $(LIBS) -o $@
 
 # Twice: with the io_uring features the kernel has, and with all off, so each fallback runs too.
 test: $(OUT)/driver_test
 	$(OUT)/driver_test
-	RATIO_URING_OFF=msg_ring $(OUT)/driver_test
+	RATEV_URING_OFF=msg_ring $(OUT)/driver_test
 
 # libFuzzer needs clang. Leak checks are off: close leaks in-flight ops' data by design.
-$(OUT)/driver_fuzz: driver_fuzz.c test_os.h $(FUZZ_MAIN) $(SRCS) driver.h common.h | $(OUT)
+$(OUT)/driver_fuzz: driver_fuzz.c test_os.h $(FUZZ_MAIN) $(SRCS) ratev.h common.h | $(OUT)
 	$(FUZZ_CC) -std=c11 -g -O1 -fsanitize=$(FUZZ_SAN) -fno-sanitize-recover=all -pthread \
 		driver_fuzz.c $(FUZZ_MAIN) $(SRCS) $(LIBS) -o $@
 
@@ -84,15 +84,15 @@ fuzz: $(OUT)/driver_fuzz
 # remembered. PROVE_FCT is each function whose contract WP checks; the rest of common.c is
 # trusted (docs/DRIVER_PROOFS.md names each part and why).
 PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
-	release reaped ratio_driver_notify ratio_buf_bytes ratio_driver_take ratio_driver_take_msg take_held pooled unpool \
-	unlend ratio_buf_free lend lend_out ratio_driver_take_buf ratio_driver_take_buf_msg free_returns shut destroy ratio_driver_close \
+	release reaped ratev_driver_notify ratev_buf_bytes ratev_driver_take ratev_driver_take_msg take_held pooled unpool \
+	unlend ratev_buf_free lend lend_out ratev_driver_take_buf ratev_driver_take_buf_msg free_returns shut destroy ratev_driver_close \
 	check_opcode check_user check_len check_path check_flags push hold
 # These move structs in and out of bytes, which WP's Typed model refuses: they are proved in its
 # Bytes model, on the same contracts.
 PROVE_BYTES_FCT := check_addr fill write_msg
 # These have goals Alt-Ergo proves only split, one per path and conjunct (-wp-split).
-PROVE_SPLIT_FCT := enqueue free_lent ratio_buf_alloc take_buf_held drain_closed
-# socket.c's moves between ratio_addr and ratio_dgram and the OS's sockaddrs and control messages,
+PROVE_SPLIT_FCT := enqueue free_lent ratev_buf_alloc take_buf_held drain_closed
+# socket.c's moves between ratev_addr and ratev_dgram and the OS's sockaddrs and control messages,
 # in the Bytes model, over glibc's layouts (proof/include); __cmsg_nxthdr is glibc's, copied there.
 PROVE_SOCKET_FCT := to_sockaddr from_sockaddr add_control to_control from_control __cmsg_nxthdr
 comma := ,

@@ -52,18 +52,18 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | Function | State | Why |
 |---|---|---|
 | `class_of`, `any_driver_fd`, `keep_driver_fd`, `mark_driver_fds`, `self`, `owned`, `driver_fd`, `held_of`, `lent_of`, `release`, `reaped`, `arrived` | proved (Typed) | Stage 0. |
-| `ratio_driver_notify`, `ratio_buf_bytes`, `ratio_driver_take`, `ratio_driver_take_msg`, `take_held` | proved (Typed) | Stages 0 and 2. |
+| `ratev_driver_notify`, `ratev_buf_bytes`, `ratev_driver_take`, `ratev_driver_take_msg`, `take_held` | proved (Typed) | Stages 0 and 2. |
 | `check_opcode`, `check_user`, `check_len`, `check_path`, `check_flags`, `push`, `hold` | proved (Typed) | Stage 1. |
 | `check_addr`, `fill`, `write_msg` | proved (Bytes) | Stages 1 and 2: they move structs in and out of bytes. |
 | `enqueue` | proved (split) | Stage 1. |
-| `pooled`, `unpool`, `lend`, `lend_out`, `unlend`, `ratio_buf_free`, `ratio_driver_take_buf`, `ratio_driver_take_buf_msg`, `free_returns`, `shut`, `destroy`, `ratio_driver_close` | proved (Typed) | Stages 2 and 3. |
-| `free_lent`, `ratio_buf_alloc`, `take_buf_held`, `drain_closed` | proved (split) | Stage 3. |
+| `pooled`, `unpool`, `lend`, `lend_out`, `unlend`, `ratev_buf_free`, `ratev_driver_take_buf`, `ratev_driver_take_buf_msg`, `free_returns`, `shut`, `destroy`, `ratev_driver_close` | proved (Typed) | Stages 2 and 3. |
+| `free_lent`, `ratev_buf_alloc`, `take_buf_held`, `drain_closed` | proved (split) | Stage 3. |
 | `held_slot`, `lent_room` | trusted, Eva | They grow a table with `realloc`, which WP doesn't follow. |
 | `take_returns` | trusted, Eva | Its drain is `free_returns`', proved; what keeps every other driver's invariant is a frame Alt-Ergo couldn't follow in time. Other threads' pushes are GenMC's (`returns.c`). |
-| `ratio_buf_return` | Eva, GenMC | Another thread's push onto a driver's return stack: a compare-and-swap loop, which WP's sequential model can't follow. |
-| `ratio_driver_open` | Eva | Its table stores were never put under contract: the proved functions assume what open sets up (`table_ok`). |
-| `ratio_driver_push`, `ratio_driver_push_buf` | Eva | `owned`, then `push`: both proved, the wrappers not. |
-| `push_now`, `ratio_driver_drain` | Eva | Drain loops over waits and reaps of the backend, which have no contract. |
+| `ratev_buf_return` | Eva, GenMC | Another thread's push onto a driver's return stack: a compare-and-swap loop, which WP's sequential model can't follow. |
+| `ratev_driver_open` | Eva | Its table stores were never put under contract: the proved functions assume what open sets up (`table_ok`). |
+| `ratev_driver_push`, `ratev_driver_push_buf` | Eva | `owned`, then `push`: both proved, the wrappers not. |
+| `push_now`, `ratev_driver_drain` | Eva | Drain loops over waits and reaps of the backend, which have no contract. |
 | `lock_table`, `unlock_table` | Eva | A pthread mutex (an SRW lock on Windows): threads are TSan's, GenMC's and the tests'. |
 
 ### socket.c
@@ -73,23 +73,23 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | `to_sockaddr`, `from_sockaddr`, `add_control`, `to_control`, `from_control` | proved (Bytes) | Stage 4, the Linux build with glibc. |
 | `to_control`, `from_control` under `_WIN32` | none | Windows' two stubs: no control messages. |
 | `__cmsg_nxthdr` (glibc's, in `sys/proof/include`) | proved (Bytes) | Stage 4, with two trusted facts of arithmetic. |
-| `sockets_ready`, `open_socket`, `addr_in`, `kept`, `listen_on`, `ratio_listen`, `ratio_listen_shared`, `ratio_socket`, `ratio_bind_datagram`, `ratio_connect_datagram`, `ratio_local_addr`, `ratio_tcp_listen`, `ratio_tcp_socket`, `ratio_local_port`, `ratio_set_option`, `ratio_pin_thread` | Eva | Blocking calls to the OS, which hand it what the proved functions build; Frama-C's libc specifies the calls. |
-| `ratio_pin_thread` on other OSes, `sockets_ready` under `_WIN32` | none | Not the Linux build. |
+| `sockets_ready`, `open_socket`, `addr_in`, `kept`, `listen_on`, `ratev_listen`, `ratev_listen_shared`, `ratev_socket`, `ratev_bind_datagram`, `ratev_connect_datagram`, `ratev_local_addr`, `ratev_tcp_listen`, `ratev_tcp_socket`, `ratev_local_port`, `ratev_set_option`, `ratev_pin_thread` | Eva | Blocking calls to the OS, which hand it what the proved functions build; Frama-C's libc specifies the calls. |
+| `ratev_pin_thread` on other OSes, `sockets_ready` under `_WIN32` | none | Not the Linux build. |
 
 ### posix.c, version.c
 
 | Function | State | Why |
 |---|---|---|
-| `error_of` (Linux), `ratio_close`, `ratio_clock_ns`, `open_flags`, `file_op`, `ratio_driver_version` | Eva | Thin calls to libc, or arithmetic. |
+| `error_of` (Linux), `ratev_close`, `ratev_clock_ns`, `open_flags`, `file_op`, `ratev_driver_version` | Eva | Thin calls to libc, or arithmetic. |
 | `error_of` (the BSDs' table) | none | Not the Linux build. |
 
 ### The backends
 
 | File | Functions | State | Why |
 |---|---|---|---|
-| `uring.c` | `sys_setup`, `sys_enter`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `ratio_driver_wait`, `ratio_driver_wait_min`, `ratio_driver_reap`, `ratio_test_uring_features` | none; the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first. Its hooks' contracts in `common.c` are trusted. |
-| `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait_min`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratio_driver_wait`, `ratio_driver_wait_min`, `ratio_driver_reap`, `ratio_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
-| `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratio_driver_wait`, `ratio_driver_wait_min`, `ratio_driver_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
+| `uring.c` | `sys_setup`, `sys_enter`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_uring_features` | none; the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first. Its hooks' contracts in `common.c` are trusted. |
+| `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait_min`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
+| `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
 | `iocp.c` | every function | none; the router's protocol GenMC's model (`routing.c`) | Windows. |
 
 ## Stage 0: what is proved
@@ -100,14 +100,14 @@ and none proves `\false` at its entry (below).
 | Function | Proved |
 |---|---|
 | `owned` | A handle names a driver only if it is non-negative, its slot is below 1024, its generation is the slot's and the calling thread owns the slot. The result is that slot's driver or NULL, so a stale, forged or foreign handle gives NULL. |
-| `ratio_driver_notify` | A dead handle gives -EBADF; otherwise the result is at most 0. |
-| `ratio_driver_take` | What `ratio_driver_take_msg`'s contract gives (trusted, below), with no message: on success the op's completion had been reaped (FREED: the kernel is done with its bytes), its slot is free afterwards, and at most `out_len` bytes were written. |
+| `ratev_driver_notify` | A dead handle gives -EBADF; otherwise the result is at most 0. |
+| `ratev_driver_take` | What `ratev_driver_take_msg`'s contract gives (trusted, below), with no message: on success the op's completion had been reaped (FREED: the kernel is done with its bytes), its slot is free afterwards, and at most `out_len` bytes were written. |
 | `held_of` | The slot of op `user` exactly when one holds it: index in range, bytes present and all 64 bits of the user equal, so a stale user with the same low bits misses. |
 | `lent_of` | The lent entry of `id` exactly when the id's index, driver slot and serial are all that entry's: an id of another driver, an old serial or a free entry gives NULL. |
 | `release` | Frees a held slot: its lent buffer goes back to LENT, or the driver's own buffer back to the pool (since stage 3, back to its caller). Nothing else changes, and the invariant holds after. |
 | `reaped` | Marks the op FREED with its result and flags, touching only those three fields of its own slot. |
 | `arrived` | The bytes an op's call wrote: at most its buffer, 0 for an input op or an error. |
-| `ratio_buf_bytes` | The pointer is never NULL; a lease with a pointer gives that pointer and its size, anything else length 0. This is the C half of the `lent_bytes` axiom in `src/sys.rt`. |
+| `ratev_buf_bytes` | The pointer is never NULL; a lease with a pointer gives that pointer and its size, anything else length 0. This is the C half of the `lent_bytes` axiom in `src/sys.rt`. |
 | `class_of` | The pool class of `len` is below `CLASSES` and its buffers hold `len` bytes. |
 | `any_driver_fd`, `keep_driver_fd`, `mark_driver_fds`, `driver_fd`, `self` | The bitmap of the drivers' own fds and the thread id, as their contracts say. |
 
@@ -119,8 +119,8 @@ Each keeps the invariant, so each is proved for any state the others leave:
   - **shape**: the held and lent tables are valid, apart from the driver and from each other, within their caps; the
     slot is below 1024, the serial within its range, and the free list's head in the lent table;
   - **each held slot** in use is op `user`'s own (`(uint32_t)user` is its index), with a known opcode, a phase, a
-    length at most `RATIO_MAX_DATA` with its opcode's head, and bytes valid for that size outside every table;
-  - **each lent entry** in use has a serial in its range, a size at most `RATIO_MAX_DATA` and bytes of its own;
+    length at most `RATEV_MAX_DATA` with its opcode's head, and bytes valid for that size outside every table;
+  - **each lent entry** in use has a serial in its range, a size at most `RATEV_MAX_DATA` and bytes of its own;
   - **links**: a lent buffer is HELD exactly while the held slot of its op names it, and that slot names it back.
     So no two ops share a lent buffer, and `release` can make one LENT again knowing no other op has it.
 
@@ -134,19 +134,19 @@ All prove at a 20 s timeout, the slowest in 14.5 s; none proves `\false` at its 
 
 `push` is a table and small checkers now. `KINDS` in `common.c` has one row per kind of data (`enum data`, which
 `OPCODES` gives each opcode): which way the data goes (none, in, out), the tail an input carries after its payload
-(SENDTO's `ratio_addr`, SENDMSG's `ratio_dgram`), the one length an input may have (CONNECT's 120 bytes, TIMEOUT's 16),
-the room an output gets whatever `op->len` (STATX's 256), and whether a lent buffer may carry it. `ratio_driver_take_buf`
+(SENDTO's `ratev_addr`, SENDMSG's `ratev_dgram`), the one length an input may have (CONNECT's 120 bytes, TIMEOUT's 16),
+the room an output gets whatever `op->len` (STATX's 256), and whether a lent buffer may carry it. `ratev_driver_take_buf`
 reads the same `plain` column. Each checker gives 0 or the error that refuses the op, and `push` applies them in
 CONTRACT.md's order:
 
 | Function | Proved |
 |---|---|
 | `check_opcode` | -EBADF for an op on one of the driver's own fds; -EINVAL exactly when the fd is fine and the opcode is unknown; on 0, a CLOSE's fd is no live driver's and none a backend keeps. |
-| `check_user` | -EINVAL exactly for `NOTIFY_USER`, a tagged user, or, for an op with data, user 0 or one whose low 32 bits are at least `RATIO_MAX_HELD`. |
-| `check_len` | The op's held length exactly when it is valid (`len_ok`): a lent buffer only for plain bytes, data no shorter than its tail, a payload within `RATIO_MAX_DATA` with its head, an exact length where the row has one, no input from NULL. The length is `op_len`, the spec's own: the lent buffer's `data_len`, STATX's room, an output's `op->len`, an input's data less its tail. Otherwise -EINVAL. |
+| `check_user` | -EINVAL exactly for `NOTIFY_USER`, a tagged user, or, for an op with data, user 0 or one whose low 32 bits are at least `RATEV_MAX_HELD`. |
+| `check_len` | The op's held length exactly when it is valid (`len_ok`): a lent buffer only for plain bytes, data no shorter than its tail, a payload within `RATEV_MAX_DATA` with its head, an exact length where the row has one, no input from NULL. The length is `op_len`, the spec's own: the lent buffer's `data_len`, STATX's room, an output's `op->len`, an input's data less its tail. Otherwise -EINVAL. |
 | `check_path` | 0 exactly for OPENAT's path of 1 ..= 4096 bytes whose only NUL is its last (`path_ok`). |
 | `check_flags` | 0 exactly for OPENAT's known flags that read or write, making or cutting only with a write (`flags_ok`). |
-| `check_addr` (Bytes) | The address, read out of the data into a `struct ratio_addr`, refused with -EAFNOSUPPORT when its family is none of INET, INET6, UNIX (a SENDMSG's NONE excepted: no destination), and with -EINVAL for a Unix path over `UNIX_PATH` (108; 104 on the BSDs); on 0, the sockaddr's length is 1 ..= 128 and the control messages' at most 240. |
+| `check_addr` (Bytes) | The address, read out of the data into a `struct ratev_addr`, refused with -EAFNOSUPPORT when its family is none of INET, INET6, UNIX (a SENDMSG's NONE excepted: no destination), and with -EINVAL for a Unix path over `UNIX_PATH` (108; 104 on the BSDs); on 0, the sockaddr's length is 1 ..= 128 and the control messages' at most 240. |
 | `push` | Keeps `SHARED_OK`; gives only CONTRACT.md's errors (0, -EBADF, -EINVAL, -EAFNOSUPPORT, -EOPNOTSUPP, -ENOMEM, -EEXIST, -ENOENT, -EBUSY); an unknown opcode, a reserved user, a length `check_len` refuses, and a bad OPENAT path or flags each give -EINVAL, or -EBADF from the fd check before; user 0 or an out-of-range user on an op with data gives one of those or the address's error, which comes before it in CONTRACT.md's order; on 0, none of these holds, and an op with data holds its slot, IN_OS. |
 | `enqueue` (split) | What `push` does once its checks pass: the held slot (-ENOMEM, -EEXIST), the lent buffer (-ENOENT, -EBUSY, -EINVAL past its size), the backend's room, then the bytes. Keeps `SHARED_OK`; on 0 the op with data holds its slot, IN_OS. |
 | `hold` | Records the op's held bytes in its free slot and its lent buffer as HELD: `release` undone. Keeps `SHARED_OK`, links included. |
@@ -156,7 +156,7 @@ CONTRACT.md's order:
 memory above 8 GB, and the Typed model can't write a head into bytes. `held_slot` is apart for the same reason (its
 contract is trusted, below).
 
-The bad-address clauses are proved over the `struct ratio_addr` that `check_addr` copies out of the caller's bytes. The
+The bad-address clauses are proved over the `struct ratev_addr` that `check_addr` copies out of the caller's bytes. The
 copy itself, bytes to struct, is `memcpy`'s: WP proves nothing about which struct a run of bytes is, in either model.
 
 ## Stage 2: the typed pool, and take
@@ -190,13 +190,13 @@ blocks are smaller.
 
 ### Take
 
-`ratio_driver_take_msg` is proved now, so a take never leaks an earlier op's bytes. Its work once the owner is known is
+`ratev_driver_take_msg` is proved now, so a take never leaks an earlier op's bytes. Its work once the owner is known is
 `take_held`, apart for the proof: with the handle table out of its goals, the copy and the message write fit Alt-Ergo.
 
 | Function | Proved |
 |---|---|
 | `take_held` | -ENOENT exactly when no slot holds `user`, -EBUSY exactly when the OS still has its bytes, else at least 0. It writes no more of `out` than `took_of`: `min(out_len, arrived)` of a reaped op, nothing otherwise. The result is that count (0 for a NULL `out`), each byte copied is the op's own, after its head, and the slot is free after. Keeps `SHARED_OK`, and the table's entry for the driver. |
-| `ratio_driver_take_msg` | The same for a handle the calling thread owns, -EBADF for a dead one. Its `assigns` names `out[0 .. took - 1]`: the bytes past what the op's call wrote, an earlier op's in a reused buffer, never leave the driver. |
+| `ratev_driver_take_msg` | The same for a handle the calling thread owns, -EBADF for a dead one. Its `assigns` names `out[0 .. took - 1]`: the bytes past what the op's call wrote, an earlier op's in a reused buffer, never leave the driver. |
 | `arrived` | What the op's call wrote, `arrived_of`: an output op's positive result, at most its held length. |
 | `write_msg` (Bytes) | Writes the caller's message only within `msg_len`, and only when it has room for the opcode's whole report. |
 | `owned` | Also: the driver it gives keeps `SHARED_OK`, is apart from the handle table and is the slot's; the handle was live at the call, with that driver; and every held slot that still holds is as it was. |
@@ -204,9 +204,9 @@ blocks are smaller.
 ## Stage 3: freeing a lent buffer
 
 **44 functions, 2606 goals, Alt-Ergo only**: 882 in the Typed model, 125 in the Bytes model, 1596 split (`enqueue`,
-`free_lent`, `ratio_buf_alloc`, `take_buf_held` and `drain_closed`) and 3 lemmas. Every goal proves at the pinned
+`free_lent`, `ratev_buf_alloc`, `take_buf_held` and `drain_closed`) and 3 lemmas. Every goal proves at the pinned
 60 s, the slowest in 15.5 s (`hold`'s assert that every held slot keeps its invariant); none proves `\false` at its
-entry. Row 10 added close (`ratio_driver_close`, `shut`, `drain_closed`, `destroy`).
+entry. Row 10 added close (`ratev_driver_close`, `shut`, `drain_closed`, `destroy`).
 
 Alt-Ergo's times vary between runs of one goal, and grow when six hard goals run at once, as in `make prove`: a goal
 of about 20 s alone can time out at 60 s in the full run. Stage 3 at row 9 had such a goal, `free_returns`' assert
@@ -218,34 +218,34 @@ the lent frame stated before it and 24 s after.
 A lent buffer's entry moves through UNLENT, LENT and HELD (CONTRACT.md §6). Each row below is one transition, and the
 function that makes it; a row is proved when that function's contract is. Stage 3 proves the free rows: a buffer the
 OS still has is never freed. It also proves row 1: a new buffer's id names it (`lends`), under the driver's next
-serial, whether `ratio_buf_alloc` made it or `take_buf` lent an op's own bytes; and row 4: `take_buf` gives a reaped
+serial, whether `ratev_buf_alloc` made it or `take_buf` lent an op's own bytes; and row 4: `take_buf` gives a reaped
 op's lent buffer back LENT under the id it had.
 
 | Row | From | Event | To | Function | Proved |
 |---|---|---|---|---|---|
-| 1 | UNLENT | `ratio_buf_alloc`, or `take_buf` of the driver's own bytes | LENT, under the next serial | `lend`, `lend_out`, `ratio_buf_alloc`, `take_buf_held` | stage 3 |
+| 1 | UNLENT | `ratev_buf_alloc`, or `take_buf` of the driver's own bytes | LENT, under the next serial | `lend`, `lend_out`, `ratev_buf_alloc`, `take_buf_held` | stage 3 |
 | 2 | LENT | `push_buf` | HELD by the op | `hold` | stage 1 |
 | 3 | HELD, its op reaped | `take` | LENT | `release` | stage 0 |
 | 4 | HELD, its op reaped | `take_buf` | LENT, the same id | `take_buf_held` (`release`, `lend_out`) | stage 3 |
-| 5 | LENT | `ratio_buf_free` | UNLENT, its block back to the pool | `free_lent`, `unlend`, `unpool` | stage 3 |
-| 6 | HELD, its op reaped | `ratio_buf_free` | UNLENT, the op's slot freed first (row 3) | `free_lent` | stage 3 |
-| 7 | HELD, the OS has it | `ratio_buf_free` | HELD, -EBUSY, nothing changed | `free_lent` | stage 3 |
-| 8 | UNLENT, or an id of another driver or serial | `ratio_buf_free` | -ENOENT, nothing changed | `free_lent` (`lent_of`, stage 0) | stage 3 |
-| 9 | any | `ratio_buf_return` off the owner's thread | on the slot's return stack; the owner's next call frees it as rows 5 to 8, dropping it on an error | `ratio_buf_return`, `take_returns`, `free_returns` | GenMC (`returns.c`) for the push; the drain, `free_returns`, in stage 3 ([below](#row-9-the-return-stack)); `take_returns`' table_ok is trusted |
-| 10 | any | `ratio_driver_close` | LENT and HELD-in-the-OS bytes leak (CONTRACT.md §11), reaped ones are freed | `ratio_driver_close`, `shut`, `destroy` | stage 3 ([below](#row-10-close)), but not that no block is freed twice ([What is left](#what-is-left), 2) |
+| 5 | LENT | `ratev_buf_free` | UNLENT, its block back to the pool | `free_lent`, `unlend`, `unpool` | stage 3 |
+| 6 | HELD, its op reaped | `ratev_buf_free` | UNLENT, the op's slot freed first (row 3) | `free_lent` | stage 3 |
+| 7 | HELD, the OS has it | `ratev_buf_free` | HELD, -EBUSY, nothing changed | `free_lent` | stage 3 |
+| 8 | UNLENT, or an id of another driver or serial | `ratev_buf_free` | -ENOENT, nothing changed | `free_lent` (`lent_of`, stage 0) | stage 3 |
+| 9 | any | `ratev_buf_return` off the owner's thread | on the slot's return stack; the owner's next call frees it as rows 5 to 8, dropping it on an error | `ratev_buf_return`, `take_returns`, `free_returns` | GenMC (`returns.c`) for the push; the drain, `free_returns`, in stage 3 ([below](#row-9-the-return-stack)); `take_returns`' table_ok is trusted |
+| 10 | any | `ratev_driver_close` | LENT and HELD-in-the-OS bytes leak (CONTRACT.md §11), reaped ones are freed | `ratev_driver_close`, `shut`, `destroy` | stage 3 ([below](#row-10-close)), but not that no block is freed twice ([What is left](#what-is-left), 2) |
 
 | Function | Proved |
 |---|---|
 | `free_lent` | -ENOENT exactly when `id` names no lent buffer of the driver (`lends`), -EBUSY exactly when it does and its op's slot is not FREED (`busy`), else 0 with the entry UNLENT at the head of the free list. Keeps `SHARED_OK`, and every held slot that still holds is as it was. |
 | `unlend` | A LENT entry back on the free list, UNLENT, no other entry changed; keeps `SHARED_OK` (no held slot names a LENT entry, by the links). |
-| `ratio_buf_free` | The same through a live handle, -EBADF for a dead one; on -EBUSY the buffer is still HELD by an op the OS has. |
+| `ratev_buf_free` | The same through a live handle, -EBADF for a dead one; on -EBUSY the buffer is still HELD by an op the OS has. |
 | `lend` | The free list's head, UNLENT before, is LENT after, with the bytes, size and class given and the next serial (`old % LENT_SERIALS + 1`), so `lends` holds of its id; no other entry changes, nor any held slot. Keeps `SHARED_OK`. |
 | `lend_out` | Writes a lent entry's id, `lent_id(serial, slot, index)`, its bytes and, unless `size` is NULL (alloc's), its size into the caller's memory, nothing else; keeps `SHARED_OK` and states its frame. |
 | `release` | Now also gives the driver's own bytes back to its caller, a whole block of the slot's class that no table holds any more, and NULL for a lent buffer: `take_held` puts them in the pool, `take_buf_held` lends them. |
 | `take_buf_held` (split) | -ENOENT exactly when no slot holds `user`, -EBUSY exactly when the OS still has its bytes, -EINVAL exactly when they aren't plain (`plain`, KINDS' column), -ENOMEM only for the driver's own bytes with the lent table full; else what arrived (`arrived_of`, as take counts it), with the slot free and the id naming a LENT entry (`lends`) whose bytes are `*ptr` and size `*size`. A lent buffer keeps its id; the driver's own bytes are lent under the next serial, `*ptr` their old address and `*size` the op's length. Keeps `SHARED_OK`, the table's entry for the driver and every held slot that still holds. |
-| `ratio_driver_take_buf_msg` | The same through a live handle, -EBADF for a dead one, -EINVAL (after -EBADF) for a NULL `id`, `ptr` or `size`. The ENOENT, EBUSY, EINVAL and ENOMEM clauses hold of the state before the call; the same-id clause is left to `take_buf_held`, as the returns drained first may change lent entries under `take_returns`' trusted contract. |
-| `ratio_driver_take_buf` | `take_buf_msg` with no message: -EBADF for a dead handle, -EINVAL for a NULL out-parameter, and the invariant. |
-| `ratio_buf_alloc` (split) | -EBADF for a dead handle; -EINVAL, unless -EBADF, for a length over `RATIO_MAX_DATA` or a NULL `id` or `ptr`; else 0 or -ENOMEM. On 0 the id is new: it names a LENT entry (`lends`) under the next serial, whose bytes are `*ptr` and size `len`. Keeps `SHARED_OK` for a live handle. |
+| `ratev_driver_take_buf_msg` | The same through a live handle, -EBADF for a dead one, -EINVAL (after -EBADF) for a NULL `id`, `ptr` or `size`. The ENOENT, EBUSY, EINVAL and ENOMEM clauses hold of the state before the call; the same-id clause is left to `take_buf_held`, as the returns drained first may change lent entries under `take_returns`' trusted contract. |
+| `ratev_driver_take_buf` | `take_buf_msg` with no message: -EBADF for a dead handle, -EINVAL for a NULL out-parameter, and the invariant. |
+| `ratev_buf_alloc` (split) | -EBADF for a dead handle; -EINVAL, unless -EBADF, for a length over `RATEV_MAX_DATA` or a NULL `id` or `ptr`; else 0 or -ENOMEM. On 0 the id is new: it names a LENT entry (`lends`) under the next serial, whose bytes are `*ptr` and size `len`. Keeps `SHARED_OK` for a live handle. |
 
 `lend` relies on the free list's head being UNLENT, which `SHARED_OK` now says (`free_head`). The rest of the list is
 UNLENT too, but no invariant over the whole list proved: each form tried (a `next` chain with no repeats, back
@@ -253,7 +253,7 @@ pointers, a stack of positions) put a quantifier over the list into every goal, 
 of functions that never touch it, even at 60 s. So `lend` checks that the next entry is UNLENT before it makes it the
 head, and ends the list there if not: a check that never fails, which the proof rests on.
 
-The lent table grows in `lent_room`, trusted as `held_slot` is: `realloc` is outside WP. `ratio_buf_alloc` makes room
+The lent table grows in `lent_room`, trusted as `held_slot` is: `realloc` is outside WP. `ratev_buf_alloc` makes room
 before it takes a block from the pool, so a failed growth costs no block.
 
 `take_buf_held` frees the op's slot (`release`) before it lends the slot's own bytes (`lend`): between the two the block
@@ -263,9 +263,9 @@ first and cleared the slot after. That ordering matters because `SHARED_OK` coul
 
 ### Row 9: the return stack
 
-A lent buffer given back off its owner's thread goes on its slot's return stack (`ratio_buf_return`), a list of
+A lent buffer given back off its owner's thread goes on its slot's return stack (`ratev_buf_return`), a list of
 malloc'd nodes other threads push on; the owner's next call takes the whole stack and frees each id as
-`ratio_buf_free` would. The push is GenMC's (`returns.c`). The drain is WP's now:
+`ratev_buf_free` would. The push is GenMC's (`returns.c`). The drain is WP's now:
 
 | Function | Proved |
 |---|---|
@@ -284,8 +284,8 @@ loop writes only the driver's tables, apart from every node, so no invariant ove
 
 Other threads build the stack, outside WP's sequential world, so the proof takes it as given at each owner call:
 `returns_live(handle)` (a live handle's stack is `returns_ok`) is a new `requires` of `owned` and of each proved
-function that calls it (`ratio_driver_take`, `take_msg`, `take_buf`, `take_buf_msg`, `ratio_buf_alloc`,
-`ratio_buf_free`), beside `table_ok`. GenMC checks that the pushes build such a list.
+function that calls it (`ratev_driver_take`, `take_msg`, `take_buf`, `take_buf_msg`, `ratev_buf_alloc`,
+`ratev_buf_free`), beside `table_ok`. GenMC checks that the pushes build such a list.
 
 CLOSED was `(struct returned *)&table`, a cast ACSL refuses; it is a node of its own now, `closed_stack`, which no
 give-back's malloc can be. The same comparisons, the same results.
@@ -307,7 +307,7 @@ still write, and LENT buffers, whose pointers a binding may keep.
 
 | Function | Proved |
 |---|---|
-| `ratio_driver_close` | -EBADF for a handle that isn't live, else 0 (or -EBADF from `owned`, for another thread's). On 0 the handle was live and is dead now: the slot is free and sound (`slot_ok`), its owner 0, its stack CLOSED, so every later give-back gets -EBADF, and `lent_serials` carries the driver's last serial to the slot's next driver, so the closed driver's ids miss its buffers. |
+| `ratev_driver_close` | -EBADF for a handle that isn't live, else 0 (or -EBADF from `owned`, for another thread's). On 0 the handle was live and is dead now: the slot is free and sound (`slot_ok`), its owner 0, its stack CLOSED, so every later give-back gets -EBADF, and `lent_serials` carries the driver's last serial to the slot's next driver, so the closed driver's ids miss its buffers. |
 | `shut` | Close's work under the lock: the serial is kept, `drain_closed`, the driver's fds leave the bitmap, `destroy` frees, and the slot lets go of the driver (NULL). Owner 0, stack CLOSED, generation as it was. |
 | `drain_closed` (split) | The owner first, 0, then `free_returns(d, CLOSED)`: the driver keeps `SHARED_OK`, its tables in place, the stack CLOSED, the owner 0 and the generation as it was. |
 | `destroy` | Each pointer it frees is a whole block of a pool class (`free_block`'s `block(p, k)`): a spare (`spare_ok`), or the bytes of a held slot whose op is FREED, never IN_OS or NOTIFYING: the slot's own block (`held_ok`), or, for a lent buffer, the block of its entry, which is then HELD, not LENT (`lent_linked`). The held and lent tables are freed at offset 0. It writes nothing. |
@@ -321,7 +321,7 @@ What row 10 doesn't prove is that each block is freed once. `SHARED_OK` doesn't 
 and in a held slot, or in two held slots ([What is left](#what-is-left), 2), so `destroy` could free one twice as
 far as the proof knows. By reading the code no step puts a block in two places (item 2 says why).
 
-`ratio_driver_open` is not proved. Until stage 5 it called `destroy` on a new driver whose fds were out of range, or
+`ratev_driver_open` is not proved. Until stage 5 it called `destroy` on a new driver whose fds were out of range, or
 when no slot was free, while `lent_free` was still 0, so `shape` didn't hold (`destroy` doesn't read it, so nothing
 went wrong). Eva found it ([stage 5](#stage-5-eva)); open now sets `lent_free` first.
 
@@ -337,22 +337,22 @@ proves at the pinned 60 s, the slowest in 22.9 s (one of `common.c`'s Typed goal
 `socket.c`'s slowest takes 1.8 s. None proves `\false`
 at its entry.
 
-`socket.c` moves addresses and datagram metadata between the portable structs (`struct ratio_addr`,
-`struct ratio_dgram`) and the OS's sockaddrs and control messages: at push for SENDTO, CONNECT and SENDMSG
+`socket.c` moves addresses and datagram metadata between the portable structs (`struct ratev_addr`,
+`struct ratev_dgram`) and the OS's sockaddrs and control messages: at push for SENDTO, CONNECT and SENDMSG
 (`check_addr`), at take for RECVFROM and RECVMSG (`write_msg`). Stage 4 proves those moves stay in their buffers, with
 `-wp-rte` as everywhere, in the Bytes model as `check_addr` and `fill` are.
 
 | Function | Proved |
 |---|---|
 | `to_sockaddr` | The contract `common.h` already gave it, trusted until now: -EAFNOSUPPORT exactly for a family that is none of INET, INET6, UNIX, -EINVAL exactly for a Unix path over `UNIX_PATH`, and on 0 a sockaddr of 1 ..= 128 bytes in the caller's 128. Each copy stays in its struct: a Unix path's at most 108 bytes into `sun_path`. |
-| `from_sockaddr` | Reads only the first `len` of the 128 bytes it is given, and none if `len` is out of 2 ..= 128; writes only the `ratio_addr`, whose family is a RATIO_AF_* and whose path is at most `UNIX_PATH` bytes (an ensures new in stage 4). |
+| `from_sockaddr` | Reads only the first `len` of the 128 bytes it is given, and none if `len` is out of 2 ..= 128; writes only the `ratev_addr`, whose family is a RATEV_AF_* and whose path is at most `UNIX_PATH` bytes (an ensures new in stage 4). |
 | `add_control` | One control message at `control + *used`: its header and `n` bytes of data within `CONTROL`, and `*used` moved by exactly `CMSG_SPACE(n)`, so the next starts aligned. |
 | `to_control` | The contract `common.h` gave it, trusted until now: 0, -EOPNOTSUPP or -EINVAL, and on 0 at most 240 bytes. The most it writes is 112: GSO, TOS and traffic class 24 each, IPv6 packet info 40. |
 | `from_control` | The walk over a RECVMSG's control messages reads only the first `min(len, 240)` bytes: each header lies wholly in them (`__cmsg_nxthdr`), and each message's data is cut at their end. The walk ends: each step moves forward. |
 | `__cmsg_nxthdr` | glibc's step from one control message to the next, copied: the next header lies wholly in the buffer, past this one, or there is none. |
 
 The proof is of the Linux build with glibc on x86-64: `socket.c`'s `__linux__` branches. The BSDs' and `_WIN32`'s
-are not checked, nor `socket.c`'s blocking helpers (`ratio_listen` and the rest), which only pass the proved
+are not checked, nor `socket.c`'s blocking helpers (`ratev_listen` and the rest), which only pass the proved
 functions' results to the OS.
 
 **Proof headers.** Frama-C's own libc can't parse `socket.c`, and where it can, it lays out what matters otherwise
@@ -399,7 +399,7 @@ behaviour: an access out of bounds, a read of an uninitialized or freed value, a
 **625 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
 is. The first run had two such statuses, and each was looked at:
 
-- **A fault, fixed.** `ratio_driver_open` called `destroy`, whose requires is the driver invariant, on a new driver
+- **A fault, fixed.** `ratev_driver_open` called `destroy`, whose requires is the driver invariant, on a new driver
   whose `lent_free` was still 0, not `LENT_NONE`. Harmless, as both its tables were empty, but a
   call outside its contract. Open now sets `lent_free` first.
 - **The harness.** `check_addr`'s copy of the address was invalid where `main` passed NULL or a buffer as one value:
@@ -414,11 +414,11 @@ after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations
 | Where | Alarms | Why none is a fault |
 |---|---|---|
 | The functions WP proves | the rest | WP proves these same accesses, with `-wp-rte`, for any state the function's requires allow. Eva can't carry those requires (`SHARED_OK`, a quantified invariant) through its summary of the heap. |
-| `ratio_driver_drain` (35), `ratio_buf_return` (20), `take_returns` (12), `lent_room` (3), `held_slot` (2) | 72 | The heap summary: a held slot, lent entry, driver field or handle slot read as uninitialized, out of bounds or freed. `held_slot` zeroes the slots it grows and `lent_room` links the entries it grows, so each slot below `held_cap` and entry below `lent_cap` is written; a driver's tables are freed only by `destroy`, after which no handle names it. `ratio_buf_return`'s slot is `id / 2^20 % 1024`, always in the table. |
+| `ratev_driver_drain` (35), `ratev_buf_return` (20), `take_returns` (12), `lent_room` (3), `held_slot` (2) | 72 | The heap summary: a held slot, lent entry, driver field or handle slot read as uninitialized, out of bounds or freed. `held_slot` zeroes the slots it grows and `lent_room` links the entries it grows, so each slot below `held_cap` and entry below `lent_cap` is written; a driver's tables are freed only by `destroy`, after which no handle names it. `ratev_buf_return`'s slot is `id / 2^20 % 1024`, always in the table. |
 | `proof/eva.c`: the model's reap (54), `main` (5) | 59 | The same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
-| `listen_on` (3), `ratio_bind_datagram` (3), `ratio_connect_datagram` (1) | 7 | A relation Eva doesn't keep: the address and its length are written when `addr_in` gives 0, and read only then. |
-| `ratio_set_option` (1), `file_op` (1), `ratio_pin_thread` (1) | 3 | The libc specs: Frama-C's `getsockname` and `fstat`, and the proof header's `sched_getaffinity`, don't say they fill the struct they are given on success. |
-| `error_of` (1), `ratio_local_port` (1) | 2 | `errno` is any `int` in Frama-C's libc, where POSIX's are positive: `-e` could overflow at INT_MIN, and a failed `ratio_local_addr` give 0 or more, so its address looks read unwritten. |
+| `listen_on` (3), `ratev_bind_datagram` (3), `ratev_connect_datagram` (1) | 7 | A relation Eva doesn't keep: the address and its length are written when `addr_in` gives 0, and read only then. |
+| `ratev_set_option` (1), `file_op` (1), `ratev_pin_thread` (1) | 3 | The libc specs: Frama-C's `getsockname` and `fstat`, and the proof header's `sched_getaffinity`, don't say they fill the struct they are given on success. |
+| `error_of` (1), `ratev_local_port` (1) | 2 | `errno` is any `int` in Frama-C's libc, where POSIX's are positive: `-e` could overflow at INT_MIN, and a failed `ratev_local_addr` give 0 or more, so its address looks read unwritten. |
 
 That is 143 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
 functions. `make eva` fails when the count changes, so each new alarm is looked at before it is let in.
@@ -441,7 +441,7 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
 2. **Mutants.** Each row below is one change to `common.c`, proved with the same flags. Every one must fail some
    goal; a mutant that still proves is a hole in the contract.
 3. **Behaviour.** No refactor below changes what the driver does: `make -C sys test`, the fuzzer (150 s each on
-   io_uring and on epoll, ASan and UBSan) and `bazel test //:driver_test //:ratio_test` pass.
+   io_uring and on epoll, ASan and UBSan) and `bazel test //:driver_test //:ratev_test` pass.
 
 115 mutants, the rows of `sys/proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
 stage 4's 14). All are
@@ -457,8 +457,8 @@ clause at the point it must hold, so its failing is the clause's.
 | `owned_generation` | `owned` | drop the generation check | the generation assert (30/32) |
 | `owned_owner` | `owned` | accept any nonzero owner | the owner assert (28/29) |
 | `owned_slot` | `owned` | drop the slot bound | an index bound (31/33) |
-| `notify_generation` | `ratio_driver_notify` | drop the generation check | ensures (18/19) |
-| `notify_slot` | `ratio_driver_notify` | drop the slot bound | an index bound, an assert (19/21) |
+| `notify_generation` | `ratev_driver_notify` | drop the generation check | ensures (18/19) |
+| `notify_slot` | `ratev_driver_notify` | drop the slot bound | an index bound, an assert (19/21) |
 | `held_user` | `held_of` | drop the full-user compare | ensures (9/10) |
 | `held_bound` | `held_of` | `index <= cap` | two memory accesses, ensures (10/13) |
 | `held_free` | `held_of` | accept a free slot (NULL bytes) | ensures (9/10) |
@@ -468,14 +468,14 @@ clause at the point it must hold, so its failing is the clause's.
 | `arrived_cap` | `arrived` | don't cap at the buffer's length | ensures (8/10) |
 | `arrived_output` | `arrived` | count an input op's result | ensures (11/12) |
 | `class_off_by_one` | `class_of` | one class higher | ensures (13/14) |
-| `take_len` | `ratio_driver_take` | pass `out_len + 1` | requires, assigns, ensures (8/11) |
+| `take_len` | `ratev_driver_take` | pass `out_len + 1` | requires, assigns, ensures (8/11) |
 | `opcode_own_fd` | `check_opcode` | drop the own-fd check | ensures (17/20) |
 | `opcode_bound` | `check_opcode` | `opcode > N` for `opcode >= N` | an index bound (24/25) |
 | `opcode_close` | `check_opcode` | let a CLOSE of a driver's fd through | ensures (22/23) |
 | `user_notify` | `check_user` | accept `NOTIFY_USER` | ensures (9/10) |
 | `user_tagged` | `check_user` | accept a tagged user | ensures (9/10) |
 | `user_zero` | `check_user` | accept user 0 with data | ensures (9/10) |
-| `user_bound` | `check_user` | `> RATIO_MAX_HELD` for `>=` | ensures (10/11) |
+| `user_bound` | `check_user` | `> RATEV_MAX_HELD` for `>=` | ensures (10/11) |
 | `len_lent` | `check_len` | let a lent buffer carry any kind | ensures (27/28) |
 | `len_tail` | `check_len` | hold the tail as payload | ensures (27/29) |
 | `len_head` | `check_len` | leave the head out of the limit | ensures (27/29) |
@@ -517,14 +517,14 @@ clause at the point it must hold, so its failing is the clause's.
 | `free_release` | `free_lent` | leave the reaped op's slot holding | the held-slot frame after `unlend` (222/223) |
 | `unlend_phase` | `unlend` | leave the entry LENT | ensures, an assert (22/25) |
 | `unlend_head` | `unlend` | leave the entry off the free list | ensures (22/23) |
-| `buf_free_id` | `ratio_buf_free` | free the next id | the ENOENT, EBUSY and freed ensures (18/21) |
+| `buf_free_id` | `ratev_buf_free` | free the next id | the ENOENT, EBUSY and freed ensures (18/21) |
 | `lend_check` | `lend` | take the next free entry without checking it is UNLENT | ensures (36/37) |
 | `lend_serial` | `lend` | keep the old serial | an assert, ensures (37/40) |
 | `lend_phase` | `lend` | leave the entry UNLENT | ensures (41/43) |
 | `lend_out_serial` | `lend_out` | write the id of the next serial | an assert (28/29) |
 | `lend_out_ptr` | `lend_out` | write the free list head's bytes | a memory access, ensures (28/30) |
-| `buf_alloc_room` | `ratio_buf_alloc` | skip the lent table's growth | an assert (57/58) |
-| `buf_alloc_len` | `ratio_buf_alloc` | drop the length check | `class_of`'s requires, the EINVAL ensures (59/61) |
+| `buf_alloc_room` | `ratev_buf_alloc` | skip the lent table's growth | an assert (57/58) |
+| `buf_alloc_len` | `ratev_buf_alloc` | drop the length check | `class_of`'s requires, the EINVAL ensures (59/61) |
 | `release_frame` | `release` | also clear slot 0 | an assert, assigns (51/53) |
 | `release_own` | `release` | give a lent buffer's bytes back as the driver's own | ensures (46/47) |
 | `lend_out_size` | `lend_out` | write a size one too large | ensures (28/29) |
@@ -535,7 +535,7 @@ clause at the point it must hold, so its failing is the clause's.
 | `take_buf_index` | `take_buf_held` | give a lent buffer's next entry | an assert, the same-id ensures (169/171) |
 | `take_buf_arrived` | `take_buf_held` | count the held length, not what arrived | the count's assert (169/171) |
 | `take_buf_len` | `take_buf_held` | lend the driver's bytes at half their length | the size ensures (170/171) |
-| `take_buf_msg_null` | `ratio_driver_take_buf_msg` | drop the NULL `size` check | `take_buf_held`'s requires (17/19) |
+| `take_buf_msg_null` | `ratev_driver_take_buf_msg` | drop the NULL `size` check | `take_buf_held`'s requires (17/19) |
 | `returns_skip` | `free_returns` | skip every other node | the loop's place in the list, its end (59/61) |
 | `returns_then` | `free_returns` | leave the stack NULL, whatever `then` | the stack's invariant (59/60) |
 | `returns_closed` | `free_returns` | free CLOSED for the node | `free_node`'s requires (59/60) |
@@ -550,7 +550,7 @@ clause at the point it must hold, so its failing is the clause's.
 | `drain_open` | `drain_closed` | drain the stack to NULL, not CLOSED | ensures (20/21) |
 | `shut_driver` | `shut` | leave the slot's driver | ensures (16/17) |
 | `shut_serial` | `shut` | drop the serial | ensures (14/15) |
-| `close_owner` | `ratio_driver_close` | go on without a driver from `owned` | an assert, `shut`'s requires (16/19) |
+| `close_owner` | `ratev_driver_close` | go on without a driver from `owned` | an assert, `shut`'s requires (16/19) |
 | `sock_unix_len` | `to_sockaddr` | accept a Unix path one byte over `UNIX_PATH` | ensures, a memory read (121/123) |
 | `sock_family` | `to_sockaddr` | accept family `NFAMILIES` | an index bound (122/123) |
 | `sock_size` | `to_sockaddr` | 20 bytes more for a Unix path | memcpy's source and destination (121/123) |
@@ -567,7 +567,7 @@ clause at the point it must hold, so its failing is the clause's.
 | `nxthdr_len` | `__cmsg_nxthdr` | drop glibc's check of the length | the `fits` assert (15/16) |
 
 A first `len_tail`, `data_len + 1 < tail` for `data_len < tail`, still proved: the tail check is redundant, as data
-shorter than its tail wraps the payload's length past `RATIO_MAX_DATA`, which the next check refuses. The check stays,
+shorter than its tail wraps the payload's length past `RATEV_MAX_DATA`, which the next check refuses. The check stays,
 as the reason a length is refused, and the row mutates the length itself.
 
 `class_of` is proved to fit `len`, not to give the smallest class that does: a larger class wastes memory but is
@@ -581,7 +581,7 @@ Each assumption is written in the code next to what it covers.
 |---|---|---|
 | Threads don't race: atomics are plain reads and writes | `sys/proof/proof.h` | WP has no concurrency model. The table lock, cross-thread notify, the returned-lease stack and IOCP's epochs are checked by TSan and `driver_test`, and model-checked with GenMC ([below](#concurrency-the-lock-free-code-under-genmc)). |
 | `take_returns` keeps `table_ok`; and what its assigns leave (`SHARED_OK`, the slot's driver, generation and owner, the driver's tables in place, every held slot that still holds), and the stack it leaves, `then` (since row 10: close needs `owned`'s drain to leave NULL) | contract in `common.c` | Its work is `free_returns`', proved ([row 9](#row-9-the-return-stack)); what is trusted is that writing the slot's stack and one driver's tables keeps every other driver's invariant, a frame Alt-Ergo couldn't follow in time. Before stage 3 the whole drain was trusted: the exchange and the loop over the stack. |
-| A live handle's return stack is a list of good nodes (`returns_live`) | `requires` of `owned` and its proved callers | Other threads push on it (`ratio_buf_return`), which WP's sequential model can't follow; GenMC checks the pushes (`returns.c`). |
+| A live handle's return stack is a list of good nodes (`returns_live`) | `requires` of `owned` and its proved callers | Other threads push on it (`ratev_buf_return`), which WP's sequential model can't follow; GenMC checks the pushes (`returns.c`). |
 | The atomic exchange is a read then a write | `sys/proof/proof.h` | As for the other atomics: threads are the model checker's. |
 | `memcpy` copies `n` bytes of `uint8_t` | `copy_bytes` in `common.c`, under `__FRAMAC__` | libc's contract is over `char`, which the Typed model keeps apart from `uint8_t`. Only take's copy goes through it. |
 | `malloc` gives NULL or a new block of the length asked, at offset 0 and none of the driver's struct or tables; `free` takes a whole block of a pool class (`free_block`), a held or lent table at offset 0 (`free_held`, `free_lents`), and a return stack's node that is not CLOSED (`free_node`) | `new_block`, `free_block`, `free_held`, `free_lents` and `free_node` in `common.c`, under `__FRAMAC__` | WP doesn't model allocation (`\fresh`, `\freeable`), so a freed block stays valid in the proof: what is proved of a free is what it is given, not what happens after. The pool's calls, `destroy`'s frees and the nodes' frees go through them. |
@@ -609,11 +609,11 @@ None changes behaviour (point 3 above).
 - **The lent id's fields are written with `%` and `/`** (`ID_INDEX`, `ID_SLOT`, `ID_SERIAL`, `LENT_ID`), not shifts and
   masks. The divisors are powers of two, so compilers emit the same code; Alt-Ergo can't relate the bitwise form to
   the arithmetic one the invariant uses.
-- **`owned` and `ratio_driver_notify` read the generation as `handle / 2^32`**, the same value as the shift.
+- **`owned` and `ratev_driver_notify` read the generation as `handle / 2^32`**, the same value as the shift.
 - **`class_of` names its leading-zero count** and asserts the bound it relies on.
 - **`DRIVERS` moved to `common.h`**, so the invariant can name it.
 - **`push` is a table and checkers** (stage 1, above). `TAGGED` is a range of the low 32 bits instead of a bit and a
-  mask, the same users; the OPENAT flag masks are 64 bits wide. `to_sockaddr` takes a typed `struct ratio_addr`, and
+  mask, the same users; the OPENAT flag masks are 64 bits wide. `to_sockaddr` takes a typed `struct ratev_addr`, and
   `socket.c`'s three callers share `addr_in`, which copies the caller's bytes and replaced `family_of`. `fill` copies
   the payload with `memmove`, as nothing tells the proof the caller's data is no spare buffer. `enqueue` takes the op
   by value, so the proof knows the bytes it writes aren't the op. `check_len` negates its error as an `int64_t`:
@@ -631,11 +631,11 @@ None changes behaviour (point 3 above).
   prover sees the invariant's frame on its own.
 - **`lend` checks that the free list's next entry is UNLENT** before making it the head (stage 3, above). It always
   is; the check is there for the proof, which couldn't keep an invariant over the whole list.
-- **`ratio_buf_alloc` is split**: `lent_room` grows the lent table (its `realloc`, trusted), `lend` takes the free
-  entry, and `lend_out` writes the id and pointer out, each apart so its goals stay small. `ratio_buf_alloc` makes room
+- **`ratev_buf_alloc` is split**: `lent_room` grows the lent table (its `realloc`, trusted), `lend` takes the free
+  entry, and `lend_out` writes the id and pointer out, each apart so its goals stay small. `ratev_buf_alloc` makes room
   before it takes a block from the pool, where it took the block first: on -ENOMEM from the growth no block is taken
   and given back. `take_buf` uses `lent_room` and `lend` too.
-- **`ID_SERIAL` and `LENT_ID` nest their divisions and products** (`id / RATIO_MAX_HELD / DRIVERS`), the same values:
+- **`ID_SERIAL` and `LENT_ID` nest their divisions and products** (`id / RATEV_MAX_HELD / DRIVERS`), the same values:
   three small lemmas over the nested form prove where one over the product timed out.
 - **`release` states the lent-link bound first**, before its writes, where the prover finds it in a smaller context,
   and its contract says that every other held slot in use is as it was: `assigns` implied it, but `free_lent`'s
@@ -646,14 +646,14 @@ None changes behaviour (point 3 above).
   The same writes, in another order, and the same results.
 - **`release` gives the driver's own bytes back** instead of putting them in the pool: `take_held` calls `unpool`
   on them, `take_buf_held` lends them. `free_lent` only releases lent buffers, so it gets NULL.
-- **`lend_out` writes the size too**, to `*size` unless it is NULL (`ratio_buf_alloc`'s caller passed the length
+- **`lend_out` writes the size too**, to `*size` unless it is NULL (`ratev_buf_alloc`'s caller passed the length
   itself). A store into the caller's memory proves only in a small context; written in `take_buf_held`, it timed out.
 - **`SHARED_OK` is a macro of four conjuncts**, and `held_ok` and `lent_ok` are macros over each entry's value: the
   prover then has each part as a hypothesis of its own, and matches a write against the very term the invariant reads.
 
 - **CLOSED is a node of its own** (`closed_stack`), not `(struct returned *)&table`, a cast ACSL refuses (row 9).
 - **take_returns' drain is `free_returns`** (row 9), which takes the stack too, so its goals leave the handle table out.
-  Nodes are freed through `free_node`, `free` outside Frama-C, in `ratio_buf_return` too.
+  Nodes are freed through `free_node`, `free` outside Frama-C, in `ratev_buf_return` too.
 - **`release` and `unpool` state frames of the lent table** their assigns already gave: `free_lent`'s prover finds
   them as ensures, not through each call's havoc.
 - **Close drains with `free_returns(d, CLOSED)`** (row 10), where it called `take_returns(d, CLOSED)`: with a
@@ -719,7 +719,7 @@ WP proves sequential code; the driver also has code that other threads, or the k
 
 - GenMC **v0.20.0** (commit fab5bba), the latest release, built from source with LLVM 20.1.8 (`cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/lib64/llvm20/lib64/cmake`).
 - Memory model **RC11** (`--rc11`, GenMC's default), which is C11's with no out-of-thin-air values.
-- Flags pinned in `sys/proof/genmc/check.sh`: `--disable-estimation --disable-function-inliner -- -std=c11 -DRATIO_TEST_HOOKS -include cas.h`. GenMC's inliner never finishes on `uring.c` with `common.c`, so it is off for every harness.
+- Flags pinned in `sys/proof/genmc/check.sh`: `--disable-estimation --disable-function-inliner -- -std=c11 -DRATEV_TEST_HOOKS -include cas.h`. GenMC's inliner never finishes on `uring.c` with `common.c`, so it is off for every harness.
 - `cas.h` makes the driver's weak CASes strong. GenMC explores a weak CAS's spurious failures, so a loop around one has endless executions. Making them strong is sound for these loops: each one retries with the value its CAS read, so a spurious failure only means a slower thread, an interleaving GenMC already explores.
 
 ### What is checked
@@ -728,8 +728,8 @@ The harnesses are in `sys/proof/genmc/`. Four of them `#include` the real `commo
 
 | Harness | Code | Threads and bounds | Checked in every execution | Executions |
 |---|---|---|---|---|
-| `returns.c` (2.4 lease return stack) | real `common.c`: `ratio_buf_return`, `take_returns`, `owned`, close | owner: two lent buffers, one owner call (drains the stack), close. Two threads give back three ids: buffer 0, buffer 1, then buffer 0 again (a double give-back racing the first) | each give-back gives 0 or -EBADF; a buffer is freed exactly when one of its give-backs gave 0, and never twice; one whose give-backs all gave -EBADF stays allocated (a LENT buffer at close); every stack node is freed (no lost id); `ratio_test_dropped_returns` counts exactly the extra give-backs; no races. Node addresses are reused straight away, so an ABA on the head is possible in the model | 20,100, 43 s |
-| `notify.c` (notify from another thread) | real `common.c`: `ratio_driver_notify`, open, close, `owned` | owner: open, look for the wake, close, open again (same slot, next generation). Notifier: write a message, notify the first handle twice | an owner that sees the wake sees the message written before the notify; notify never touches a closed driver (no use after free); a notify on the closed handle gives -EBADF and never wakes the driver that took its slot | 10 |
+| `returns.c` (2.4 lease return stack) | real `common.c`: `ratev_buf_return`, `take_returns`, `owned`, close | owner: two lent buffers, one owner call (drains the stack), close. Two threads give back three ids: buffer 0, buffer 1, then buffer 0 again (a double give-back racing the first) | each give-back gives 0 or -EBADF; a buffer is freed exactly when one of its give-backs gave 0, and never twice; one whose give-backs all gave -EBADF stays allocated (a LENT buffer at close); every stack node is freed (no lost id); `ratev_test_dropped_returns` counts exactly the extra give-backs; no races. Node addresses are reused straight away, so an ABA on the head is possible in the model | 20,100, 43 s |
+| `notify.c` (notify from another thread) | real `common.c`: `ratev_driver_notify`, open, close, `owned` | owner: open, look for the wake, close, open again (same slot, next generation). Notifier: write a message, notify the first handle twice | an owner that sees the wake sees the message written before the notify; notify never touches a closed driver (no use after free); a notify on the closed handle gives -EBADF and never wakes the driver that took its slot | 10 |
 | `ring.c` (io_uring ring indices) | real `uring.c` + `common.c`: `free_sqes`, `next_sqe`, `submit`, `reap`, open, wait, close | owner: three NOPs with waits and reaps over two SQEs and one CQE, so both rings wrap while ops are in flight. A kernel thread consumes SQEs (acquire `sq_tail`, release `sq_head`) and posts CQEs (acquire `cq_head`, release `cq_tail`) | no race on any SQE or CQE byte: the driver never fills an SQE the kernel may still read, and never reads a CQE before its tail store; the kernel gets each op once, as pushed; the owner reaps each completion once, with the kernel's result | 606 (+490 blocked) |
 | `wake.c` (2.6, notify by MSG_RING) | real `uring.c` + `common.c`: `backend_notify`'s wake states, `reap`'s MSG_RING row, `wait`'s owed wake, open, close | notifier: notify three times (each posts its CQE from its own thread, as `IORING_REGISTER_SEND_MSG_RING` does, by the CQ's protocol). Owner: one reap meanwhile; once the notifier is done, one wait | no wake is lost: the owner's next wait after the notifies either finds a CQE or doesn't block (a notify skipped while one was posted is owed by the reap that took that one); notifies coalesce: at most two wake CQEs unreaped (two CQEs, which a third post would overrun) | 7 (+2 blocked) |
 | `routing.c` (IOCP router epoch) | **a model** of `iocp.c` (Windows only) | router: two completions of driver d, one batch each, either repost possibly failing onto d's `pending`. Owner: close d (NULL store, wait out an odd `routing`, drain the port and `pending`, free), then open e on the same entry | nothing touches d after it is freed; each record is freed exactly once, by close (posted or pending) or by the router (an orphan); e never gets d's records | 29 |
@@ -744,7 +744,7 @@ A harness that can't fail proves nothing. Each mutant below is a `sed` on a copy
 
 | Harness | Mutant | GenMC reports |
 |---|---|---|
-| returns | `ratio_buf_return`'s CAS release → relaxed | race (the owner reads the node's id) |
+| returns | `ratev_buf_return`'s CAS release → relaxed | race (the owner reads the node's id) |
 | returns | `take_returns`'s exchange acquire → relaxed | race |
 | returns | the give-back ignores CLOSED | assert (a node lost or followed past close) |
 | returns | close leaves the stack NULL instead of CLOSED | assert (a give-back gives 0, then nothing frees it) |

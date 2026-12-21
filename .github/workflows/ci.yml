@@ -1,4 +1,4 @@
-# libratio_driver, alone: builds the C driver with sys/Makefile and runs its contract tests
+# libratev, alone: builds the C driver with sys/Makefile and runs its contract tests
 # (sys/CONTRACT.md) and a short fuzz run under ASan and UBSan. No Bazel, no Rattle.
 name: driver
 
@@ -48,7 +48,7 @@ jobs:
   linux-epoll:
     runs-on: ubuntu-latest
     env:
-      RATIO_BACKEND: epoll
+      RATEV_BACKEND: epoll
     steps:
       - uses: actions/checkout@v5
       - name: Build the libraries

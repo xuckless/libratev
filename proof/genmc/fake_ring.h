@@ -82,20 +82,20 @@ static void *fake_mmap(void *at, size_t len, int prot, int flags, int fd, off_t 
 #define munmap(p, n) 0
 #define eventfd(n, flags) 21
 #define close(fd) 0
-// RATIO_URING_OFF unset: every feature the fakes allow.
+// RATEV_URING_OFF unset: every feature the fakes allow.
 #define getenv(name) NULL
 // GenMC's libc has no calloc: uring.c's one is its driver, zeroed field by field.
 static void *new_driver(void);
 #define calloc(n, size) new_driver()
 
-// driver.h came in (harness.h) before uring.c renames its wait: declare the renamed one.
+// ratev.h came in (harness.h) before uring.c renames its wait: declare the renamed one.
 int uring_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
 #include "uring.c"
 #include "common.c"
 
 static void *new_driver(void) {
-    struct ratio_driver *d = malloc(sizeof *d);
-    *d = (struct ratio_driver){0};
+    struct ratev_driver *d = malloc(sizeof *d);
+    *d = (struct ratev_driver){0};
     return d;
 }
 

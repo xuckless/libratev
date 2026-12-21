@@ -1,5 +1,5 @@
-// Addresses and the blocking socket helpers, for every backend: struct ratio_addr to and
-// from the OS's sockaddr (common.h), and driver.h's ratio_listen, ratio_socket and the
+// Addresses and the blocking socket helpers, for every backend: struct ratev_addr to and
+// from the OS's sockaddr (common.h), and ratev.h's ratev_listen, ratev_socket and the
 // rest. The OS's differences are the table and the few lines under _WIN32.
 
 // in6_pktinfo: glibc gives it with _GNU_SOURCE, macOS with RFC 3542's names.
@@ -49,7 +49,7 @@ typedef int socklen_t;
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
-// The OS's option names, -1 where it has none (ratio_set_option, to_control).
+// The OS's option names, -1 where it has none (ratev_set_option, to_control).
 #define UDP_GRO_OPT -1
 #define RECVTOS4 -1
 #define RECVTOS6 -1
@@ -101,51 +101,51 @@ int sockets_ready(void) {
 #endif
 #endif
 
-// RATIO_AF_* -> the OS's family, and how a ratio_addr's bytes fill its sockaddr.
+// RATEV_AF_* -> the OS's family, and how a ratev_addr's bytes fill its sockaddr.
 static const struct {
     int native;
     socklen_t size; // the sockaddr's whole size; for Unix, up to the path
 } FAMILIES[] = {
-    [RATIO_AF_NONE] = {0, 0},
-    [RATIO_AF_INET] = {AF_INET, sizeof(struct sockaddr_in)},
-    [RATIO_AF_INET6] = {AF_INET6, sizeof(struct sockaddr_in6)},
-    [RATIO_AF_UNIX] = {AF_UNIX, offsetof(struct sockaddr_un, sun_path)},
+    [RATEV_AF_NONE] = {0, 0},
+    [RATEV_AF_INET] = {AF_INET, sizeof(struct sockaddr_in)},
+    [RATEV_AF_INET6] = {AF_INET6, sizeof(struct sockaddr_in6)},
+    [RATEV_AF_UNIX] = {AF_UNIX, offsetof(struct sockaddr_un, sun_path)},
 };
 #define NFAMILIES (sizeof FAMILIES / sizeof *FAMILIES)
-_Static_assert(NFAMILIES == RATIO_AF_UNIX + 1, "to_sockaddr's contract: every family up to UNIX, NONE apart");
+_Static_assert(NFAMILIES == RATEV_AF_UNIX + 1, "to_sockaddr's contract: every family up to UNIX, NONE apart");
 _Static_assert(sizeof(((struct sockaddr_un *)0)->sun_path) == UNIX_PATH, "UNIX_PATH is the OS's");
 _Static_assert(sizeof(struct sockaddr_un) <= sizeof(((struct head *)0)->addr), "a head holds any sockaddr");
-_Static_assert(sizeof(struct ratio_addr) == 120 && sizeof(struct ratio_msg) == 128, "the portable layouts");
+_Static_assert(sizeof(struct ratev_addr) == 120 && sizeof(struct ratev_msg) == 128, "the portable layouts");
 
-int to_sockaddr(const struct ratio_addr *ratio, void *addr, int32_t *len) {
-    if (ratio->family == RATIO_AF_NONE || ratio->family >= NFAMILIES) return -RATIO_EAFNOSUPPORT;
+int to_sockaddr(const struct ratev_addr *ratev, void *addr, int32_t *len) {
+    if (ratev->family == RATEV_AF_NONE || ratev->family >= NFAMILIES) return -RATEV_EAFNOSUPPORT;
     struct sockaddr_storage s;
     memset(&s, 0, sizeof s);
-    socklen_t size = FAMILIES[ratio->family].size;
-    switch (ratio->family) {
-    case RATIO_AF_INET: {
+    socklen_t size = FAMILIES[ratev->family].size;
+    switch (ratev->family) {
+    case RATEV_AF_INET: {
         struct sockaddr_in *in = (struct sockaddr_in *)&s;
-        in->sin_port = htons(ratio->port);
-        memcpy(&in->sin_addr, ratio->bytes, 4);
+        in->sin_port = htons(ratev->port);
+        memcpy(&in->sin_addr, ratev->bytes, 4);
         break;
     }
-    case RATIO_AF_INET6: {
+    case RATEV_AF_INET6: {
         struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&s;
-        in6->sin6_port = htons(ratio->port);
-        in6->sin6_scope_id = ratio->scope;
-        memcpy(&in6->sin6_addr, ratio->bytes, 16);
+        in6->sin6_port = htons(ratev->port);
+        in6->sin6_scope_id = ratev->scope;
+        memcpy(&in6->sin6_addr, ratev->bytes, 16);
         break;
     }
-    case RATIO_AF_UNIX: {
+    case RATEV_AF_UNIX: {
         // The path with no NUL: Linux and Windows take one of 108 bytes, the BSDs of 104.
         struct sockaddr_un *un = (struct sockaddr_un *)&s;
-        if (ratio->len > UNIX_PATH) return -RATIO_EINVAL;
-        memcpy(un->sun_path, ratio->bytes, ratio->len);
-        size += (socklen_t)ratio->len;
+        if (ratev->len > UNIX_PATH) return -RATEV_EINVAL;
+        memcpy(un->sun_path, ratev->bytes, ratev->len);
+        size += (socklen_t)ratev->len;
         break;
     }
     }
-    ((struct sockaddr *)&s)->sa_family = (unsigned short)FAMILIES[ratio->family].native;
+    ((struct sockaddr *)&s)->sa_family = (unsigned short)FAMILIES[ratev->family].native;
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
     ((struct sockaddr *)&s)->sa_len = (uint8_t)size;
 #endif
@@ -154,36 +154,36 @@ int to_sockaddr(const struct ratio_addr *ratio, void *addr, int32_t *len) {
     return 0;
 }
 
-void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio) {
-    *ratio = (struct ratio_addr){0};
+void from_sockaddr(const void *addr, int32_t len, struct ratev_addr *ratev) {
+    *ratev = (struct ratev_addr){0};
     struct sockaddr_storage s;
     memset(&s, 0, sizeof s);
     // A sender the OS named with fewer bytes than a family's is unnamed.
     if (len < (int32_t)offsetof(struct sockaddr, sa_data) || len > (int32_t)sizeof s) return;
     memcpy(&s, addr, (size_t)len);
     int native = ((struct sockaddr *)&s)->sa_family;
-    uint16_t family = RATIO_AF_NONE;
-    /*@ loop invariant 1 <= f <= RATIO_AF_UNIX + 1 && family < f;
+    uint16_t family = RATEV_AF_NONE;
+    /*@ loop invariant 1 <= f <= RATEV_AF_UNIX + 1 && family < f;
         loop assigns f, family;
-        loop variant RATIO_AF_UNIX + 1 - f;
+        loop variant RATEV_AF_UNIX + 1 - f;
     */
     for (uint16_t f = 1; f < NFAMILIES; f++) family = FAMILIES[f].native == native && len >= (int32_t)FAMILIES[f].size ? f : family;
     size_t n = 0; // a Unix path's length
     switch (family) {
-    case RATIO_AF_INET: {
+    case RATEV_AF_INET: {
         struct sockaddr_in *in = (struct sockaddr_in *)&s;
-        ratio->port = ntohs(in->sin_port);
-        memcpy(ratio->bytes, &in->sin_addr, 4);
+        ratev->port = ntohs(in->sin_port);
+        memcpy(ratev->bytes, &in->sin_addr, 4);
         break;
     }
-    case RATIO_AF_INET6: {
+    case RATEV_AF_INET6: {
         struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&s;
-        ratio->port = ntohs(in6->sin6_port);
-        ratio->scope = in6->sin6_scope_id;
-        memcpy(ratio->bytes, &in6->sin6_addr, 16);
+        ratev->port = ntohs(in6->sin6_port);
+        ratev->scope = in6->sin6_scope_id;
+        memcpy(ratev->bytes, &in6->sin6_addr, 16);
         break;
     }
-    case RATIO_AF_UNIX: {
+    case RATEV_AF_UNIX: {
         // A path up to its NUL, if any; Linux's abstract names (a leading NUL) are all bytes.
         struct sockaddr_un *un = (struct sockaddr_un *)&s;
         size_t room = (size_t)len - offsetof(struct sockaddr_un, sun_path);
@@ -193,27 +193,27 @@ void from_sockaddr(const void *addr, int32_t len, struct ratio_addr *ratio) {
             loop variant room - n;
         */
         while (n < room && (un->sun_path[n] || !un->sun_path[0])) n++;
-        memcpy(ratio->bytes, un->sun_path, n);
+        memcpy(ratev->bytes, un->sun_path, n);
         break;
     }
     }
-    ratio->family = family;
-    ratio->len = (uint32_t)n;
+    ratev->family = family;
+    ratev->len = (uint32_t)n;
 }
 
-// A socket of the address's family and `type`, close-on-exec and blocking, or -RATIO_E*.
+// A socket of the address's family and `type`, close-on-exec and blocking, or -RATEV_E*.
 static int open_socket(uint32_t family, int type) {
-    if (!sockets_ready()) return -RATIO_ENOSYS;
-    if (family == RATIO_AF_NONE || family >= NFAMILIES) return -RATIO_EAFNOSUPPORT;
+    if (!sockets_ready()) return -RATEV_ENOSYS;
+    if (family == RATEV_AF_NONE || family >= NFAMILIES) return -RATEV_EAFNOSUPPORT;
     int native = FAMILIES[family].native;
 #ifdef _WIN32
     // Windows has Unix stream sockets only.
-    if (family == RATIO_AF_UNIX && type == SOCK_DGRAM) return -RATIO_EAFNOSUPPORT;
+    if (family == RATEV_AF_UNIX && type == SOCK_DGRAM) return -RATEV_EAFNOSUPPORT;
     sock s = WSASocketW(native, type, 0, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     if (s == BAD_SOCKET) return LAST_ERROR();
     if ((uintptr_t)s > INT32_MAX) {
         closesocket(s);
-        return -RATIO_EMFILE;
+        return -RATEV_EMFILE;
     }
     // A UDP socket whose datagram met a closed port would fail its next receive with a reset;
     // POSIX reports that only to a connected socket, which Windows still does.
@@ -233,7 +233,7 @@ static int open_socket(uint32_t family, int type) {
         return err;
     }
 #endif
-    if (family == RATIO_AF_INET6) {
+    if (family == RATEV_AF_INET6) {
         // IPv6 only, as Windows has it by default: an IPv4 peer needs an IPv4 socket.
         int on = 1;
         setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&on, sizeof on);
@@ -241,15 +241,15 @@ static int open_socket(uint32_t family, int type) {
     return (int)s;
 }
 
-// A binding's address of `addr_len` bytes as a struct ratio_addr in *a and the OS's sockaddr in
-// s, its length in *len: 0, or -RATIO_EINVAL if it is no ratio_addr, or to_sockaddr's error.
-static int addr_in(const void *addr, size_t addr_len, struct ratio_addr *a, struct sockaddr_storage *s, int32_t *len) {
-    if (addr_len != sizeof *a) return -RATIO_EINVAL;
+// A binding's address of `addr_len` bytes as a struct ratev_addr in *a and the OS's sockaddr in
+// s, its length in *len: 0, or -RATEV_EINVAL if it is no ratev_addr, or to_sockaddr's error.
+static int addr_in(const void *addr, size_t addr_len, struct ratev_addr *a, struct sockaddr_storage *s, int32_t *len) {
+    if (addr_len != sizeof *a) return -RATEV_EINVAL;
     memcpy(a, addr, sizeof *a);
     return to_sockaddr(a, s, len);
 }
 
-// `step` on a socket, closing it if the step fails: the socket, or -RATIO_E*.
+// `step` on a socket, closing it if the step fails: the socket, or -RATEV_E*.
 static int kept(int fd, int failed) {
     if (fd < 0 || !failed) return fd;
     int err = LAST_ERROR();
@@ -268,51 +268,51 @@ static int kept(int fd, int failed) {
 
 // A stream socket listening on `addr`, `shared` with others on it by SO_REUSEPORT.
 static int listen_on(const void *addr, size_t addr_len, int32_t backlog, int shared) {
-    struct ratio_addr a;
+    struct ratev_addr a;
     struct sockaddr_storage s;
     int32_t len;
     int bad = addr_in(addr, addr_len, &a, &s, &len);
     if (bad) return bad;
-    if (shared && (REUSEPORT < 0 || a.family == RATIO_AF_UNIX)) return -RATIO_EOPNOTSUPP;
+    if (shared && (REUSEPORT < 0 || a.family == RATEV_AF_UNIX)) return -RATEV_EOPNOTSUPP;
     int fd = open_socket(a.family, SOCK_STREAM);
 #ifndef _WIN32
     // No SO_REUSEADDR on Windows: there it lets another socket take the port, and Windows
     // binds over TIME_WAIT without it.
     int on = 1;
-    if (fd >= 0 && a.family != RATIO_AF_UNIX) fd = kept(fd, setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) < 0);
+    if (fd >= 0 && a.family != RATEV_AF_UNIX) fd = kept(fd, setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) < 0);
     if (fd >= 0 && shared) fd = kept(fd, setsockopt(fd, SOL_SOCKET, REUSEPORT, &on, sizeof on) < 0);
 #endif
     if (fd >= 0) fd = kept(fd, bind((sock)fd, (struct sockaddr *)&s, (socklen_t)len) != 0);
     return fd >= 0 ? kept(fd, listen((sock)fd, backlog) != 0) : fd;
 }
 
-int ratio_listen(const void *addr, size_t addr_len, int32_t backlog) {
+int ratev_listen(const void *addr, size_t addr_len, int32_t backlog) {
     return listen_on(addr, addr_len, backlog, 0);
 }
 
-int ratio_listen_shared(const void *addr, size_t addr_len, int32_t backlog) {
+int ratev_listen_shared(const void *addr, size_t addr_len, int32_t backlog) {
     return listen_on(addr, addr_len, backlog, 1);
 }
 
-int ratio_socket(uint32_t family) {
+int ratev_socket(uint32_t family) {
     return open_socket(family, SOCK_STREAM);
 }
 
-int ratio_bind_datagram(const void *addr, size_t addr_len) {
-    struct ratio_addr a;
+int ratev_bind_datagram(const void *addr, size_t addr_len) {
+    struct ratev_addr a;
     struct sockaddr_storage s;
     int32_t len;
     int bad = addr_in(addr, addr_len, &a, &s, &len);
     if (bad) return bad;
     // A Unix datagram socket that never binds can send, but not be answered.
-    int unbound = a.family == RATIO_AF_UNIX && a.len == 0;
+    int unbound = a.family == RATEV_AF_UNIX && a.len == 0;
     int fd = open_socket(a.family, SOCK_DGRAM);
     return unbound ? fd : kept(fd, fd >= 0 && bind((sock)fd, (struct sockaddr *)&s, (socklen_t)len) != 0);
 }
 
-int ratio_connect_datagram(int32_t fd, const void *addr, size_t addr_len) {
-    if (!sockets_ready()) return -RATIO_ENOSYS;
-    struct ratio_addr a;
+int ratev_connect_datagram(int32_t fd, const void *addr, size_t addr_len) {
+    if (!sockets_ready()) return -RATEV_ENOSYS;
+    struct ratev_addr a;
     struct sockaddr_storage s;
     int32_t len;
     int bad = addr_in(addr, addr_len, &a, &s, &len);
@@ -320,73 +320,73 @@ int ratio_connect_datagram(int32_t fd, const void *addr, size_t addr_len) {
     return connect((sock)fd, (struct sockaddr *)&s, (socklen_t)len) != 0 ? LAST_ERROR() : 0;
 }
 
-int ratio_local_addr(int32_t fd, void *addr, size_t addr_len) {
-    if (!sockets_ready()) return -RATIO_ENOSYS;
-    if (addr_len != sizeof(struct ratio_addr)) return -RATIO_EINVAL;
+int ratev_local_addr(int32_t fd, void *addr, size_t addr_len) {
+    if (!sockets_ready()) return -RATEV_ENOSYS;
+    if (addr_len != sizeof(struct ratev_addr)) return -RATEV_EINVAL;
     struct sockaddr_storage s;
     socklen_t len = sizeof s;
     if (getsockname((sock)fd, (struct sockaddr *)&s, &len) != 0) return LAST_ERROR();
-    struct ratio_addr a;
+    struct ratev_addr a;
     from_sockaddr(&s, (int32_t)len, &a);
     memcpy(addr, &a, sizeof a);
     return 0;
 }
 
-int ratio_tcp_listen(uint32_t ip, uint16_t port, int32_t backlog) {
-    struct ratio_addr a = {.family = RATIO_AF_INET, .port = port};
+int ratev_tcp_listen(uint32_t ip, uint16_t port, int32_t backlog) {
+    struct ratev_addr a = {.family = RATEV_AF_INET, .port = port};
     uint32_t net = htonl(ip);
     memcpy(a.bytes, &net, 4);
-    return ratio_listen(&a, sizeof a, backlog);
+    return ratev_listen(&a, sizeof a, backlog);
 }
 
-int ratio_tcp_socket(void) {
-    return ratio_socket(RATIO_AF_INET);
+int ratev_tcp_socket(void) {
+    return ratev_socket(RATEV_AF_INET);
 }
 
-int ratio_local_port(int32_t fd) {
-    struct ratio_addr a;
-    int r = ratio_local_addr(fd, &a, sizeof a);
+int ratev_local_port(int32_t fd) {
+    struct ratev_addr a;
+    int r = ratev_local_addr(fd, &a, sizeof a);
     return r < 0 ? r : a.port;
 }
 
-// RATIO_OPT_* -> the OS's option for an IPv4 socket (or any other family's), and for an IPv6
+// RATEV_OPT_* -> the OS's option for an IPv4 socket (or any other family's), and for an IPv6
 // one: level and name, the name -1 where the OS has none.
 static const struct {
     int level4, name4, level6, name6;
 } OPTIONS[] = {
-    [RATIO_OPT_GRO] = {IPPROTO_UDP, UDP_GRO_OPT, IPPROTO_UDP, UDP_GRO_OPT},
-    [RATIO_OPT_RECV_TOS] = {IPPROTO_IP, RECVTOS4, IPPROTO_IPV6, RECVTOS6},
-    [RATIO_OPT_PKTINFO] = {IPPROTO_IP, PKTINFO4, IPPROTO_IPV6, PKTINFO6},
-    [RATIO_OPT_TOS] = {IPPROTO_IP, TOS4, IPPROTO_IPV6, TOS6},
-    [RATIO_OPT_RCVBUF] = {SOL_SOCKET, SO_RCVBUF, SOL_SOCKET, SO_RCVBUF},
-    [RATIO_OPT_SNDBUF] = {SOL_SOCKET, SO_SNDBUF, SOL_SOCKET, SO_SNDBUF},
-    [RATIO_OPT_INCOMING_CPU] = {SOL_SOCKET, INCOMING_CPU, SOL_SOCKET, INCOMING_CPU},
+    [RATEV_OPT_GRO] = {IPPROTO_UDP, UDP_GRO_OPT, IPPROTO_UDP, UDP_GRO_OPT},
+    [RATEV_OPT_RECV_TOS] = {IPPROTO_IP, RECVTOS4, IPPROTO_IPV6, RECVTOS6},
+    [RATEV_OPT_PKTINFO] = {IPPROTO_IP, PKTINFO4, IPPROTO_IPV6, PKTINFO6},
+    [RATEV_OPT_TOS] = {IPPROTO_IP, TOS4, IPPROTO_IPV6, TOS6},
+    [RATEV_OPT_RCVBUF] = {SOL_SOCKET, SO_RCVBUF, SOL_SOCKET, SO_RCVBUF},
+    [RATEV_OPT_SNDBUF] = {SOL_SOCKET, SO_SNDBUF, SOL_SOCKET, SO_SNDBUF},
+    [RATEV_OPT_INCOMING_CPU] = {SOL_SOCKET, INCOMING_CPU, SOL_SOCKET, INCOMING_CPU},
 };
 #define NOPTIONS (sizeof OPTIONS / sizeof *OPTIONS)
 
-int ratio_set_option(int32_t fd, uint32_t option, int32_t value) {
-    if (!sockets_ready()) return -RATIO_ENOSYS;
-    if (option == 0 || option >= NOPTIONS) return -RATIO_EINVAL;
+int ratev_set_option(int32_t fd, uint32_t option, int32_t value) {
+    if (!sockets_ready()) return -RATEV_ENOSYS;
+    if (option == 0 || option >= NOPTIONS) return -RATEV_EINVAL;
     struct sockaddr_storage s;
     socklen_t len = sizeof s;
     if (getsockname((sock)fd, (struct sockaddr *)&s, &len) != 0) return LAST_ERROR();
     int v6 = s.ss_family == AF_INET6;
     int level = v6 ? OPTIONS[option].level6 : OPTIONS[option].level4, name = v6 ? OPTIONS[option].name6 : OPTIONS[option].name4;
-    if (name < 0) return -RATIO_EOPNOTSUPP;
+    if (name < 0) return -RATEV_EOPNOTSUPP;
     return setsockopt((sock)fd, level, name, (const char *)&value, sizeof value) != 0 ? LAST_ERROR() : 0;
 }
 
 #ifdef _WIN32
 // Windows sends and receives datagrams with WSASendTo and WSARecvFrom, which carry no control
 // messages: one datagram, its sender, and nothing else (CONTRACT.md §14, "IOCP").
-int to_control(const struct ratio_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len) {
+int to_control(const struct ratev_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len) {
     (void)control;
     *len = 0;
     int gso = dgram->segment && dgram->segment < payload;
-    return gso || dgram->tos || dgram->local.family != RATIO_AF_NONE || dgram->ifindex ? -RATIO_EOPNOTSUPP : 0;
+    return gso || dgram->tos || dgram->local.family != RATEV_AF_NONE || dgram->ifindex ? -RATEV_EOPNOTSUPP : 0;
 }
 
-void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram) {
+void from_control(const uint8_t *control, uint32_t len, struct ratev_dgram *dgram) {
     (void)control, (void)len, (void)dgram;
 }
 #else
@@ -411,48 +411,48 @@ typedef uint8_t tos4;
 typedef int tos4;
 #endif
 
-int to_control(const struct ratio_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len) {
+int to_control(const struct ratev_dgram *dgram, size_t payload, uint8_t *control, uint32_t *len) {
     *len = 0;
     if (dgram->segment && dgram->segment < payload) {
 #ifdef UDP_SEGMENT
-        if (dgram->segment > UINT16_MAX) return -RATIO_EINVAL;
+        if (dgram->segment > UINT16_MAX) return -RATEV_EINVAL;
         uint16_t segment = (uint16_t)dgram->segment;
         add_control(control, len, IPPROTO_UDP, UDP_SEGMENT, &segment, sizeof segment);
 #else
-        return -RATIO_EOPNOTSUPP;
+        return -RATEV_EOPNOTSUPP;
 #endif
     }
     // The TOS both ways: the OS reads the one of its socket's family and skips the other.
-    if (dgram->tos > UINT8_MAX) return -RATIO_EINVAL;
+    if (dgram->tos > UINT8_MAX) return -RATEV_EINVAL;
     tos4 tos = (tos4)dgram->tos;
     int tclass = (int)dgram->tos;
     if (dgram->tos) add_control(control, len, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
     if (dgram->tos) add_control(control, len, IPPROTO_IPV6, IPV6_TCLASS, &tclass, sizeof tclass);
     // The source, and the interface: of the source's family, or else the destination's.
     uint16_t family = dgram->local.family ? dgram->local.family : dgram->peer.family;
-    if (dgram->local.family == RATIO_AF_NONE && !dgram->ifindex) return 0;
+    if (dgram->local.family == RATEV_AF_NONE && !dgram->ifindex) return 0;
     switch (family) {
-    case RATIO_AF_INET: {
+    case RATEV_AF_INET: {
 #ifdef IP_PKTINFO
         struct in_pktinfo info = {.ipi_ifindex = (int)dgram->ifindex};
         memcpy(&info.ipi_spec_dst, dgram->local.bytes, 4);
         add_control(control, len, IPPROTO_IP, IP_PKTINFO, &info, sizeof info);
 #else
-        if (dgram->ifindex) return -RATIO_EOPNOTSUPP;
+        if (dgram->ifindex) return -RATEV_EOPNOTSUPP;
         struct in_addr source;
         memcpy(&source, dgram->local.bytes, 4);
         add_control(control, len, IPPROTO_IP, IP_SENDSRCADDR, &source, sizeof source);
 #endif
         return 0;
     }
-    case RATIO_AF_INET6: {
+    case RATEV_AF_INET6: {
         struct in6_pktinfo info = {.ipi6_ifindex = dgram->ifindex};
         memcpy(&info.ipi6_addr, dgram->local.bytes, 16);
         add_control(control, len, IPPROTO_IPV6, IPV6_PKTINFO, &info, sizeof info);
         return 0;
     }
     }
-    return -RATIO_EINVAL;
+    return -RATEV_EINVAL;
 }
 
 // The control messages RECVMSG reads, by level and type: what each fills in.
@@ -478,7 +478,7 @@ static const struct {
 };
 #define NCONTROLS (sizeof(CONTROLS) / sizeof(CONTROLS[0]))
 
-void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgram) {
+void from_control(const uint8_t *control, uint32_t len, struct ratev_dgram *dgram) {
     struct msghdr m = {.msg_control = (void *)control, .msg_controllen = len < CONTROL ? len : CONTROL};
     // A message's data stops at the filled bytes' end, whatever its length says.
     const uint8_t *end = control + m.msg_controllen;
@@ -508,7 +508,7 @@ void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgra
                 struct in_pktinfo info;
                 if (n < sizeof info) break;
                 memcpy(&info, data, sizeof info);
-                dgram->local = (struct ratio_addr){.family = RATIO_AF_INET};
+                dgram->local = (struct ratev_addr){.family = RATEV_AF_INET};
                 memcpy(dgram->local.bytes, &info.ipi_addr, 4);
                 dgram->ifindex = (uint32_t)info.ipi_ifindex;
                 break;
@@ -516,14 +516,14 @@ void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgra
 #endif
             case DST4:
                 if (n < 4) break;
-                dgram->local = (struct ratio_addr){.family = RATIO_AF_INET};
+                dgram->local = (struct ratev_addr){.family = RATEV_AF_INET};
                 memcpy(dgram->local.bytes, data, 4);
                 break;
             case INFO6: {
                 struct in6_pktinfo info;
                 if (n < sizeof info) break;
                 memcpy(&info, data, sizeof info);
-                dgram->local = (struct ratio_addr){.family = RATIO_AF_INET6};
+                dgram->local = (struct ratev_addr){.family = RATEV_AF_INET6};
                 memcpy(dgram->local.bytes, &info.ipi6_addr, 16);
                 dgram->ifindex = info.ipi6_ifindex;
                 break;
@@ -536,11 +536,11 @@ void from_control(const uint8_t *control, uint32_t len, struct ratio_dgram *dgra
 #endif
 
 #ifdef __linux__
-int ratio_pin_thread(uint32_t first, uint32_t count) {
+int ratev_pin_thread(uint32_t first, uint32_t count) {
     cpu_set_t allowed, pinned;
     if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return LAST_ERROR();
     CPU_ZERO(&pinned);
-    int cpu = -RATIO_EINVAL;
+    int cpu = -RATEV_EINVAL;
     uint32_t seen = 0;
     for (int c = 0; c < CPU_SETSIZE; c++) {
         if (!CPU_ISSET(c, &allowed)) continue;
@@ -554,8 +554,8 @@ int ratio_pin_thread(uint32_t first, uint32_t count) {
     return sched_setaffinity(0, sizeof pinned, &pinned) != 0 ? LAST_ERROR() : cpu;
 }
 #else
-int ratio_pin_thread(uint32_t first, uint32_t count) {
+int ratev_pin_thread(uint32_t first, uint32_t count) {
     (void)first, (void)count;
-    return -RATIO_EOPNOTSUPP;
+    return -RATEV_EOPNOTSUPP;
 }
 #endif

@@ -39,7 +39,7 @@ static int open_fd;
 struct shared *backend_open(uint32_t entries, int *err) {
     (void)entries;
     struct shared *d = calloc(1, sizeof *d);
-    if (!d) *err = -RATIO_ENOMEM;
+    if (!d) *err = -RATEV_ENOMEM;
     else d->fds[0] = d->fds[1] = open_fd;
     return d;
 }
@@ -50,23 +50,23 @@ int backend_notify(struct shared *d) {
     (void)d;
     return 0;
 }
-int backend_room(struct shared *d, const struct ratio_op *op) {
+int backend_room(struct shared *d, const struct ratev_op *op) {
     (void)d, (void)op;
-    return Frama_C_nondet(0, -RATIO_EBUSY);
+    return Frama_C_nondet(0, -RATEV_EBUSY);
 }
-void backend_queue(struct shared *d, const struct ratio_op *op, struct held *held) {
+void backend_queue(struct shared *d, const struct ratev_op *op, struct held *held) {
     (void)d, (void)op, (void)held;
 }
-int ratio_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
     (void)min_complete, (void)min_usec, (void)max_ns;
-    return owned(handle) ? 0 : -RATIO_EBADF;
+    return owned(handle) ? 0 : -RATEV_EBADF;
 }
-int ratio_driver_wait(int64_t handle, uint32_t min_complete) {
-    return ratio_driver_wait_min(handle, min_complete, 0, -1);
+int ratev_driver_wait(int64_t handle, uint32_t min_complete) {
+    return ratev_driver_wait_min(handle, min_complete, 0, -1);
 }
-int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
+int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
     struct shared *d = owned(handle);
-    if (!d) return -RATIO_EBADF;
+    if (!d) return -RATEV_EBADF;
     size_t n = 0;
     for (size_t i = 0; i < d->held_cap && n < cap; i++) {
         struct held *h = &d->held[i];
@@ -75,7 +75,7 @@ int ratio_driver_reap(int64_t handle, struct ratio_done *out, size_t cap) {
         if (h->output && h->msg) ((struct head *)h->bytes)->addr_len = Frama_C_interval(0, 128);
         if (h->output && h->msg == sizeof(struct mhead)) ((struct mhead *)h->bytes)->control_len = Frama_C_interval(0, CONTROL);
         int32_t result = Frama_C_interval(-4095, h->output ? (int32_t)h->len : INT_MAX);
-        out[n++] = (struct ratio_done){h->user, result, 0};
+        out[n++] = (struct ratev_done){h->user, result, 0};
         reaped(d, h->user, result, Frama_C_interval(0, 3));
     }
     return (int)n;
@@ -90,64 +90,64 @@ static uint64_t any_u64(void) {
 
 int main(void) {
     static uint8_t data[ROOM], out[ROOM], msg[ROOM];
-    static struct ratio_done done[64];
+    static struct ratev_done done[64];
     Frama_C_make_unknown((char *)data, ROOM);
     // Two opens, at call sites of their own, so Eva keeps their drivers apart: one whose fds are
     // past the bitmap, which open destroys, and the one the calls below use.
     open_fd = INT_MAX;
-    ratio_driver_open(Frama_C_unsigned_int_interval(0, UINT_MAX));
+    ratev_driver_open(Frama_C_unsigned_int_interval(0, UINT_MAX));
     open_fd = Frama_C_interval(0, 1023);
-    int64_t live = ratio_driver_open(Frama_C_unsigned_int_interval(0, UINT_MAX));
+    int64_t live = ratev_driver_open(Frama_C_unsigned_int_interval(0, UINT_MAX));
     uint64_t id = 0;
     uint8_t *ptr = NULL;
     size_t size = 0;
     while (Frama_C_nondet(0, 1)) {
         int64_t handle = Frama_C_nondet(0, 1) ? live : Frama_C_long_long_interval(LLONG_MIN, LLONG_MAX);
         uint64_t user = any_u64();
-        struct ratio_op op = {user, any_u64(), any_u64(), any_u64(), Frama_C_interval(INT_MIN, INT_MAX),
+        struct ratev_op op = {user, any_u64(), any_u64(), any_u64(), Frama_C_interval(INT_MIN, INT_MAX),
                               Frama_C_unsigned_int_interval(0, UINT_MAX)};
         size_t len = Frama_C_size_t_interval(0, ROOM);
         // NULL and a buffer at call sites of their own: Eva would join them into one pointer.
         switch (Frama_C_interval(0, 15)) {
-        case 0: ratio_driver_push(handle, &op, data, len); break;
-        case 1: ratio_driver_push(handle, &op, NULL, len); break;
-        case 2: ratio_driver_push_buf(handle, &op, id, any_u64()); break;
-        case 3: ratio_driver_push_buf(handle, &op, any_u64(), any_u64()); break;
-        case 4: ratio_driver_reap(handle, done, Frama_C_size_t_interval(0, 64)); break;
-        case 5: ratio_driver_take(handle, user, out, len); break;
-        case 6: ratio_driver_take(handle, user, NULL, 0); break;
-        case 7: ratio_driver_take_msg(handle, user, out, len, msg, Frama_C_size_t_interval(0, ROOM)); break;
-        case 8: ratio_buf_alloc(handle, any_u64(), &id, &ptr); break;
-        case 9: ratio_driver_take_buf(handle, user, &id, &ptr, &size); break;
-        case 10: ratio_driver_take_buf_msg(handle, user, &id, &ptr, &size, msg, Frama_C_size_t_interval(0, ROOM)); break;
-        case 11: ratio_buf_free(handle, id); break;
-        case 12: ratio_buf_free(handle, any_u64()); break;
-        case 13: ratio_buf_return(Frama_C_nondet(0, 1) ? id : any_u64()); break;
-        case 14: ratio_driver_notify(handle); break;
-        default: ratio_driver_drain(handle, Frama_C_interval(INT_MIN, INT_MAX)); break;
+        case 0: ratev_driver_push(handle, &op, data, len); break;
+        case 1: ratev_driver_push(handle, &op, NULL, len); break;
+        case 2: ratev_driver_push_buf(handle, &op, id, any_u64()); break;
+        case 3: ratev_driver_push_buf(handle, &op, any_u64(), any_u64()); break;
+        case 4: ratev_driver_reap(handle, done, Frama_C_size_t_interval(0, 64)); break;
+        case 5: ratev_driver_take(handle, user, out, len); break;
+        case 6: ratev_driver_take(handle, user, NULL, 0); break;
+        case 7: ratev_driver_take_msg(handle, user, out, len, msg, Frama_C_size_t_interval(0, ROOM)); break;
+        case 8: ratev_buf_alloc(handle, any_u64(), &id, &ptr); break;
+        case 9: ratev_driver_take_buf(handle, user, &id, &ptr, &size); break;
+        case 10: ratev_driver_take_buf_msg(handle, user, &id, &ptr, &size, msg, Frama_C_size_t_interval(0, ROOM)); break;
+        case 11: ratev_buf_free(handle, id); break;
+        case 12: ratev_buf_free(handle, any_u64()); break;
+        case 13: ratev_buf_return(Frama_C_nondet(0, 1) ? id : any_u64()); break;
+        case 14: ratev_driver_notify(handle); break;
+        default: ratev_driver_drain(handle, Frama_C_interval(INT_MIN, INT_MAX)); break;
         }
-        struct ratio_lent lent = {ptr, size};
-        ratio_buf_bytes(&lent);
+        struct ratev_lent lent = {ptr, size};
+        ratev_buf_bytes(&lent);
     }
-    ratio_driver_close(live);
+    ratev_driver_close(live);
 
     // socket.c and posix.c on any bytes, the OS answering as Frama-C's libc specs allow.
     size_t addr_len = Frama_C_size_t_interval(0, ROOM);
     int32_t fd = Frama_C_interval(INT_MIN, INT_MAX), n = Frama_C_interval(INT_MIN, INT_MAX);
-    ratio_listen(data, addr_len, n);
-    ratio_listen_shared(data, addr_len, n);
-    ratio_bind_datagram(data, addr_len);
-    ratio_connect_datagram(fd, data, addr_len);
-    ratio_local_addr(fd, out, addr_len);
-    ratio_local_port(fd);
-    ratio_socket(Frama_C_unsigned_int_interval(0, UINT_MAX));
-    ratio_tcp_listen(Frama_C_unsigned_int_interval(0, UINT_MAX), Frama_C_unsigned_short_interval(0, USHRT_MAX), n);
-    ratio_tcp_socket();
-    ratio_set_option(fd, Frama_C_unsigned_int_interval(0, UINT_MAX), n);
-    ratio_pin_thread(Frama_C_unsigned_int_interval(0, UINT_MAX), Frama_C_unsigned_int_interval(0, UINT_MAX));
-    ratio_close(fd);
-    ratio_clock_ns();
-    ratio_driver_version();
+    ratev_listen(data, addr_len, n);
+    ratev_listen_shared(data, addr_len, n);
+    ratev_bind_datagram(data, addr_len);
+    ratev_connect_datagram(fd, data, addr_len);
+    ratev_local_addr(fd, out, addr_len);
+    ratev_local_port(fd);
+    ratev_socket(Frama_C_unsigned_int_interval(0, UINT_MAX));
+    ratev_tcp_listen(Frama_C_unsigned_int_interval(0, UINT_MAX), Frama_C_unsigned_short_interval(0, USHRT_MAX), n);
+    ratev_tcp_socket();
+    ratev_set_option(fd, Frama_C_unsigned_int_interval(0, UINT_MAX), n);
+    ratev_pin_thread(Frama_C_unsigned_int_interval(0, UINT_MAX), Frama_C_unsigned_int_interval(0, UINT_MAX));
+    ratev_close(fd);
+    ratev_clock_ns();
+    ratev_driver_version();
     // As epoll.c calls it: OPENAT's path ends in a NUL (push checked), STATX has STAT_ROOM bytes.
     data[ROOM - 1] = 0;
     file_op(Frama_C_unsigned_int_interval(0, UINT_MAX), fd, data, any_u64(), any_u64());

@@ -5,7 +5,7 @@
 # process on CPU 2 (a P-core), its helper on the E-cores 16-27. One CSV line per run on stdout:
 # round,backend,dir,mode,datagrams_per_s,mb_per_s,cpu_ms_per_mb.
 #
-#   make -C sys && cc -O2 -Isys -o build/driver_quic bench/driver_quic.c sys/build/libratio_driver.a -lpthread
+#   make && cc -O2 -I. -o build/driver_quic bench/driver_quic.c build/libratev.a -lpthread
 #   sh bench/quic.sh build/driver_quic > bench/results-quic.csv
 set -u
 BIN=${1:?usage: quic.sh path/to/driver_quic}
@@ -34,7 +34,7 @@ for r in $(seq 1 "$ROUNDS"); do
         taskset -c 16-27 "$BIN" "$helper" "$PORT" $((SECONDS_EACH + 2)) & h=$!
         pids="$h"
         sleep 0.3
-        line=$(RATIO_BACKEND=$backend taskset -c 2 "$BIN" "$dir" "$PORT" "$mode" "$SECONDS_EACH")
+        line=$(RATEV_BACKEND=$backend taskset -c 2 "$BIN" "$dir" "$PORT" "$mode" "$SECONDS_EACH")
         kill "$h" 2>/dev/null; wait "$h" 2>/dev/null
         pids=""
         echo "$r,$backend,$dir,$mode,$(echo "$line" | cut -d' ' -f3- | tr ' ' ,)"

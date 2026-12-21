@@ -8,8 +8,8 @@
 // for malloc's own; a use after free in the pool shows as a race with the block's next owner.
 // GenMC's libc has no calloc or realloc: see first_realloc, and each backend's open.
 
-#ifndef RATIO_GENMC_HARNESS_H
-#define RATIO_GENMC_HARNESS_H
+#ifndef RATEV_GENMC_HARNESS_H
+#define RATEV_GENMC_HARNESS_H
 
 #include <assert.h>
 #include <genmc.h>
@@ -82,10 +82,10 @@ static void *first_realloc(void *old, size_t n) {
 // socket.c's and posix.c's work, which no harness reaches: GenMC can't make their calls.
 #include "common.h"
 #define UNREACHED { assert(!"not modelled"); __builtin_unreachable(); }
-int to_sockaddr(const struct ratio_addr *r, void *a, int32_t *l) UNREACHED
-void from_sockaddr(const void *a, int32_t l, struct ratio_addr *r) UNREACHED
-int to_control(const struct ratio_dgram *g, size_t p, uint8_t *c, uint32_t *l) UNREACHED
-void from_control(const uint8_t *c, uint32_t l, struct ratio_dgram *g) UNREACHED
+int to_sockaddr(const struct ratev_addr *r, void *a, int32_t *l) UNREACHED
+void from_sockaddr(const void *a, int32_t l, struct ratev_addr *r) UNREACHED
+int to_control(const struct ratev_dgram *g, size_t p, uint8_t *c, uint32_t *l) UNREACHED
+void from_control(const uint8_t *c, uint32_t l, struct ratev_dgram *g) UNREACHED
 int open_flags(uint64_t flags) UNREACHED
 
 #define malloc pool_malloc

@@ -2,8 +2,8 @@
 // what the proofs take as given about the compiler, libc and threads, each as narrow as
 // the code needs and each with why it holds (docs/DRIVER_PROOFS.md, "Assumptions").
 
-#ifndef RATIO_PROOF_H
-#define RATIO_PROOF_H
+#ifndef RATEV_PROOF_H
+#define RATEV_PROOF_H
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +23,7 @@
     ensures 0 <= \result <= 63;
     ensures (1 << (63 - \result)) <= x < (1 << (64 - \result));
     // Two cases of the same fact, which provers can't derive (they need the powers of 2 to
-    // grow), at class_of's bounds: x below 2^26, RATIO_MAX_DATA, has at least 38 leading
+    // grow), at class_of's bounds: x below 2^26, RATEV_MAX_DATA, has at least 38 leading
     // zeros, and x of at least 2^6 at most 57.
     ensures x < 0x4000000 ==> \result >= 38;
     ensures x >= 64 ==> \result <= 57;

@@ -1,8 +1,8 @@
-// A one-thread echo server on libratio_driver (sys/driver.h), to measure the driver's own
+// A one-thread echo server on libratev (ratev.h), to measure the driver's own
 // choices apart from ratio's runtime: copies against lent buffers (THROUGHPUT_NERFS.md #3),
 // SEND against SEND_ZC (#26). Not a server to use: it handles only what echo_load does.
 //
-//   make -C sys && cc -O2 -Isys -o driver_echo bench/driver_echo.c sys/build/libratio_driver.a
+//   make && cc -O2 -I. -o driver_echo bench/driver_echo.c build/libratev.a
 //   taskset -c 2 ./driver_echo PORT MODE
 //
 // Like uring_proto.c, it reads at most SZ bytes per connection (16 KB, or -DSZ=65536) and
@@ -27,7 +27,7 @@
 //      back. Implies l. Needs the multishot2 branch's driver (below)
 // Otherwise one wait per batch submits everything pushed and blocks for one completion,
 // and the batch is handled oldest first (FIFO).
-#include "driver.h"
+#include "ratev.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,12 +38,12 @@
 #endif
 // m needs the driver of the local `multishot2` branch (ABI 2.3, not landed: bench/PROFILE.md,
 // "Multishot recv"). Against main's driver, m is refused at start.
-#ifndef RATIO_DONE_MORE
-#define RATIO_DONE_MORE 0
-#define RATIO_RECV_MULTI RATIO_OPCODES
-static int ratio_buf_ring(int64_t d, uint32_t count, uint32_t size) {
+#ifndef RATEV_DONE_MORE
+#define RATEV_DONE_MORE 0
+#define RATEV_RECV_MULTI RATEV_OPCODES
+static int ratev_buf_ring(int64_t d, uint32_t count, uint32_t size) {
     (void)d, (void)count, (void)size;
-    return -RATIO_EOPNOTSUPP;
+    return -RATEV_EOPNOTSUPP;
 }
 #endif
 #define CONNS 4096
@@ -76,7 +76,7 @@ static struct { int first, last, armed, sending, starved; } mconn[CONNS];
 static int starved[CONNS], nstarved;
 // Reaped completions waiting to be handled, a ring handled from its head.
 #define QUEUE (1 << 16)
-static struct ratio_done queue[QUEUE];
+static struct ratev_done queue[QUEUE];
 static uint32_t head, tail;
 // Completions each connection has had put at the head in a row (eN).
 static int runs[CONNS];
@@ -85,15 +85,15 @@ static uint8_t copies[CONNS][2][SZ];
 static uint32_t notifying[2 * CONNS];
 static int nnotifying;
 
-static void push_op(const struct ratio_op *op, const uint8_t *data, size_t len) {
+static void push_op(const struct ratev_op *op, const uint8_t *data, size_t len) {
     int r;
-    while ((r = ratio_driver_push(d, op, data, len)) == -RATIO_EBUSY) ratio_driver_wait(d, 0);
+    while ((r = ratev_driver_push(d, op, data, len)) == -RATEV_EBUSY) ratev_driver_wait(d, 0);
     if (r) fprintf(stderr, "push: %d\n", r), exit(1);
 }
 
-static void push_lent(const struct ratio_op *op, uint64_t id, size_t len) {
+static void push_lent(const struct ratev_op *op, uint64_t id, size_t len) {
     int r;
-    while ((r = ratio_driver_push_buf(d, op, id, len)) == -RATIO_EBUSY) ratio_driver_wait(d, 0);
+    while ((r = ratev_driver_push_buf(d, op, id, len)) == -RATEV_EBUSY) ratev_driver_wait(d, 0);
     if (r) fprintf(stderr, "push_buf: %d\n", r), exit(1);
 }
 
@@ -105,7 +105,7 @@ static uint32_t slot(int c, int k) {
 static void recv_into(int c, int k) {
     struct conn *n = &conns[c];
     n->buf[k].phase = RECEIVING;
-    struct ratio_op op = {.user = USER(RECV_OP, slot(c, k)), .fd = n->fd, .len = SZ, .opcode = RATIO_RECV};
+    struct ratev_op op = {.user = USER(RECV_OP, slot(c, k)), .fd = n->fd, .len = SZ, .opcode = RATEV_RECV};
     if (lent) push_lent(&op, n->buf[k].id, SZ);
     else push_op(&op, NULL, 0);
 }
@@ -114,7 +114,7 @@ static void recv_into(int c, int k) {
 static void send_from(int c, int k) {
     struct conn *n = &conns[c];
     n->buf[k].phase = SENDING;
-    struct ratio_op op = {.user = USER(SEND_OP, slot(c, k)), .fd = n->fd, .opcode = zc ? RATIO_SEND_ZC : RATIO_SEND};
+    struct ratev_op op = {.user = USER(SEND_OP, slot(c, k)), .fd = n->fd, .opcode = zc ? RATEV_SEND_ZC : RATEV_SEND};
     size_t left = n->buf[k].len - n->buf[k].off;
     // A lent buffer sends from its start: a short send's rest moves down (rare).
     if (lent && n->buf[k].off) memmove(n->buf[k].ptr, n->buf[k].ptr + n->buf[k].off, left), n->buf[k].len = left, n->buf[k].off = 0;
@@ -123,7 +123,7 @@ static void send_from(int c, int k) {
 }
 
 static void close_conn(int c) {
-    struct ratio_op op = {.user = USER(CLOSE_OP, slot(c, 0)), .fd = conns[c].fd, .opcode = RATIO_CLOSE};
+    struct ratev_op op = {.user = USER(CLOSE_OP, slot(c, 0)), .fd = conns[c].fd, .opcode = RATEV_CLOSE};
     conns[c].closing = 1;
     push_op(&op, NULL, 0);
 }
@@ -131,11 +131,11 @@ static void close_conn(int c) {
 // Takes op `user`'s data: the bytes into the buffer (copy), or the buffer back (lent).
 // -EBUSY while a SEND_ZC's notification hasn't come.
 static int take(uint64_t user, int c, int k) {
-    if (!lent) return ratio_driver_take(d, user, conns[c].buf[k].ptr, SZ);
+    if (!lent) return ratev_driver_take(d, user, conns[c].buf[k].ptr, SZ);
     uint64_t id;
     uint8_t *ptr;
     size_t size;
-    return ratio_driver_take_buf(d, user, &id, &ptr, &size);
+    return ratev_driver_take_buf(d, user, &id, &ptr, &size);
 }
 
 static int conn_of(uint64_t user) {
@@ -146,8 +146,8 @@ static int conn_of(uint64_t user) {
 // Reaps a batch into the queue: at the tail (FIFO), or, for the completions of a depth-first
 // step, at the head while their connection is under the cap, else at the tail.
 static void reap_into(int step) {
-    struct ratio_done got[256];
-    int n = ratio_driver_reap(d, got, 256), front[256];
+    struct ratev_done got[256];
+    int n = ratev_driver_reap(d, got, 256), front[256];
     for (int i = 0; i < n; i++) {
         int c = conn_of(got[i].user);
         front[i] = step && (!cap || runs[c] < cap);
@@ -161,7 +161,7 @@ static void reap_into(int step) {
 
 // m: arms connection c's RECV_MULTI.
 static void arm(int c) {
-    struct ratio_op op = {.user = USER(RECV_OP, slot(c, 0)), .fd = conns[c].fd, .opcode = RATIO_RECV_MULTI};
+    struct ratev_op op = {.user = USER(RECV_OP, slot(c, 0)), .fd = conns[c].fd, .opcode = RATEV_RECV_MULTI};
     mconn[c].armed = 1;
     push_op(&op, NULL, 0);
 }
@@ -169,7 +169,7 @@ static void arm(int c) {
 // m: sends connection c's oldest received buffer, from where its last send stopped.
 static void send_next(int c) {
     struct pend *p = &pend[mconn[c].first];
-    struct ratio_op op = {.user = USER(SEND_OP, slot(c, 1)), .fd = conns[c].fd, .opcode = RATIO_SEND};
+    struct ratev_op op = {.user = USER(SEND_OP, slot(c, 1)), .fd = conns[c].fd, .opcode = RATEV_SEND};
     mconn[c].sending = 1;
     push_lent(&op, p->id, p->len);
 }
@@ -180,7 +180,7 @@ static void drop(int c) {
     while (mconn[c].first >= 0 && !mconn[c].sending) {
         int i = mconn[c].first;
         mconn[c].first = pend[i].next;
-        ratio_buf_free(d, pend[i].id), ring_free++;
+        ratev_buf_free(d, pend[i].id), ring_free++;
         pend[i].next = pend_free, pend_free = i;
     }
     if (mconn[c].first < 0) mconn[c].last = -1;
@@ -189,7 +189,7 @@ static void drop(int c) {
 }
 
 static void listen_again(int listener) {
-    struct ratio_op op = {.user = USER(LISTEN_OP, 0), .fd = listener, .opcode = RATIO_READABLE};
+    struct ratev_op op = {.user = USER(LISTEN_OP, 0), .fd = listener, .opcode = RATEV_READABLE};
     push_op(&op, NULL, 0);
 }
 
@@ -203,15 +203,15 @@ int main(int argc, char **argv) {
     char *e = strchr(argv[2], 'e');
     depth = e != NULL;
     cap = e ? atoi(e + 1) : 0;
-    d = ratio_driver_open(4096);
-    int listener = ratio_tcp_listen(0x7f000001, (uint16_t)atoi(argv[1]), 1024);
+    d = ratev_driver_open(4096);
+    int listener = ratev_tcp_listen(0x7f000001, (uint16_t)atoi(argv[1]), 1024);
     if (d < 0 || listener < 0) return fprintf(stderr, "open %lld, listen %d\n", (long long)d, listener), 1;
-    if (multi && ratio_buf_ring(d, (uint32_t)ring_count, SZ)) return fprintf(stderr, "no buffer ring\n"), 1;
+    if (multi && ratev_buf_ring(d, (uint32_t)ring_count, SZ)) return fprintf(stderr, "no buffer ring\n"), 1;
     for (int i = 0; multi && i < ring_count; i++) pend[i].next = pend_free, pend_free = i;
     ring_free = ring_count;
     listen_again(listener);
     for (;;) {
-        ratio_driver_wait(d, 1);
+        ratev_driver_wait(d, 1);
         reap_into(0);
         while (head != tail) {
             uint64_t user = queue[head % QUEUE].user;
@@ -220,7 +220,7 @@ int main(int argc, char **argv) {
             int c = conn_of(user), k = s ? (int)(s - 1) % 2 : 0;
             switch ((enum kind)(user >> 32)) {
             case LISTEN_OP: {
-                struct ratio_op op = {.user = USER(ACCEPT_OP, 0), .fd = listener, .opcode = RATIO_ACCEPT};
+                struct ratev_op op = {.user = USER(ACCEPT_OP, 0), .fd = listener, .opcode = RATEV_ACCEPT};
                 push_op(&op, NULL, 0);
                 break;
             }
@@ -237,7 +237,7 @@ int main(int argc, char **argv) {
                     break;
                 }
                 for (int b = 0; b < 2; b++) {
-                    if (lent && ratio_buf_alloc(d, SZ, &conns[f].buf[b].id, &conns[f].buf[b].ptr)) return 1;
+                    if (lent && ratev_buf_alloc(d, SZ, &conns[f].buf[b].id, &conns[f].buf[b].ptr)) return 1;
                     if (!lent) conns[f].buf[b].ptr = copies[f][b];
                 }
                 recv_into(f, 0);
@@ -248,7 +248,7 @@ int main(int argc, char **argv) {
                     // Whatever landed, in order: completions may be handled out of order.
                     struct pend got;
                     int n;
-                    while ((n = ratio_driver_take_buf(d, user, &got.id, &got.ptr, &got.len)) >= 0) {
+                    while ((n = ratev_driver_take_buf(d, user, &got.id, &got.ptr, &got.len)) >= 0) {
                         ring_free--;
                         int i = pend_free;
                         pend_free = pend[i].next;
@@ -257,11 +257,11 @@ int main(int argc, char **argv) {
                         else mconn[c].first = i;
                         mconn[c].last = i;
                     }
-                    int more = (queue[(head - 1) % QUEUE].flags & RATIO_DONE_MORE) != 0;
+                    int more = (queue[(head - 1) % QUEUE].flags & RATEV_DONE_MORE) != 0;
                     // Only its last completion ends it: the others may be handled after it.
                     mconn[c].armed &= more;
                     if (conns[c].closing) drop(c);
-                    else if (!more && r == -RATIO_ENOBUFS) starved[nstarved++] = c, mconn[c].starved = 1;
+                    else if (!more && r == -RATEV_ENOBUFS) starved[nstarved++] = c, mconn[c].starved = 1;
                     else if (!more && r > 0) arm(c);
                     else if (!more) close_conn(c);
                     if (!conns[c].closing && !mconn[c].sending && mconn[c].first >= 0) send_next(c);
@@ -280,7 +280,7 @@ int main(int argc, char **argv) {
                 if (multi) {
                     struct pend *p = &pend[mconn[c].first];
                     struct pend back;
-                    ratio_driver_take_buf(d, user, &back.id, &back.ptr, &back.len);
+                    ratev_driver_take_buf(d, user, &back.id, &back.ptr, &back.len);
                     mconn[c].sending = 0;
                     // A short send's rest moves down and goes again.
                     if (r > 0 && (size_t)r < p->len && !conns[c].closing) {
@@ -292,7 +292,7 @@ int main(int argc, char **argv) {
                     int i = mconn[c].first;
                     mconn[c].first = pend[i].next;
                     if (mconn[c].first < 0) mconn[c].last = -1;
-                    ratio_buf_free(d, p->id), ring_free++;
+                    ratev_buf_free(d, p->id), ring_free++;
                     pend[i].next = pend_free, pend_free = i;
                     if (r <= 0 && !conns[c].closing) close_conn(c);
                     if (conns[c].closing) drop(c);
@@ -302,12 +302,12 @@ int main(int argc, char **argv) {
                 struct conn *m = &conns[c];
                 if (r <= 0) {
                     // Wait for the data to come back before closing, so slots stay owned.
-                    if (take(user, c, k) == -RATIO_EBUSY) notifying[nnotifying++] = s;
+                    if (take(user, c, k) == -RATEV_EBUSY) notifying[nnotifying++] = s;
                     close_conn(c);
                     break;
                 }
                 m->buf[k].off += (size_t)r;
-                int busy = take(user, c, k) == -RATIO_EBUSY;
+                int busy = take(user, c, k) == -RATEV_EBUSY;
                 m->buf[k].phase = busy ? NOTIFYING : IDLE;
                 if (busy) notifying[nnotifying++] = s;
                 // A short send sends the rest from the same buffer, after its notification.
@@ -328,12 +328,12 @@ int main(int argc, char **argv) {
                 }
                 // Its buffers go, but those still waiting for a notification: they go after it.
                 for (int b = 0; b < 2 && lent; b++) {
-                    if (conns[c].buf[b].phase != NOTIFYING) ratio_buf_free(d, conns[c].buf[b].id);
+                    if (conns[c].buf[b].phase != NOTIFYING) ratev_buf_free(d, conns[c].buf[b].id);
                 }
                 conns[c].fd = 0;
                 break;
             }
-            if (depth && ratio_driver_wait(d, 0) >= 0) reap_into(1);
+            if (depth && ratev_driver_wait(d, 0) >= 0) reap_into(1);
         }
         // m: connections whose ring ran dry receive again once buffers came back.
         while (nstarved && ring_free > 0) {
@@ -346,14 +346,14 @@ int main(int argc, char **argv) {
         for (int i = 0; i < nnotifying;) {
             uint32_t s = notifying[i];
             int c = (int)(s - 1) / 2, k = (int)(s - 1) % 2;
-            if (take(USER(SEND_OP, s), c, k) == -RATIO_EBUSY) {
+            if (take(USER(SEND_OP, s), c, k) == -RATEV_EBUSY) {
                 i++;
                 continue;
             }
             notifying[i] = notifying[--nnotifying];
             conns[c].buf[k].phase = IDLE;
             if (conns[c].closing) {
-                if (lent) ratio_buf_free(d, conns[c].buf[k].id);
+                if (lent) ratev_buf_free(d, conns[c].buf[k].id);
                 continue;
             }
             // The rest of a short send; or the receive that waited for this buffer (`cur`).
