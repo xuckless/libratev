@@ -119,7 +119,10 @@ struct ratev_driver {
     struct shared shared;
     uint32_t features; // 1 << enum feature, for each in use
     uint8_t wake;   // enum wake, atomic
-    int rewake;     // the owner's: a skipped notify's wake is owed to the next wait
+    // The owner's: a notify no wait that may block has ended for is owed to the next. Its CQE is one
+    // if it came after the last such wait returned, where the CQ's tail was `waited`.
+    int rewake;
+    uint32_t waited;
     // Whether the kernel has min_wait_usec (IORING_FEAT_MIN_TIMEOUT, 6.12): else wait_min ends
     // at the first completion, which its contract allows.
     int min_wait;
@@ -421,10 +424,16 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
         d->sq_local_tail++;
         d->notify_armed = 1;
     }
-    // A notify the last reap owed (WAKE_OWED) ends this wait at once.
+    // A notify a reap owes ends this wait at once.
     int rest = submit(d, d->rewake ? 0 : min_complete, min_usec, max_ns);
-    d->rewake = 0;
-    return rest < 0 ? rest : first + rest;
+    if (rest < 0) return rest;
+    // Every notify up to now ended this wait, or came with what did; one that couldn't block
+    // leaves them to the next.
+    if (min_complete && max_ns) {
+        d->rewake = 0;
+        d->waited = __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE);
+    }
+    return first + rest;
 }
 
 // Submits SEND_ZC `held` of `user` again as a plain SEND: 0 if it went, else the op's result.
@@ -466,12 +475,11 @@ int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
     for (; head != tail && n < cap && n < INT32_MAX; head++) {
         struct io_uring_cqe *cqe = &d->cqes[head & d->cq_mask];
         // The eventfd's READ (8 bytes, or an error), or a MSG_RING notify (0).
-        if (cqe->user_data == NOTIFY_USER && cqe->res != 0) {
-            d->notify_armed = 0;
-            continue;
-        }
         if (cqe->user_data == NOTIFY_USER) {
-            d->rewake |= __atomic_exchange_n(&d->wake, WAKE_NONE, __ATOMIC_ACQ_REL) == WAKE_OWED;
+            int owed = (int32_t)(head - d->waited) >= 0;
+            if (cqe->res) d->notify_armed = 0;
+            else owed |= __atomic_exchange_n(&d->wake, WAKE_NONE, __ATOMIC_ACQ_REL) == WAKE_OWED;
+            d->rewake |= owed;
             continue;
         }
         if (cqe->user_data == CUT_USER) continue;
@@ -520,6 +528,8 @@ int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
         if (held && held->notifs > 0) held->phase = NOTIFYING;
         out[n++] = (struct ratev_done){.user = user, .result = result, .flags = cqe->flags};
     }
+    // Behind the head, `waited` says the same of every CQE to come, and never laps it.
+    if ((int32_t)(head - d->waited) > 0) d->waited = head;
     __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);
     return (int)n;
 }

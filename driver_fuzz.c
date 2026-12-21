@@ -371,6 +371,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (data_len > sizeof big) data_len = sizeof big;
             // A timeout of up to a millisecond, unless the input leaves garbage.
             int64_t when[2] = {0, (int64_t)(next(&in, 2) * 16)};
+            // Or one past every clock.
+            if (next(&in, 1) % 16 == 0) when[1] = INT64_MAX;
             memcpy(big, when, sizeof when);
             // An address: CONNECT's whole data, the end of SENDTO's, unless the input says not.
             int with_addr = (opcode == RATEV_CONNECT || opcode == RATEV_SENDTO || opcode == RATEV_SENDMSG) && next(&in, 1) % 4;
@@ -644,9 +646,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     drain(d, fds);
     free_lent(d);
     EXPECT(ratev_driver_close(d) == 0);
-    // Every op on the other driver's fds has completed, so a notify is still there to wake it.
+    // Every op on the other driver's fds has completed, so a notify is still there to wake it, after
+    // any polls (waits that can't block, and reaps) and more notifies, as `size` has them.
     EXPECT(ratev_driver_notify(other) == 0);
-    EXPECT(ratev_driver_wait(other, 1) >= 0);
+    for (size_t steps = size; steps; steps /= 4) {
+        struct ratev_done none[4];
+        switch (steps % 4) {
+        case 0: EXPECT(ratev_driver_wait(other, 0) >= 0); break;
+        case 1: EXPECT(ratev_driver_wait_min(other, 1, 0, 0) >= 0); break;
+        case 2: EXPECT(ratev_driver_reap(other, none, 4) == 0); break;
+        case 3: EXPECT(ratev_driver_notify(other) == 0); break;
+        }
+    }
+    uint64_t start = ratev_clock_ns();
+    EXPECT(ratev_driver_wait_min(other, 1, 0, 3000000000) >= 0);
+    EXPECT(ratev_clock_ns() - start < 2000000000u);
     EXPECT(ratev_buf_free(other, foreign) == 0);
     EXPECT(ratev_driver_close(other) == 0);
     for (int i = 0; i < 5; i++) t_close(fds[i]);

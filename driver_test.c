@@ -1694,6 +1694,29 @@ static void notify_wakes_wait(int64_t d) {
     }
 }
 
+// A notify ends the next wait that may block, whatever came between: each row's steps, then such a
+// wait, which returns at once. The steps: n a notify; 0 a wait with min_complete 0; z one with max_ns
+// 0; r a reap; b a wait that may block, which the notify before it ends.
+static void wakes_kept(int64_t d) {
+    static const char *const rows[] = {"n", "n0r", "n0r0r", "nn0r", "nn0r0", "nzr", "nzrz", "nbn", "nbnr", "nbrnr", "nbnr0rz"};
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        struct ratev_done done[4];
+        for (const char *step = rows[i]; *step; step++) {
+            switch (*step) {
+            case 'n': CHECK(rows[i], ratev_driver_notify(d), 0); break;
+            case '0': CHECK(rows[i], ratev_driver_wait(d, 0) >= 0, 1); break;
+            case 'z': CHECK(rows[i], ratev_driver_wait_min(d, 1, 0, 0) >= 0, 1); break;
+            case 'r': CHECK(rows[i], ratev_driver_reap(d, done, 4), 0); break;
+            case 'b': CHECK(rows[i], ratev_driver_wait_min(d, 1, 0, 5000000000) >= 0, 1); break;
+            }
+        }
+        uint64_t start = ratev_clock_ns();
+        CHECK(rows[i], ratev_driver_wait_min(d, 1, 0, 2000000000) >= 0, 1);
+        CHECK(rows[i], ratev_clock_ns() - start < 1000000000, 1);
+        CHECK(rows[i], ratev_driver_reap(d, done, 4), 0);
+    }
+}
+
 // wait_min (CONTRACT.md §9): one row's arrivals, a byte on each of two socket pairs at so
 // many ms (0: none), each for a RECV pushed first (users 1 and 2), and a notify at
 // `notify_ms` (0: none), all from another thread; then one wait_min, which must reap
@@ -2402,6 +2425,7 @@ int main(void) {
     reused_fd(d);
     stale_file(d);
     notify_wakes_wait(d);
+    wakes_kept(d);
     waits_min(d);
     forks(d);
     handles(d);

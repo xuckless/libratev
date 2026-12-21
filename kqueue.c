@@ -541,8 +541,8 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
         for (int k = 0; k < n; k++) dispatch(d, &d->events[k]);
         block = block && min_complete > d->done_len - d->done_head + (size_t)d->woken;
     }
-    // The wake ended this wait, or came with what did.
-    if (min_complete) d->woken = 0;
+    // The wake ended this wait, or came with what did. One that couldn't block leaves it to the next.
+    if (min_complete && max_ns) d->woken = 0;
     return (int)started;
 }
 

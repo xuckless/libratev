@@ -646,8 +646,8 @@ static int ep_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec,
         }
         now = ratev_clock_ns();
     }
-    // The wake ended this wait, or came with what did.
-    if (min_complete) d->woken = 0;
+    // The wake ended this wait, or came with what did. One that couldn't block leaves it to the next.
+    if (min_complete && max_ns) d->woken = 0;
     return (int)started;
 }
 

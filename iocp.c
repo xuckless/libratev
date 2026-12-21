@@ -987,7 +987,7 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
         if ((n = dequeue(d, timeout)) < 0) return n;
     }
     // A notify counts toward min_complete once, and only a wait that may block uses it up.
-    if (min_complete) d->woken = 0;
+    if (min_complete && max_ns) d->woken = 0;
     return (int)started;
 }
 
