@@ -459,8 +459,8 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
 3. **Behaviour.** No refactor below changes what the driver does: `make test`, the fuzzer (150 s each on
    io_uring and on epoll, ASan and UBSan), `bazel test //:driver_test` and ratio's runtime tests over the driver pass.
 
-141 mutants, the rows of `proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
-stage 4's 18, and the deque's 22, [below](#the-deque)). All are
+151 mutants, the rows of `proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
+stage 4's 18, the deque's 22, [below](#the-deque), and 2.7's 10). All are
 killed; one is equivalent, explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
 
@@ -505,15 +505,24 @@ clause at the point it must hold, so its failing is the clause's.
 | `addr_msg` | `check_addr` | don't convert SENDTO's address | ensures (49/51) |
 | `addr_meta_none` | `check_addr` | treat every SENDMSG as to the connected peer | ensures (55/57) |
 | `addr_control` | `check_addr` | convert the metadata even after a bad address | ensures (55/58) |
-| `fill_payload` | `fill` | copy one byte past the payload | memmove's requires, assigns (33/36) |
-| `fill_control` | `fill` | copy 16 bytes past the control messages | memmove's requires (34/36) |
-| `push_reserved` | `push` | drop the reserved-user check | ensures (32/33) |
-| `push_slot` | `push` | drop the slot check of a user with data | `enqueue`'s requires (31/32) |
-| `push_path` | `push` | drop OPENAT's path check | ensures (31/33) |
-| `push_flags` | `push` | drop OPENAT's flag check | ensures (31/33) |
-| `enqueue_exists` | `enqueue` | drop -EEXIST | `hold`'s requires (937/941) |
-| `enqueue_busy` | `enqueue` | drop -EBUSY for a HELD lent buffer | `hold`'s requires (940/941) |
-| `enqueue_size` | `enqueue` | drop the lent buffer's size check | an assert (940/941) |
+| `fill_payload` | `fill` | copy one byte past the payload | memmove's requires, assigns (32/35) |
+| `fill_control` | `fill` | copy 16 bytes past the control messages | memmove's requires (31/35) |
+| `fill_addr` | `fill` | copy 512 bytes past the address | memmove's requires (31/35) |
+| `push_reserved` | `push` | drop the reserved-user check | ensures (35/36) |
+| `push_slot` | `push` | drop the slot check of a user with data | `enqueue`'s requires (34/35) |
+| `push_path` | `push` | drop OPENAT's path check | ensures (34/36) |
+| `push_flags` | `push` | drop OPENAT's flag check | ensures (34/36) |
+| `push_halves` | `push` | drop SHUTDOWN's check of its halves | both ensures of `halves_ok` (33/35) |
+| `push_half_none` | `push` | let SHUTDOWN name no half | both ensures of `halves_ok` (34/36) |
+| `push_half_third` | `push` | let SHUTDOWN name a third half, 4 | both ensures of `halves_ok` (35/37) |
+| `push_at` | `push` | lend the buffer from 0 whatever `at` | ensures (`lent_at`, 36/37) |
+| `enqueue_exists` | `enqueue` | drop -EEXIST | `hold`'s requires (982/986) |
+| `enqueue_busy` | `enqueue` | drop -EBUSY for a HELD lent buffer | `hold`'s requires (985/986) |
+| `enqueue_size` | `enqueue` | drop the lent buffer's size check | an assert (980/981) |
+| `enqueue_at_len` | `enqueue` | bound `len` by the size, not by what is left from `at` | an assert (986/987) |
+| `enqueue_at_end` | `enqueue` | drop the check of `at` itself, so the room left wraps | an assert (981/982) |
+| `enqueue_at_wrap` | `enqueue` | check `at + len`, whose sum wraps | an assert (981/982) |
+| `enqueue_at_drop` | `enqueue` | hold the buffer's start for its byte `at` | ensures (`lent_at`, 986/987) |
 | `hold_phase` | `hold` | leave the lent buffer LENT | an assert (33/34) |
 | `hold_user` | `hold` | record user 0 on the lent buffer | an assert (33/34) |
 | `class_small` | `class_of` | `len < 32` for `len <= 32` | rejected (12/14), but **equivalent**: at 32 the clz path gives class 0 too. WP rejects it only because the clz contract's second special case starts at 64. |
@@ -522,7 +531,7 @@ clause at the point it must hold, so its failing is the clause's.
 | `pooled_size` | `pooled` | `malloc` half the class's size | ensures (26/27) |
 | `unpool_full` | `unpool` | drop the stack's `SPARES` check | an index bound, asserts, assigns, ensures (26/30) |
 | `unpool_class` | `unpool` | push onto class k - 1's stack | asserts, assigns (31/34) |
-| `enqueue_class` | `enqueue` | the class of the payload alone, without the head | an assert, `hold`'s requires restated (941/942) |
+| `enqueue_class` | `enqueue` | the class of the payload alone, without the head | an assert, `hold`'s requires restated (986/987) |
 | `take_arrived` | `take_held` | copy up to the held length, not what arrived | assigns, ensures (50/53) |
 | `take_head` | `take_held` | copy from the head, not the payload | the copy's assert (53/54) |
 | `take_release` | `take_held` | keep the slot after the take | ensures (44/45) |
@@ -559,6 +568,7 @@ clause at the point it must hold, so its failing is the clause's.
 | `free_frame` | `free_lent` | also shrink entry 0's size while it is LENT | the lent table's frame after `unlend`, an assert (928/931) |
 | `destroy_phase` | `destroy` | free a held slot's bytes whatever its phase | the reaped assert (51/52) |
 | `destroy_null` | `destroy` | free a FREED slot's bytes without checking the slot holds | an assert, a memory access, `free_block`'s requires (49/52) |
+| `destroy_slot` | `destroy` | free a lent op's bytes, not their buffer's start | `free_block`'s requires (44/45) |
 | `destroy_spares` | `destroy` | free one spare past the stack | an index bound, an assert, the loop invariant (50/53) |
 | `destroy_table` | `destroy` | free the lent table one entry in | `free_lents`' requires (52/53) |
 | `destroy_entry` | `destroy` | free the next lent entry's bytes | a memory access, `free_block`'s requires (51/53) |
