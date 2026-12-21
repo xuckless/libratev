@@ -99,7 +99,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 
 | File | Functions | State | Why |
 |---|---|---|---|
-| `uring.c` | `sys_setup`, `sys_enter`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_uring_features` | none; the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first. Its hooks' contracts in `common.c` are trusted. |
+| `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_uring_features` | none; the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first. Its hooks' contracts in `common.c` are trusted. |
 | `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait_min`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
 | `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
 | `iocp.c` | every function | none; the router's protocol GenMC's model (`routing.c`) | Windows. |
@@ -344,7 +344,7 @@ races two give-back threads against the owner's call and close.
 
 ## Stage 4: socket.c's bounds
 
-**50 functions, 3043 goals, Alt-Ergo only**: stage 3's 2606 and `socket.c`'s 437, in the Bytes model. Every goal
+**51 functions, 3097 goals, Alt-Ergo only**: stage 3's 2606 and `socket.c`'s 491, in the Bytes model. Every goal
 proves at the pinned 60 s, the slowest in 22.9 s (one of `common.c`'s Typed goals, with an Eva run beside it);
 `socket.c`'s slowest takes 1.8 s. None proves `\false`
 at its entry.
@@ -447,8 +447,8 @@ ASan and UBSan. `kqueue.c` and `iocp.c` are other OSes', as are `socket.c`'s and
 
 A proof can pass for the wrong reason. Each claim above passed three checks:
 
-1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 50
-   must fail, and do (0 of 50 proved). A proved probe would mean that function's requires are contradictory under
+1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 51
+   must fail, and do (0 of 51 proved). A proved probe would mean that function's requires are contradictory under
    WP's memory model, and its proofs empty. One was: kept as a plain value, as WP keeps a global whose address C
    never takes, the handle table made every live driver contradictory, and `owned` without its generation check
    still "proved". `-wp-alias-vars=table` fixed it ([ISSUES.md](ISSUES.md), "Proof tool issues", 2).
@@ -457,8 +457,8 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
 3. **Behaviour.** No refactor below changes what the driver does: `make test`, the fuzzer (150 s each on
    io_uring and on epoll, ASan and UBSan), `bazel test //:driver_test` and ratio's runtime tests over the driver pass.
 
-137 mutants, the rows of `proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
-stage 4's 14, and the deque's 22, [below](#the-deque)). All are
+141 mutants, the rows of `proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
+stage 4's 18, and the deque's 22, [below](#the-deque)). All are
 killed; one is equivalent, explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
 

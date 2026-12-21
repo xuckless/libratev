@@ -297,9 +297,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
     }
     case RATEV_WRITE: {
         if (!events && nonblocking(o->fd) < 0) return error_of(errno);
-        ssize_t n = o->arg == UINT64_MAX ? write(o->fd, o->bytes, o->len) : pwrite(o->fd, o->bytes, o->len, (off_t)o->arg);
-        if (n < 0 && errno == ESPIPE) n = write(o->fd, o->bytes, o->len);
-        return result(n);
+        return result(write_op(o->fd, o->bytes, o->len, o->arg));
     }
     case RATEV_ACCEPT: {
         // ACCEPT never waits: a blocking listener is made non-blocking. Linux's accept4 gives

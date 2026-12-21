@@ -8,6 +8,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -81,6 +83,41 @@ uint64_t ratev_clock_ns(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+int64_t write_op(int fd, const uint8_t *bytes, size_t len, uint64_t offset) {
+#ifdef F_SETNOSIGPIPE
+    // macOS sends SIGPIPE to the process, where no mask of this thread's holds it, but has a flag
+    // against it, the file's. A socket shut down both ways refuses the flag, as it would the write.
+    if (fcntl(fd, F_SETNOSIGPIPE, 1) < 0 && errno == EINVAL) {
+        errno = EPIPE;
+        return -1;
+    }
+#else
+    // Blocked for the call, and one the call raised taken: the program's handling of it stays. One
+    // pending before is the program's own, which can only be if it blocked it itself.
+    sigset_t sigpipe, was, pending;
+    sigemptyset(&sigpipe);
+    sigemptyset(&pending);
+    sigaddset(&sigpipe, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &sigpipe, &was);
+    if (sigismember(&was, SIGPIPE)) sigpending(&pending);
+    int theirs = sigismember(&pending, SIGPIPE);
+#endif
+    int64_t n = offset == UINT64_MAX ? write(fd, bytes, len) : pwrite(fd, bytes, len, (off_t)offset);
+    // A pipe or socket has no position: io_uring ignores it there, and so does this.
+    if (n < 0 && errno == ESPIPE) n = write(fd, bytes, len);
+#ifndef F_SETNOSIGPIPE
+    int err = errno, taken;
+    if (n < 0 && err == EPIPE && !theirs) {
+        // None, on the BSDs, if the program ignores it.
+        sigpending(&pending);
+        if (sigismember(&pending, SIGPIPE)) sigwait(&sigpipe, &taken);
+    }
+    pthread_sigmask(SIG_SETMASK, &was, NULL);
+    errno = err;
+#endif
+    return n;
 }
 
 // RATEV_O_* -> open(2)'s: the access mode by [reads][writes], then a row per other flag.

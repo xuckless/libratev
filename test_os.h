@@ -172,6 +172,7 @@ static inline int t_memlock_zero(int on) {
 #define T_FD_STEP 1
 #define T_FD_END 1024
 
+// The tests' own writes may raise SIGPIPE; the driver's must not (driver_test's broken_pipe).
 static inline void t_init(void) {
     signal(SIGPIPE, SIG_IGN);
 }

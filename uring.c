@@ -26,7 +26,13 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
+
+// Linux 6.18's, for headers older than it.
+#ifndef RWF_NOSIGNAL
+#define RWF_NOSIGNAL 0x100
+#endif
 
 // libratev opcode -> io_uring opcode, its per-op flags, its ioprio flags, and whether
 // op->offset is a file position; where its bytes go is common.c's OPCODES. Every other SQE
@@ -73,6 +79,21 @@ static const struct {
     [RATEV_FTRUNCATE] = {IORING_OP_FTRUNCATE, 0, 0, 1}, // 6.9
 };
 _Static_assert(sizeof(struct statx) <= STAT_ROOM, "STATX's room holds a statx");
+
+// WRITE's further flag: RWF_NOSIGNAL where the kernel has it, else 0, and a WRITE to a pipe or
+// socket nobody reads raises SIGPIPE, as write(2) does (CONTRACT.md §8). Set under `table_lock`, by
+// the process's first open that can tell.
+static uint32_t write_flags;
+static void probe_write_flags(void) {
+    static int probed;
+    int fds[2];
+    if (probed || pipe2(fds, O_CLOEXEC) < 0) return;
+    struct iovec iov = {"", 1};
+    write_flags = syscall(__NR_pwritev2, fds[1], &iov, 1, -1L, -1L, RWF_NOSIGNAL) == 1 ? RWF_NOSIGNAL : 0;
+    probed = 1;
+    close(fds[0]);
+    close(fds[1]);
+}
 
 // A datagram op's msghdr and iovec, in its head's `os`, where they stay while the kernel
 // has the op: the kernel writes a RECVFROM's sender's length and its flags back into it.
@@ -223,6 +244,7 @@ struct shared *backend_open(uint32_t entries, int *err) {
         *err = -RATEV_ENOMEM;
         return NULL;
     }
+    probe_write_flags();
     d->shared.fds[RING] = fd;
     d->features = on;
     d->min_wait = (params.features & IORING_FEAT_MIN_TIMEOUT) && !NO_MIN_WAIT();
@@ -322,7 +344,7 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
         unlock_table();
     }
     sqe->opcode = OPS[op->opcode].op;
-    sqe->rw_flags = (__kernel_rwf_t)OPS[op->opcode].op_flags;
+    sqe->rw_flags = (__kernel_rwf_t)(OPS[op->opcode].op_flags | (op->opcode == RATEV_WRITE ? write_flags : 0));
     sqe->ioprio = OPS[op->opcode].ioprio;
     sqe->fd = op->fd;
     sqe->off = OPS[op->opcode].position ? op->offset : 0;

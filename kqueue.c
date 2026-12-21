@@ -251,9 +251,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
     }
     case RATEV_WRITE: {
         if (!ev && nonblocking(o->fd) < 0) return error_of(errno);
-        ssize_t n = o->arg == UINT64_MAX ? write(o->fd, o->bytes, o->len) : pwrite(o->fd, o->bytes, o->len, (off_t)o->arg);
-        if (n < 0 && errno == ESPIPE) n = write(o->fd, o->bytes, o->len);
-        return result(n, EAGAIN);
+        return result(write_op(o->fd, o->bytes, o->len, o->arg), EAGAIN);
     }
     case RATEV_ACCEPT: {
         // ACCEPT never waits: a blocking listener is made non-blocking.
@@ -292,8 +290,10 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
     case RATEV_SENDTO:
     case RATEV_SENDMSG: {
 #ifdef SO_NOSIGPIPE
+        // A socket shut down both ways refuses the option (EINVAL), and a send on it would raise
+        // the signal: it gives the send's own error instead.
         int on = 1;
-        if (!ev) setsockopt(o->fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+        if (!ev && setsockopt(o->fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) < 0) return error_of(errno == EINVAL ? EPIPE : errno);
 #endif
         if (o->opcode != RATEV_SENDTO && o->opcode != RATEV_SENDMSG) return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
         // A SENDMSG names no destination for the connected peer, and its control messages.

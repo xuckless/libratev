@@ -77,6 +77,13 @@ static void *fake_mmap(void *at, size_t len, int prot, int flags, int fd, off_t 
     return offset == IORING_OFF_SQES ? (void *)sqes : (void *)&ring;
 }
 
+// No pipe, so no probe for RWF_NOSIGNAL.
+#define pipe2(fds, flags) (-1)
+static long fake___NR_pwritev2(int fd, const void *iov, int n, long low, long high, int flags) {
+    (void)fd, (void)iov, (void)n, (void)low, (void)high, (void)flags;
+    return -1;
+}
+
 #define syscall(n, ...) fake_##n(__VA_ARGS__)
 #define mmap fake_mmap
 #define munmap(p, n) 0

@@ -2071,6 +2071,80 @@ static void passed_fds(int64_t d) {
     t_close(pair[1]);
 }
 
+// A write or send to a pipe or socket nobody reads ends in an error and raises no SIGPIPE, in a
+// child that leaves it at its default, death; and leaves none pending where the child blocks it.
+// [uring] a WRITE needs the kernel's RWF_NOSIGNAL (6.18): without it these rows are skipped.
+static void broken_pipe(void) {
+    enum end { PIPE, UNIX, TCP };
+    static const struct {
+        const char *name;
+        uint32_t opcode;
+        enum end end;
+        int blocks;
+    } rows[] = {
+        {"WRITE to a broken pipe", RATEV_WRITE, PIPE, 0},
+        {"WRITE to a broken pipe, SIGPIPE blocked", RATEV_WRITE, PIPE, 1},
+        {"WRITE to a closed socket", RATEV_WRITE, UNIX, 0},
+        {"WRITE to a reset connection", RATEV_WRITE, TCP, 0},
+        {"SEND to a closed socket", RATEV_SEND, UNIX, 0},
+        {"SEND to a reset connection", RATEV_SEND, TCP, 0},
+        {"SEND_ZC to a reset connection", RATEV_SEND_ZC, TCP, 0},
+    };
+    int quiet = 1;
+#ifdef __linux__
+    if (on_uring()) {
+        struct iovec iov = {"", 1};
+        quiet = syscall(__NR_pwritev2, pipe_fds[1], &iov, 1, -1L, -1L, 0x100) == 1;
+        char byte;
+        if (quiet) CHECK("the probe's byte", t_read(pipe_fds[0], &byte, 1), 1);
+    }
+#endif
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        if (rows[i].opcode == RATEV_WRITE && !quiet) {
+            fprintf(stderr, "skip %s: this kernel has no RWF_NOSIGNAL\n", rows[i].name);
+            continue;
+        }
+        pid_t child = fork();
+        if (child) {
+            joined(rows[i].name, child);
+            continue;
+        }
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGPIPE);
+        signal(SIGPIPE, SIG_DFL);
+        if (rows[i].blocks) sigprocmask(SIG_BLOCK, &set, NULL);
+        int64_t d = ratev_driver_open(8);
+        int fds[2];
+        if (rows[i].end == TCP) {
+            struct ratev_addr at;
+            int listener = ratev_tcp_listen(0x7f000001, 0, 4);
+            fds[1] = ratev_tcp_socket();
+            ratev_local_addr(listener, &at, sizeof at);
+            struct call connect = {.op = {.opcode = RATEV_CONNECT, .fd = fds[1]}, .in = &at, .in_len = sizeof at};
+            int32_t result, taken;
+            run(d, &connect, 1, &result, &taken);
+            fds[0] = accepted(d, listener);
+        } else {
+            CHECK(rows[i].name, rows[i].end == PIPE ? t_pipe(fds) : t_socketpair(fds), 0);
+        }
+        t_close(fds[0]);
+        // A connection takes a send or two before its peer's reset comes.
+        int32_t result = 1, taken;
+        for (int tries = 0; result >= 0 && tries < 100; tries++) {
+            struct call put = {.op = {.opcode = rows[i].opcode, .fd = fds[1], .offset = -1}, .in = "x", .in_len = 1};
+            run(d, &put, 1, &result, &taken);
+            if (result >= 0) usleep(1000);
+            if (result == -RATEV_ECONNRESET) result = 0; // the reset once, then EPIPE
+        }
+        CHECK(rows[i].name, result, -RATEV_EPIPE);
+        sigpending(&set);
+        CHECK(rows[i].name, sigismember(&set, SIGPIPE), 0);
+        CHECK(rows[i].name, ratev_driver_close(d), 0);
+        _exit(failures != 0);
+    }
+}
+
 // A fork: the child has none of the parent's drivers. Every call on the inherited handle gives -EBADF
 // there, a driver of its own works, and the parent's queue is as it was.
 static void forks(int64_t d) {
@@ -2107,6 +2181,7 @@ static void lingers(int64_t d) {
 static void passed_fds(int64_t d) {
     (void)d;
 }
+static void broken_pipe(void) {}
 static void forks(int64_t d) {
     (void)d;
 }
@@ -2555,6 +2630,7 @@ int main(void) {
     late_close(d);
     lingers(d);
     passed_fds(d);
+    broken_pipe();
     forks(d);
     handles(d);
     driver_fds();
