@@ -452,6 +452,8 @@ static void forked(void) {
         mark_driver_fds(d, 0);
         // A kqueue, one fd given twice, isn't inherited: its number is another's by now, or none's.
         for (int i = 0; i < 2 && d->fds[0] != d->fds[1]; i++) close(d->fds[i]);
+        // As close leaves it: the slot's next driver never lends an id that the parent has lent.
+        lent_serials[slot] = d->lent_serial;
         table[slot].driver = NULL;
         __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&table[slot].returns, CLOSED, __ATOMIC_RELEASE);

@@ -2146,10 +2146,15 @@ static void broken_pipe(void) {
 }
 
 // A fork: the child has none of the parent's drivers. Every call on the inherited handle gives -EBADF
-// there, a driver of its own works, and the parent's queue is as it was.
+// there, a driver of its own works, and the parent's queue is as it was. The child's drivers take the
+// parent's slots, `lender`'s the second, and lend on from their serials: an inherited id frees nothing.
 static void forks(int64_t d) {
     struct ratev_op nop = {.user = 1, .opcode = RATEV_NOP};
     CHECK("fork: the parent's op", ratev_driver_push(d, &nop, NULL, 0), 0);
+    int64_t lender = ratev_driver_open(8);
+    uint64_t lent;
+    static uint8_t *inherited; // the child leaks it, by contract: static, so LeakSanitizer still finds it held
+    CHECK("fork: the parent's buffer", ratev_buf_alloc(lender, 64, &lent, &inherited), 0);
     pid_t child = fork();
     if (child == 0) {
         struct ratev_done done;
@@ -2164,10 +2169,18 @@ static void forks(int64_t d) {
         int32_t result = 1, taken;
         run(own, &call, 1, &result, &taken);
         CHECK("the child's own driver", result, 0);
-        CHECK("its close", ratev_driver_close(own), 0);
+        int64_t heir = ratev_driver_open(8);
+        uint64_t id;
+        uint8_t *bytes;
+        CHECK("the child's buffer", ratev_buf_alloc(heir, 64, &id, &bytes), 0);
+        CHECK("the slot is the parent's", (uint32_t)heir, (uint32_t)lender);
+        CHECK("the parent's id in the child", ratev_buf_free(heir, lent), -RATEV_ENOENT);
+        CHECK("the child's own id", ratev_buf_free(heir, id), 0);
+        CHECK("its close", ratev_driver_close(own) | ratev_driver_close(heir), 0);
         _exit(failures != 0);
     }
     joined("fork", child);
+    CHECK("fork: the lender's close", ratev_driver_close(lender), 0);
     nop.user = 2;
     CHECK("fork: the parent's next op", ratev_driver_push(d, &nop, NULL, 0), 0);
     int32_t results[3] = {0, NOT_YET, NOT_YET};
