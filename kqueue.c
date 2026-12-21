@@ -50,13 +50,6 @@ static const short FILTER[RATEV_OPCODES] = {
 #else
 #define SEND_FLAGS MSG_DONTWAIT
 #endif
-// An fd that comes with a datagram is close-on-exec for the moment it lives; macOS can't ask.
-#ifdef MSG_CMSG_CLOEXEC
-#define RECV_FLAGS (MSG_DONTWAIT | MSG_CMSG_CLOEXEC)
-#else
-#define RECV_FLAGS MSG_DONTWAIT
-#endif
-
 // The most entries open takes, as io_uring's.
 #define MAX_ENTRIES 32768
 // kevent changes batched per call, and events taken per call.
@@ -223,7 +216,7 @@ static void watch(struct ratev_driver *d, uint32_t i) {
     arm(d, (uint32_t)o->fd, side);
 }
 
-// Sets O_NONBLOCK on fd, which pipes and files need, having no per-call flag. It changes
+// Sets O_NONBLOCK on fd, which pipes, files and macOS's sends need, having no per-call flag. It changes
 // the open file for every holder (CONTRACT.md §14). 0, or -1 with errno.
 static int nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL);
@@ -235,6 +228,47 @@ static int32_t result(ssize_t n, int waits) {
     return n >= 0 ? (int32_t)n : errno == waits ? WAIT : error_of(errno);
 }
 
+// recvmsg that never waits and keeps none of the fds that a Unix peer sent along.
+static ssize_t receive(int fd, struct msghdr *m) {
+#ifdef __APPLE__
+    // macOS opens every fd sent, also where the control buffer has no room for it or there is none,
+    // and names only those that fit: so each receive has room for the most one message has, 512.
+    _Alignas(struct cmsghdr) uint8_t room[CMSG_SPACE(512 * sizeof(int)) + CONTROL];
+    struct msghdr all = *m;
+    all.msg_control = room;
+    all.msg_controllen = sizeof room;
+    ssize_t n = recvmsg(fd, &all, MSG_DONTWAIT);
+    if (n < 0) return n;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&all); c; c = CMSG_NXTHDR(&all, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        uint8_t *end = (uint8_t *)c + c->cmsg_len;
+        for (uint8_t *at = CMSG_DATA(c); at + sizeof(int) <= end; at += sizeof(int)) {
+            int passed;
+            memcpy(&passed, at, sizeof passed);
+            close(passed);
+        }
+    }
+    m->msg_namelen = all.msg_namelen;
+    m->msg_flags = all.msg_flags;
+    if (m->msg_controllen > all.msg_controllen) m->msg_controllen = all.msg_controllen;
+    if (m->msg_controllen) memcpy(m->msg_control, room, m->msg_controllen);
+    return n;
+#else
+    return recvmsg(fd, m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+#endif
+}
+
+// read, on what has no position: a socket's is a receive where that takes care of passed fds.
+static ssize_t read_stream(int fd, uint8_t *bytes, size_t len) {
+#ifdef __APPLE__
+    struct iovec iov = {bytes, len};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+    ssize_t n = receive(fd, &m);
+    if (n >= 0 || errno != ENOTSOCK) return n;
+#endif
+    return read(fd, bytes, len);
+}
+
 // Tries op i: its first try at start (ev NULL), or again once its filter or timer fired.
 // Gives its result, or WAIT. One arm per opcode.
 static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *ev) {
@@ -244,9 +278,9 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         return 0;
     case RATEV_READ: {
         if (!ev && nonblocking(o->fd) < 0) return error_of(errno);
-        ssize_t n = o->arg == UINT64_MAX ? read(o->fd, o->bytes, o->len) : pread(o->fd, o->bytes, o->len, (off_t)o->arg);
+        ssize_t n = o->arg == UINT64_MAX ? read_stream(o->fd, o->bytes, o->len) : pread(o->fd, o->bytes, o->len, (off_t)o->arg);
         // A pipe or socket has no position: io_uring ignores it there, and so does this.
-        if (n < 0 && errno == ESPIPE) n = read(o->fd, o->bytes, o->len);
+        if (n < 0 && errno == ESPIPE) n = read_stream(o->fd, o->bytes, o->len);
         return result(n, EAGAIN);
     }
     case RATEV_WRITE: {
@@ -282,8 +316,6 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         fcntl(o->fd, F_SETFL, flags);
         return r == 0 ? 0 : err == EINPROGRESS ? WAIT : error_of(err);
     }
-    case RATEV_RECV:
-        return result(recv(o->fd, o->bytes, o->len, MSG_DONTWAIT), EAGAIN);
     // SEND_ZC is SEND: a readiness API has no zero-copy send to wait on.
     case RATEV_SEND:
     case RATEV_SEND_ZC:
@@ -293,6 +325,8 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         // A socket shut down both ways refuses the option (EINVAL), and a send on it would raise
         // the signal: it gives the send's own error instead.
         int on = 1;
+        // And its sends ignore MSG_DONTWAIT: one on a full blocking socket would stop the thread.
+        if (!ev && nonblocking(o->fd) < 0) return error_of(errno);
         if (!ev && setsockopt(o->fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) < 0) return error_of(errno == EINVAL ? EPIPE : errno);
 #endif
         if (o->opcode != RATEV_SENDTO && o->opcode != RATEV_SENDMSG) return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
@@ -305,7 +339,9 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         return result(sendmsg(o->fd, &m, SEND_FLAGS), EAGAIN);
     }
     // One datagram: a RECVFROM's sender, a RECVMSG's control messages and either's truncation go
-    // to the op at once, since the call is done here. A RECV_DGRAM asks for no sender.
+    // to the op at once, since the call is done here. A RECV or RECV_DGRAM asks for no sender, and a
+    // RECV says nothing of a cut.
+    case RATEV_RECV:
     case RATEV_RECVFROM:
     case RATEV_RECV_DGRAM:
     case RATEV_RECVMSG: {
@@ -315,13 +351,15 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         struct iovec iov = {o->bytes + head, o->len};
         struct msghdr m = {.msg_name = h ? h->addr : NULL, .msg_namelen = h ? sizeof h->addr : 0, .msg_iov = &iov, .msg_iovlen = 1,
                            .msg_control = mh ? mh->control : NULL, .msg_controllen = mh ? CONTROL : 0};
-        ssize_t n = recvmsg(o->fd, &m, RECV_FLAGS);
+        ssize_t n = receive(o->fd, &m);
         if (h) h->addr_len = n < 0 ? 0 : (int32_t)m.msg_namelen;
         if (mh && n >= 0) {
             mh->control_len = (uint32_t)m.msg_controllen;
+#ifndef __APPLE__
             close_rights(mh);
+#endif
         }
-        o->msg_flags = n >= 0 && (m.msg_flags & MSG_TRUNC) ? RATEV_MSG_TRUNC : 0;
+        o->msg_flags = n >= 0 && o->opcode != RATEV_RECV && (m.msg_flags & MSG_TRUNC) ? RATEV_MSG_TRUNC : 0;
         return result(n, EAGAIN);
     }
     case RATEV_CLOSE: {

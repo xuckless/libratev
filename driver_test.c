@@ -2062,6 +2062,8 @@ static void passed_fds(int64_t d) {
         {"recvmsg with too many", RATEV_RECVMSG, 80},
         {"recvfrom with ten fds", RATEV_RECVFROM, 10},
         {"recv with ten fds", RATEV_RECV, 10},
+        {"recv_dgram with ten fds", RATEV_RECV_DGRAM, 10},
+        {"read with ten fds", RATEV_READ, 10},
     };
     int pair[2];
     CHECK("passed fds: pair", socketpair(AF_UNIX, SOCK_DGRAM, 0, pair), 0);
@@ -2078,7 +2080,7 @@ static void passed_fds(int64_t d) {
             c->cmsg_len = CMSG_LEN(rows[i].sent * sizeof(int));
             for (size_t k = 0; k < rows[i].sent; k++) memcpy(CMSG_DATA(c) + k * sizeof(int), &pipe_fds[0], sizeof(int));
             CHECK(rows[i].name, (int)sendmsg(pair[1], &m, 0), 1);
-            struct call receive = {.op = {.opcode = rows[i].opcode, .fd = pair[0], .len = 8}};
+            struct call receive = {.op = {.opcode = rows[i].opcode, .fd = pair[0], .len = 8, .offset = -1}};
             int32_t result, taken;
             run(d, &receive, 1, &result, &taken);
             CHECK(rows[i].name, result, 1);
