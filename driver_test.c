@@ -1951,7 +1951,86 @@ static void driver_fds(void) {
 // notify racing close, many at once: owner threads each open, use and close drivers in a
 // loop, publishing each handle, while hammer threads notify every published handle. Run
 // under TSan too: make -C sys test OUT=build/tsan CC=clang CFLAGS='-g -O1 -fsanitize=thread'.
+// CLOSEs queued on numbers the caller closes before the wait, and a new driver then takes: each
+// fails, and the new driver keeps its fds. [uring] the kernel closes them, checked at push alone.
+static void late_close(int64_t d) {
+#ifdef __linux__
+    if (on_uring()) return;
+#endif
+    int numbers[4], fds[4];
+    int32_t results[5] = {0, NOT_YET, NOT_YET, NOT_YET, NOT_YET};
+    for (int k = 0; k < 4; k++) {
+        numbers[k] = t_dup(pipe_fds[0]);
+        struct ratev_op close = {.user = (uint64_t)k + 1, .opcode = RATEV_CLOSE, .fd = numbers[k]};
+        CHECK("late close: push", ratev_driver_push(d, &close, NULL, 0), 0);
+    }
+    for (int k = 0; k < 4; k++) CHECK("late close: ratev_close", ratev_close(numbers[k]), 0);
+    int64_t other;
+    int n = open_with_fds(&other, fds);
+    until(d, results, 4, 0, NULL, 0);
+    for (int k = 0; k < 4; k++) CHECK("late close: refused", results[k + 1], -RATEV_EBADF);
+    for (int j = 0; j < n; j++) CHECK("late close: the driver's fd is open", t_open(fds[j]), 1);
+    CHECK("late close: notify", ratev_driver_notify(other), 0);
+    CHECK("late close: the driver still wakes", ratev_driver_wait(other, 1) >= 0, 1);
+    CHECK("late close: close", ratev_driver_close(other), 0);
+}
+
 #ifndef _WIN32
+// A close that lingers for a second holds up no notify, by ratev_close or a CLOSE.
+struct lingering {
+    int fd, pushes;
+};
+static void *close_lingering(void *arg) {
+    struct lingering *l = arg;
+    if (!l->pushes) {
+        ratev_close(l->fd);
+        return NULL;
+    }
+    int64_t d = ratev_driver_open(8);
+    struct call close = {.op = {.opcode = RATEV_CLOSE, .fd = l->fd}};
+    int32_t result, taken;
+    run(d, &close, 1, &result, &taken);
+    ratev_driver_close(d);
+    return NULL;
+}
+
+static void lingers(int64_t d) {
+    static const char *const names[] = {"ratev_close lingers", "CLOSE lingers"};
+    for (int pushes = 0; pushes < 2; pushes++) {
+        const char *name = names[pushes];
+        struct ratev_addr at;
+        int listener = ratev_tcp_listen(0x7f000001, 0, 4), client = ratev_tcp_socket();
+        CHECK(name, ratev_local_addr(listener, &at, sizeof at), 0);
+        struct call connect = {.op = {.opcode = RATEV_CONNECT, .fd = client}, .in = &at, .in_len = sizeof at};
+        int32_t result, taken;
+        run(d, &connect, 1, &result, &taken);
+        int server = accepted(d, listener);
+        t_fill(client);
+        struct linger one = {1, 1};
+        CHECK(name, setsockopt(client, SOL_SOCKET, SO_LINGER, &one, sizeof one), 0);
+        struct lingering l = {client, pushes};
+        pthread_t thread;
+        pthread_create(&thread, NULL, close_lingering, &l);
+        // Notifies until the close is surely under way, and well before it ends.
+        uint64_t start = ratev_clock_ns(), longest = 0;
+        for (uint64_t now = start, after; now - start < 400000000; now = after) {
+            CHECK(name, ratev_driver_notify(d), 0);
+            after = ratev_clock_ns();
+            longest = after - now > longest ? after - now : longest;
+            usleep(1000);
+            after = ratev_clock_ns();
+        }
+        CHECK(name, longest < 300000000, 1);
+        pthread_join(thread, NULL);
+        t_close(server);
+        t_close(listener);
+    }
+    // The notifies' wake.
+    ratev_driver_wait_min(d, 1, 0, 1000000);
+    struct ratev_done done;
+    CHECK("lingers: nothing to reap", ratev_driver_reap(d, &done, 1), 0);
+}
+
 // A fork: the child has none of the parent's drivers. Every call on the inherited handle gives -EBADF
 // there, a driver of its own works, and the parent's queue is as it was.
 static void forks(int64_t d) {
@@ -1982,6 +2061,9 @@ static void forks(int64_t d) {
     CHECK("fork: the parent's ops", results[1] | results[2], 0);
 }
 #else
+static void lingers(int64_t d) {
+    (void)d;
+}
 static void forks(int64_t d) {
     (void)d;
 }
@@ -2427,6 +2509,8 @@ int main(void) {
     notify_wakes_wait(d);
     wakes_kept(d);
     waits_min(d);
+    late_close(d);
+    lingers(d);
     forks(d);
     handles(d);
     driver_fds();

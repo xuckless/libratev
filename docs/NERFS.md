@@ -74,7 +74,7 @@ Groups:
 
 - **What:** a bitmap marks every live driver's ring and eventfd. `push` refuses any op on the driver's own fds, a CLOSE on any live driver's fds (checked under the global `table_lock`), and `ratev_close` (a binding's every connection close) closes only under that lock.
 - **Protects against:** a CLOSE on a driver's eventfd, after which a socket reuses the number and `notify` writes 8 bytes into a stranger's connection (c2ba72e, 5216a84).
-- **Cost:** not measured. A compare per push, and a process-wide mutex per CLOSE op and per connection close; nothing in the steady-state benchmarks. est.: matters only under heavy connection churn across many threads.
+- **Cost:** a compare per push, and a process-wide mutex per CLOSE op and per connection close; nothing in the steady-state benchmarks. `ratev_close`, and a CLOSE on epoll and kqueue, also dups the fd and closes the dup after the lock, so a close that lingers holds up no other thread: about 0.2 µs more per close (a UDP socket, 200,000 of them, 0.6 to 0.9 µs in all, on a busy machine). est.: matters only under heavy connection churn across many threads.
 - **Where:** `push` (the `driver_fd` and `any_driver_fd` checks), `ratev_close`.
 - **To reverse:** plain `close(fd)` and no fd checks in `push`. Must hold: no caller ever closes or operates on a driver's fd.
 - **In other languages:** no language gives this. A C or Zig runtime that never exposes its own fds can drop it.

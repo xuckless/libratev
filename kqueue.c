@@ -316,9 +316,10 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         return result(n, EAGAIN);
     }
     case RATEV_CLOSE: {
-        // Only EBADF leaves no fd closed: after EINTR or EIO the number is gone too.
-        int err = close(o->fd) < 0 ? errno : 0;
-        if (err == EBADF) return -RATEV_EBADF;
+        // Checked again, as push checked it: a driver opened since may have the number. Only EBADF
+        // leaves no fd closed: after EINTR or EIO the number is gone too.
+        int32_t closed = ratev_close(o->fd);
+        if (closed == -RATEV_EBADF) return closed;
         // kqueue dropped the fd's filters with it: its ops would wait forever, or run on
         // whatever file reuses the number. They are cut off, as io_uring cancels (CONTRACT.md §10).
         for (int side = 0; side < 2 && (uint32_t)o->fd < d->watches_cap; side++) {
@@ -329,7 +330,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
             }
             w->armed = 0;
         }
-        return err ? error_of(err) : 0;
+        return closed;
     }
     case RATEV_TIMEOUT: {
         if (ev) return -RATEV_ETIME;

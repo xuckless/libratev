@@ -59,10 +59,15 @@ uint32_t *closes_of(int fd) {
 
 int ratev_close(int32_t fd) {
     lock_table();
+    int theirs = any_driver_fd(fd);
+    // A file's last close may block (a socket's SO_LINGER, a terminal's output), and every notify
+    // waits for the lock: a dup makes the one under it not the last. Out of fds it is all the same.
+    int last = theirs ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
     ++*closes_of(fd);
     // Under the lock, so no driver opens or closes the number between check and close.
-    int result = any_driver_fd(fd) ? -RATEV_EBADF : close(fd) < 0 ? error_of(errno) : 0;
+    int result = theirs ? -RATEV_EBADF : close(fd) < 0 ? error_of(errno) : 0;
     unlock_table();
+    if (last >= 0 && close(last) < 0 && !result) result = error_of(errno);
     return result;
 }
 

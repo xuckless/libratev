@@ -859,9 +859,12 @@ static void start(struct ratev_driver *d, const struct queued *q) {
         complete(d, op->user, 0, held);
         return;
     case RATEV_CLOSE: {
-        // The OS aborts the handle's I/O, each op with an error of its own (a socket's recv:
-        // STATUS_CONNECTION_ABORTED): this driver's are cut off, -ECANCELED (CONTRACT.md §10).
-        int32_t r = close_fd(op->fd);
+        // A duplicate of the handle would keep its I/O going: this driver's is cancelled first. Then
+        // the OS aborts what is left, each op with an error of its own (a socket's recv:
+        // STATUS_CONNECTION_ABORTED): it is cut off, -ECANCELED (CONTRACT.md §10). The number is
+        // checked again, as push checked it: a driver opened since may have it.
+        for (struct link *l = d->ios.next; l != &d->ios; l = l->next) if (io_of(l)->fd == op->fd) CancelIoEx(io_of(l)->handle, &io_of(l)->ov);
+        int32_t r = ratev_close(op->fd);
         for (struct link *l = d->ios.next; l != &d->ios && r == 0; l = l->next) io_of(l)->cut |= io_of(l)->fd == op->fd;
         complete(d, op->user, r, held);
         return;

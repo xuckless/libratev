@@ -411,7 +411,7 @@ Blocking setup, on any thread; no backend runs these asynchronously. `addr` is a
 | `ratev_tcp_listen(ip, port, backlog)`, `ratev_tcp_socket()` | IPv4 TCP shorthands for `ratev_listen` and `ratev_socket`. |
 | `ratev_local_port(fd)` | The port `fd` is bound to. |
 | `ratev_pin_thread(first, count)` (2.6) | Pins the calling thread to the CPUs of its affinity mask numbered `first` to `first + count - 1` in the mask's order (`count` 0: `first` to the last), and returns the first one's CPU number. -EINVAL if `first` is past the mask. Other threads keep their masks; a thread the caller starts later inherits the new one. -EOPNOTSUPP but on Linux. Not a socket helper, but blocking setup like them. |
-| `ratev_close(fd)` | `close(2)`, but -EBADF for any live driver's fd ([§12](#12-the-drivers-fds)). Returns 0. |
+| `ratev_close(fd)` | `close(2)`, but -EBADF for any live driver's fd ([§12](#12-the-drivers-fds)). Returns 0. A close that blocks (a socket's `SO_LINGER`) blocks the caller alone: on POSIX no other thread's call waits for it, `notify`'s included (driver_test's `lingers`), unless the process is out of fds or the file is on a filesystem whose every close flushes (NFS, FUSE); on Windows they do. |
 | `ratev_set_option(fd, option, value)` (2.3) | `setsockopt` of a portable `enum ratev_option` to the int `value`, the IPv4 or the IPv6 option by the socket's family (`getsockname`): `RATEV_OPT_GRO` (`UDP_GRO`, Linux), `RATEV_OPT_RECV_TOS` (`IP_RECVTOS` / `IPV6_RECVTCLASS`), `RATEV_OPT_PKTINFO` (`IP_PKTINFO`, macOS `IP_RECVPKTINFO`, FreeBSD `IP_RECVDSTADDR` / `IPV6_RECVPKTINFO`), `RATEV_OPT_TOS` (`IP_TOS` / `IPV6_TCLASS`), `RATEV_OPT_RCVBUF`, `RATEV_OPT_SNDBUF`, `RATEV_OPT_INCOMING_CPU` (2.6, `SO_INCOMING_CPU`, Linux: a CPU number). Returns 0; -EINVAL for an unknown option; -EOPNOTSUPP where the OS has none ([Datagram metadata](#datagram-metadata); [iocp]: all but the buffer sizes); -ENOTSOCK; the OS's error (an option of another level, -ENOPROTOOPT; Linux gives -EOPNOTSUPP for any IP or UDP option on a Unix socket). |
 
 ## 10. Completion and cancel
@@ -458,7 +458,8 @@ A driver opens fds for itself ([uring]: the ring and a notify eventfd). Ops on t
 
 - A process-wide bitmap marks every live driver's fds, one bit per fd number below 2^20 (the Linux default `nr_open`). `open` and `close` set and clear the bits together with making and closing the fds, under the table lock.
 - `push` gives -EBADF for any op on the pushing driver's own fds (checked without the lock), and for a CLOSE on any live driver's fds (checked under the lock).
-- `ratev_close` gives -EBADF for any live driver's fds, checked and closed under the lock, so no driver opens or closes that number in between.
+- `ratev_close` gives -EBADF for any live driver's fds, checked and closed under the lock, so no driver opens or closes that number in between. The file's last reference, whose close may block, goes after the lock, through a dup.
+- A CLOSE is checked again as `wait` starts it, the same way, on [epoll], [kqueue] and [iocp]: a driver opened since the push may have the number, if the caller closed it meanwhile. [uring] the kernel closes it at that `wait` with only push's check behind it. So closing a number twice, by a queued CLOSE and another way, may there close a driver's fd that took it in between, as it may close any other file of the process's: close each fd once (driver_test's `late_close`).
 - Other ops on another driver's fds are allowed: reading another driver's eventfd steals a wake at worst.
 - `open` gives -EMFILE if its fds would land at or above 2^20.
 - A driver's own fds are close-on-exec.
