@@ -126,6 +126,9 @@ static void joined(const char *name, pid_t child) {
 static int pipe_fds[2];
 static const int64_t ONE_MS[2] = {0, 1000000};
 static const int64_t ONE_S[2] = {1, 0};
+// Nanoseconds past a whole second: a time all the same. And a negative one: none.
+static const int64_t ONLY_NS[2] = {0, 1001000000};
+static const int64_t NEGATIVE[2] = {0, -1};
 // Bytes of an earlier op that a reused buffer still holds; filled by single_ops.
 static char secret[1000];
 
@@ -151,6 +154,10 @@ static const struct {
     {"failed read in a reused buffer", {.opcode = RATEV_READ, .fd = -1, .len = sizeof secret, .offset = -1}, NULL, 0, -RATEV_EBADF, 0},
     {"close bad fd", {.opcode = RATEV_CLOSE, .fd = 9999}, NULL, 0, -RATEV_EBADF, -RATEV_ENOENT},
     {"timeout fires", {.opcode = RATEV_TIMEOUT}, (const char *)ONE_MS, sizeof ONE_MS, -RATEV_ETIME, 0},
+    {"timeout past a second of nanoseconds", {.opcode = RATEV_TIMEOUT}, (const char *)ONLY_NS, sizeof ONLY_NS, -RATEV_ETIME, 0},
+    {"negative timeout", {.opcode = RATEV_TIMEOUT}, (const char *)NEGATIVE, sizeof NEGATIVE, -RATEV_EINVAL, 0},
+    // The driver's own user: a notify read may be in flight under it.
+    {"cancel the driver's user", {.opcode = RATEV_CANCEL, .addr = UINT64_MAX}, NULL, 0, -RATEV_ENOENT, -RATEV_ENOENT},
     {"cancel nothing", {.opcode = RATEV_CANCEL, .addr = 12345}, NULL, 0, -RATEV_ENOENT, -RATEV_ENOENT},
     // The kernel reads off as a sockaddr for SEND; the driver must not pass it through.
     {"send ignores offset", {.opcode = RATEV_SEND, .fd = -1, .offset = 0xdead0000}, "x", 1, -RATEV_EBADF, 0},
@@ -177,6 +184,51 @@ static void single_ops(int64_t d) {
 }
 
 // Pushes that fail before touching the ring.
+// Numbers no fd has, for every op that takes one: -EBADF. AT_FDCWD (-100 on Linux) names the
+// working directory where the OS takes a directory and a path.
+static void bad_numbers(int64_t d) {
+    static const int fds[] = {-1, -100, -2, INT32_MIN};
+    static uint8_t bytes[sizeof(struct ratev_dgram)];
+    struct ratev_addr to = {.family = RATEV_AF_INET, .port = 9, .bytes = {127, 0, 0, 1}};
+    memcpy(bytes, &to, sizeof to);
+    for (uint32_t opcode = 0; opcode < RATEV_OPCODES; opcode++) {
+        if (opcode == RATEV_NOP || opcode == RATEV_TIMEOUT || opcode == RATEV_CANCEL || opcode == RATEV_OPENAT) continue;
+        size_t len = opcode == RATEV_CONNECT || opcode == RATEV_SENDTO ? sizeof to : opcode == RATEV_SENDMSG ? sizeof bytes : 1;
+        for (size_t i = 0; i < sizeof fds / sizeof *fds; i++) {
+            struct call call = {.op = {.opcode = opcode, .fd = fds[i], .len = 1}, .in = bytes, .in_len = len};
+            int32_t result, taken;
+            run(d, &call, 1, &result, &taken);
+            char name[64];
+            snprintf(name, sizeof name, "opcode %u on fd %d", opcode, fds[i]);
+            // FSYNC's len is its flags. Windows has no file ops here.
+#ifdef _WIN32
+            CHECK(name, result, opcode >= RATEV_OPENAT && opcode <= RATEV_FTRUNCATE ? -RATEV_EOPNOTSUPP : -RATEV_EBADF);
+#else
+            CHECK(name, result, -RATEV_EBADF);
+#endif
+        }
+    }
+}
+
+// A CANCEL that names a user the driver keeps finds nothing, the op with data whose tagged user it
+// is included (user 5's, [uring] in the kernel under 5 | 2^31).
+static void cancel_kept_users(int64_t d) {
+    struct ratev_op ops[3] = {
+        {.user = 1, .opcode = RATEV_READ, .fd = pipe_fds[0], .len = 1, .offset = -1},
+        {.user = 2, .opcode = RATEV_CANCEL, .addr = 1ull << 31 | 1},
+        {.user = 3, .opcode = RATEV_CANCEL, .addr = 1},
+    };
+    int32_t results[4] = {0, NOT_YET, NOT_YET, NOT_YET};
+    for (int k = 0; k < 3; k++) {
+        CHECK("cancel a tagged user", ratev_driver_push(d, &ops[k], NULL, 0), 0);
+        ratev_driver_wait(d, 0);
+    }
+    until(d, results, 3, 0, NULL, 0);
+    CHECK("cancel a tagged user", results[2], -RATEV_ENOENT);
+    CHECK("then its op", results[3], 0);
+    CHECK("the op cancelled", results[1], -RATEV_ECANCELED);
+}
+
 static void rejects(int64_t d) {
     static const char sixteen[16];
     struct {
@@ -1031,6 +1083,46 @@ static void pending_connect(int64_t d) {
 }
 
 // Addresses push and the helpers refuse, before any socket or op.
+// A CONNECT to a Unix listener with no room, cut off by a CLOSE or a CANCEL: -ECANCELED, whatever
+// the CANCEL says of it ([uring] the kernel blocks a worker in connect, which a signal ends).
+static void cut_connect(int64_t d) {
+    static const struct {
+        const char *name;
+        uint32_t opcode;
+    } rows[] = {{"a waiting CONNECT, then CLOSE", RATEV_CLOSE}, {"a waiting CONNECT, then CANCEL", RATEV_CANCEL}};
+    struct ratev_addr at = address(RATEV_AF_UNIX, "cut");
+    int listener = ratev_listen(&at, sizeof at, 0);
+    if (missing("cut connect", listener)) return;
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        // Connected until none has room, the last left waiting.
+        int clients[8], n = 0;
+        int32_t results[3] = {0, 0, 0};
+        while (results[1] != NOT_YET && n < 8) {
+            clients[n] = ratev_socket(RATEV_AF_UNIX);
+            struct ratev_op connect = {.user = 1, .opcode = RATEV_CONNECT, .fd = clients[n++]};
+            CHECK(rows[i].name, ratev_driver_push(d, &connect, (const uint8_t *)&at, sizeof at), 0);
+            struct ratev_done done;
+            ratev_driver_wait_min(d, 1, 0, 50000000);
+            results[1] = ratev_driver_reap(d, &done, 1) == 1 ? done.result : NOT_YET;
+            if (results[1] != NOT_YET) ratev_driver_take(d, 1, NULL, 0);
+            // [iocp]: Windows refuses a full backlog's rather than let it wait.
+            if (results[1] < 0 && results[1] != NOT_YET) break;
+        }
+        if (results[1] == NOT_YET) {
+            struct ratev_op cut = {.user = 2, .opcode = rows[i].opcode, .fd = clients[n - 1], .addr = 1};
+            results[2] = NOT_YET;
+            CHECK(rows[i].name, ratev_driver_push(d, &cut, NULL, 0), 0);
+            until(d, results, 2, 0, NULL, 0);
+            CHECK(rows[i].name, results[1], -RATEV_ECANCELED);
+            CHECK(rows[i].name, results[2] == 0 || (cut.opcode == RATEV_CANCEL && results[2] == -RATEV_EALREADY), 1);
+            if (cut.opcode == RATEV_CLOSE) n--;
+        }
+        for (int k = 0; k < n; k++) CHECK(rows[i].name, ratev_close(clients[k]), 0);
+    }
+    CHECK("cut connect: close", ratev_close(listener), 0);
+    t_unlink((const char *)at.bytes);
+}
+
 static void bad_addresses(int64_t d) {
     struct ratev_addr none = {.family = RATEV_AF_NONE}, alien = {.family = 99}, long_path = {.family = RATEV_AF_UNIX, .len = 200};
     uint8_t in[256];
@@ -2286,6 +2378,8 @@ int main(void) {
     int64_t d = ratev_driver_open(8);
     CHECK("open", d >= 0, 1);
     single_ops(d);
+    bad_numbers(d);
+    cancel_kept_users(d);
     rejects(d);
     owns_data(d);
     unwatched_beside_slot_zero(d);
@@ -2294,6 +2388,7 @@ int main(void) {
     shared_listeners(d);
     pinning();
     pending_connect(d);
+    cut_connect(d);
     datagrams(d);
     datagram_meta(d);
     bad_addresses(d);

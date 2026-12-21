@@ -342,6 +342,8 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
         sqe->len = (uint32_t)(op->offset & 07777);
         break;
     case OUT_STAT:
+        // AT_FDCWD is negative, and an empty path from it the working directory: no fd's.
+        if (op->fd < 0) sqe->fd = -1;
         sqe->addr = (uint64_t)(uintptr_t)"";
         sqe->len = STATX_SIZE;
         sqe->off = (uint64_t)(uintptr_t)held->bytes;
@@ -362,9 +364,10 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
         break;
     }
     case IN_TIME: sqe->len = 1; sqe->off = 0; break;
-    // A target that holds data is known to the kernel by its tagged user.
+    // A target that holds data is known to the kernel by its tagged user. The users the driver
+    // keeps name its own ops, and others' tagged: those find nothing, as CUT_USER does.
     case KEY:
-        sqe->addr = op->addr;
+        sqe->addr = op->addr == NOTIFY_USER || TAGGED(op->addr) ? CUT_USER : op->addr;
         if (target < shared->held_cap && shared->held[target].bytes && shared->held[target].user == op->addr) {
             sqe->addr |= DATA_TAG;
             shared->held[target].op = NO_FD;
@@ -482,7 +485,9 @@ int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
             continue;
         }
         struct held *held = TAGGED(cqe->user_data) ? held_of(&d->shared, user) : NULL;
-        int32_t result = cqe->res;
+        // A signal ends an op only where a cancel sends one, to a kernel worker that blocks in the
+        // op (a Unix CONNECT to a full backlog): it was cancelled.
+        int32_t result = cqe->res == -RATEV_EINTR ? -RATEV_ECANCELED : cqe->res;
         uint32_t flags = 0;
         if (held && (cqe->flags & IORING_CQE_F_MORE)) held->notifs++;
         // A SEND_ZC that couldn't pin its pages (RLIMIT_MEMLOCK) goes again as a SEND from the

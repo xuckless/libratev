@@ -889,13 +889,13 @@ static void start(struct ratev_driver *d, const struct queued *q) {
     if (op->opcode == RATEV_TIMEOUT) {
         int64_t when[2];
         memcpy(when, q->bytes, sizeof when);
-        if (when[0] < 0 || when[1] < 0 || when[1] >= 1000000000) {
+        if (when[0] < 0 || when[1] < 0) {
             free(io);
             complete(d, op->user, -RATEV_EINVAL, held);
             return;
         }
-        int64_t now = now_ns();
-        io->deadline = when[0] > (INT64_MAX - now - when[1]) / 1000000000 ? INT64_MAX : now + when[0] * 1000000000 + when[1];
+        int64_t now = now_ns(), span = when[0] > (INT64_MAX - when[1]) / 1000000000 ? INT64_MAX : when[0] * 1000000000 + when[1];
+        io->deadline = span > INT64_MAX - now ? INT64_MAX : now + span;
         link_tail(&d->timers, &io->link);
         return;
     }
@@ -977,7 +977,9 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
         size_t ready = d->ready_end - d->ready_head + (size_t)d->woken;
         int64_t now = now_ns();
         if (ready >= min_complete || now >= end) break;
-        int64_t left = end == INT64_MAX ? INFINITE : (end - now + 999999) / 1000000;
+        // A bound past what a DWORD of milliseconds holds (49.7 days) goes in rounds.
+        int64_t left = end == INT64_MAX ? INFINITE : (end - now) / 1000000 + ((end - now) % 1000000 != 0);
+        if (end != INT64_MAX && left >= INFINITE) left = INFINITE - 1;
         int64_t held = min_usec && ready ? (gather > now ? (gather - now) / 1000000 : 0) : left;
         if (held < left) left = held;
         if (left == 0) break;
