@@ -26,6 +26,25 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+# The work-stealing deque (docs/DEQUE.md): depend on @libratev//:deque and include
+# "ratev_deque.h". A target of its own, as it needs nothing of the driver: a runtime links
+# either alone. (The Makefile and CMake put it in libratev, one library to install.)
+cc_library(
+    name = "deque",
+    srcs = ["deque.c"],
+    hdrs = ["ratev_deque.h"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    visibility = ["//visibility:public"],
+)
+
+cc_test(
+    name = "deque_test",
+    size = "small",
+    srcs = ["deque_test.c"],
+    linkopts = ["-pthread"],
+    deps = [":deque", ":ratev"], # ratev.h only, for its error numbers
+)
+
 cc_test(
     name = "driver_test",
     size = "small",

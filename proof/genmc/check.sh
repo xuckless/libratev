@@ -1,5 +1,5 @@
 #!/bin/sh
-# make genmc: model-checks the driver's lock-free code with GenMC (RC11), then
+# make genmc: model-checks the driver's lock-free code and the deque (deque.c) with GenMC (RC11), then
 # checks that each harness catches its mutants (docs/DRIVER_PROOFS.md, "Concurrency"). Fails if a
 # harness finds an error, a mutant survives or runs out of time, a mutant's edit matches
 # nothing, or routing.c's quoted iocp.c lines are gone from iocp.c.
@@ -35,7 +35,7 @@ grep '// iocp.c: ' "$here/routing.c" | sed 's#^ *// iocp.c: ##' | while IFS= rea
 done || failed=1
 
 only=${GENMC_ONLY:-}
-for h in returns notify ring wake routing; do
+for h in returns notify ring wake routing deque_last deque_steal deque_wrap; do
     [ -z "$only" ] || [ "$only" = "$h" ] || continue
     result=$(check $h "$here" "$root")
     printf '%-8s %-40s %s\n' "$h" "$([ $h = routing ] && echo '(the model)' || echo '(the real code)')" "$result"
@@ -82,5 +82,17 @@ mutant routing routing.c 's/__atomic_store_n(&ports\[0\], NULL, __ATOMIC_SEQ_CST
 mutant routing routing.c 's/    while (batch % 2 \&\& /    while (0 \&\& /' "close doesn't wait out the batch"
 mutant routing routing.c '/^ *if (d \&\& d->serial != io->serial) d = NULL;/d' "router skips the serial"
 mutant routing routing.c '/post(d, io);/,/free_orphan(orphans)/s/^\( *\)__atomic_add_fetch(&routing, 1, __ATOMIC_SEQ_CST)/\1__atomic_add_fetch(\&routing, 1, __ATOMIC_RELAXED)/' "even (batch end) add relaxed"
+
+mutant deque_last deque.c 's/__atomic_store_n(&q->bottom, b + 1, __ATOMIC_RELEASE);/__atomic_store_n(\&q->bottom, b + 1, __ATOMIC_RELAXED);/' "push's bottom store relaxed"
+mutant deque_wrap deque.c 's/__atomic_store_n(&q->bottom, b, __ATOMIC_RELEASE);/__atomic_store_n(\&q->bottom, b, __ATOMIC_RELAXED);/' "pop's claim of bottom relaxed"
+mutant deque_steal deque.c '/^int ratev_deque_pop/,/^}/{/__atomic_thread_fence(__ATOMIC_SEQ_CST);/d;}' "pop without its seq_cst fence"
+mutant deque_wrap deque.c '/^int ratev_deque_pop/,/^}/s/__atomic_thread_fence(__ATOMIC_SEQ_CST)/__atomic_thread_fence(__ATOMIC_ACQ_REL)/' "pop's fence acq_rel"
+mutant deque_wrap deque.c '/^int ratev_deque_pop/,/^}/{/__atomic_thread_fence(__ATOMIC_SEQ_CST);/d;s/    int64_t t = __atomic_load_n(&q->top, __ATOMIC_RELAXED);/    __atomic_thread_fence(__ATOMIC_SEQ_CST);/;s/    int64_t b = __atomic_load_n(&q->bottom, __ATOMIC_RELAXED) - 1;/    int64_t t = __atomic_load_n(\&q->top, __ATOMIC_RELAXED);\n    int64_t b = __atomic_load_n(\&q->bottom, __ATOMIC_RELAXED) - 1;/;}' "pop reads top before it claims bottom"
+mutant deque_last deque.c '/^int ratev_deque_pop/,/^}/{/if (!won) return -RATEV_DEQUE_EAGAIN;/d;}' "pop keeps the last id it lost"
+mutant deque_steal deque.c '/^int ratev_deque_steal/,/^}/{/__atomic_thread_fence(__ATOMIC_SEQ_CST);/d;}' "steal without its seq_cst fence"
+mutant deque_wrap deque.c '/^int ratev_deque_steal/,/^}/s/__atomic_thread_fence(__ATOMIC_SEQ_CST)/__atomic_thread_fence(__ATOMIC_ACQ_REL)/' "steal's fence acq_rel"
+mutant deque_last deque.c '/^int ratev_deque_steal/,/^}/s/__atomic_load_n(&q->bottom, __ATOMIC_ACQUIRE)/__atomic_load_n(\&q->bottom, __ATOMIC_RELAXED)/' "steal's bottom load relaxed"
+mutant deque_wrap deque.c '/^int ratev_deque_steal/,/^}/{/uint64_t x = __atomic_load_n/d;s/    \*id = x;/    *id = __atomic_load_n(\&q->slots[(uint64_t)t \& q->mask], __ATOMIC_RELAXED);/;}' "steal reads its slot after the CAS"
+mutant deque_wrap deque.c 's/if ((uint64_t)(b - t) > q->mask) return/if ((uint64_t)(b - t) > (uint64_t)q->mask + 1) return/' "push fills one past capacity"
 
 exit $failed

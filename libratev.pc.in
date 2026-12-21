@@ -2,7 +2,7 @@ libdir=@LIBDIR@
 includedir=@INCLUDEDIR@
 
 Name: libratev
-Description: A formally proven completion-based I/O driver: io_uring, epoll, kqueue and IOCP behind one ABI
+Description: A formally proven completion-based I/O driver: io_uring, epoll, kqueue and IOCP behind one ABI; and a proven work-stealing deque
 URL: https://github.com/xuckless/libratev
 Version: @VERSION@
 Cflags: -I${includedir}

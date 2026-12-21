@@ -29,7 +29,7 @@ What that costs, and how to take each cost back, is in [docs/NERFS.md](docs/NERF
 
 Frama-C/WP with Alt-Ergo 2.6 only (Z3 proved false goals here: [docs/ISSUES.md](docs/ISSUES.md)), no `admit`, no
 cache: `make prove` proves every goal again on each run. Each proved function's preconditions must pass a vacuity
-probe, and 115 mutants of the code and the contracts must each fail their proof. Function by function, in
+probe, and 137 mutants of the code and the contracts must each fail their proof. Function by function, in
 [docs/DRIVER_PROOFS.md](docs/DRIVER_PROOFS.md#status):
 
 | Part | State |
@@ -39,6 +39,7 @@ probe, and 115 mutants of the code and the contracts must each fail their proof.
 | `held_slot`, `lent_room` (they `realloc`), `take_returns`' frame | **trusted**, with the reason, and in the Eva run |
 | `open`, the `push` wrappers, `drain`, the locks, the socket helpers, `posix.c`, `version.c` | **Eva** only: no contract, every alarm explained |
 | The lock-free code: the return stack, notify, the io_uring ring indices and wake, IOCP's router | **GenMC**: every RC11 execution of small harnesses over the real code (a model for IOCP's router), with 20 mutants caught |
+| `deque.c`: the work-stealing deque, an optional module ([docs/DEQUE.md](docs/DEQUE.md)) | **proved**: its 5 functions' sequential contracts and every access (WP), and its memory orders under **GenMC** (owner and thieves on the real code, 11 mutants caught) |
 | The backends' own code (`uring.c`, `epoll.c`, `kqueue.c`, `iocp.c`) | **not proved**: tests, the fuzzer under ASan and UBSan, and TSan |
 
 So the bookkeeping every backend shares is proved, and the code that talks to the kernel is tested, not proved.
@@ -66,7 +67,8 @@ int got = ratev_driver_take(d, done[0].user, buf, sizeof buf); // the bytes that
 ```
 
 Bazel: `bazel_dep(name = "libratev")` and depend on `@libratev//:ratev`. CMake: `add_subdirectory(libratev)` and link
-`ratev` (or `libratev::ratev`). Linux needs 6.10 or newer for io_uring; older kernels get the epoll backend.
+`ratev` (or `libratev::ratev`). The work-stealing deque, `ratev_deque.h`, is in the same library for make and CMake,
+and is `@libratev//:deque` in Bazel; it needs nothing of the driver. Linux needs 6.10 or newer for io_uring; older kernels get the epoll backend.
 
 ## Examples
 
@@ -88,6 +90,7 @@ them and `make test` runs each against [examples/smoke.c](examples/smoke.c): eig
 - [NERFS.md](docs/NERFS.md): every place the driver gives up speed on purpose, with its cost
 - [IO_URING.md](docs/IO_URING.md): every io_uring feature, used or not, and why; [C_DRIVERS.md](docs/C_DRIVERS.md): against libuv, liburing, libxev and others
 - [ISSUES.md](docs/ISSUES.md): kernel and proof-tool bugs met
+- [DEQUE.md](docs/DEQUE.md): the work-stealing deque of ids for a runtime's run queues: API, proofs, numbers
 
 The proofs and checks, all in the Makefile: `make prove`, `make prove-vacuity`, `make mutants` (in the
 `framac/frama-c:33.0` image: `proof/box.sh make prove prove-vacuity mutants`), `make eva`, `make genmc`, `make fuzz`.

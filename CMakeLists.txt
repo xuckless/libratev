@@ -1,5 +1,6 @@
 # libratev with CMake: add_subdirectory(libratev) and link ratev, or install it and
-# find it with pkg-config. The Makefile has the tests and the proofs.
+# find it with pkg-config. The Makefile has the tests and the proofs. The library has the
+# work-stealing deque too (deque.c, ratev_deque.h; docs/DEQUE.md).
 cmake_minimum_required(VERSION 3.16)
 
 # The version is ratev.h's.
@@ -24,8 +25,8 @@ else()
 endif()
 
 find_package(Threads REQUIRED)
-add_library(ratev common.c socket.c version.c ${backend})
-set_target_properties(ratev PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON PUBLIC_HEADER ratev.h
+add_library(ratev common.c socket.c version.c deque.c ${backend})
+set_target_properties(ratev PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON PUBLIC_HEADER "ratev.h;ratev_deque.h"
     VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
 target_compile_options(ratev PRIVATE -Wall -Wextra)
 target_include_directories(ratev PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}> $<INSTALL_INTERFACE:include>)

@@ -61,7 +61,7 @@ jobs:
       - name: Fuzz for 60 s (ASan + UBSan)
         run: make fuzz FUZZ_TIME=60
 
-  # common.c's and socket.c's contracts, checked by Frama-C/WP with Alt-Ergo 2.6, both in the image
+  # common.c's, socket.c's and deque.c's contracts, checked by Frama-C/WP with Alt-Ergo 2.6, both in the image
   # (docs/DRIVER_PROOFS.md). No Z3: under Why3 1.8 it proves false goals (docs/ISSUES.md).
   prove:
     runs-on: ubuntu-latest
@@ -141,7 +141,7 @@ jobs:
         timeout-minutes: 5
         run: make fuzz FUZZ_TIME=60
 
-  # GenMC (docs/DRIVER_PROOFS.md, "Concurrency"): the lock-free code under every RC11 execution of small
+  # GenMC (docs/DRIVER_PROOFS.md, "Concurrency"): the lock-free code and the deque under every RC11 execution of small
   # harnesses, then the mutants each must catch. GenMC is built once per tag and LLVM, then cached.
   genmc:
     runs-on: ubuntu-26.04 # its kernel headers have the io_uring names uring.c uses (6.10+)
@@ -184,6 +184,9 @@ jobs:
           cc -std=c11 -O2 -Iexamples examples/state_machine.c $(pkg-config --cflags --libs libratev) \
             -Wl,-rpath,"$RUNNER_TEMP/prefix/lib" -o "$RUNNER_TEMP/state_machine"
           build/examples/smoke "$RUNNER_TEMP/state_machine"
+          cc -std=c11 -O2 deque_test.c $(pkg-config --cflags --libs libratev) -pthread \
+            -Wl,-rpath,"$RUNNER_TEMP/prefix/lib" -o "$RUNNER_TEMP/deque_test"
+          "$RUNNER_TEMP/deque_test"
       - name: CMake
         run: |
           cmake -S . -B "$RUNNER_TEMP/cmake" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/cmake-prefix" -DBUILD_SHARED_LIBS=ON
@@ -191,4 +194,4 @@ jobs:
           cmake --install "$RUNNER_TEMP/cmake"
       - uses: bazel-contrib/setup-bazel@0.15.0
       - name: Bazel
-        run: bazel test //:driver_test && bazel build //:ratev
+        run: bazel test //:driver_test //:deque_test && bazel build //:ratev //:deque

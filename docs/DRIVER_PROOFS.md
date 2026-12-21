@@ -3,7 +3,9 @@
 A binding may take [CONTRACT.md](CONTRACT.md) as axioms about the driver; [ratio](https://github.com/xuckless/ratio)'s
 Rattle proofs do. This page says what Frama-C/WP proves of `common.c`, the bookkeeping every backend shares, and of
 `socket.c`'s address and control-message moves, what the proof
-assumes, how each proof was checked to mean something, and what is left. It states only results that were run.
+assumes, how each proof was checked to mean something, and what is left. It states only results that were run. The
+work-stealing deque (`deque.c`, [DEQUE.md](DEQUE.md)), a module apart from the driver, is proved with the same tools:
+[The deque](#the-deque).
 
 ```sh
 make prove           # every goal of the proved functions; fails on any timeout or unknown
@@ -22,16 +24,17 @@ not the machine:
 proof/box.sh make prove prove-vacuity mutants
 ```
 
-`make prove` runs WP five times, four over `common.c`, each but the last on its own list of functions in
+`make prove` runs WP seven times, four over `common.c`, each but the last on its own list of functions in
 the `Makefile`:
 `PROVE_FCT` in WP's Typed model, `PROVE_BYTES_FCT` in its Bytes model (the functions that move structs in and out of
 bytes, which the Typed model refuses), and `PROVE_SPLIT_FCT` in the Typed model with `-wp-split`, one goal per path
 and conjunct, for a function whose whole goals are too large for Alt-Ergo. The fourth proves the file's lemmas, which
 a run limited to some functions leaves out. The fifth, `PROVE_SOCKET_FCT`, is `socket.c`'s, in the Bytes model
-([stage 4](#stage-4-socketcs-bounds)). `make mutants` (`proof/mutants.sh`)
-copies the sources once per row of `proof/mutants.tsv`, applies that row's change to `common.c`, `socket.c` or a proof
-header, and proves that one function, `MUTANTS_PAR` mutants at once; a row's function written `bytes:f`, `split:f` or
-`socket:f` is proved in that run. It
+([stage 4](#stage-4-socketcs-bounds)). The last two are the deque's ([below](#the-deque)): `PROVE_DEQUE_FCT` over
+`deque.c` and `PROVE_DEQUE_SEQ_FCT` over `proof/deque_seq.c`, in the Typed model. `make mutants` (`proof/mutants.sh`)
+copies the sources once per row of `proof/mutants.tsv`, applies that row's change to `common.c`, `socket.c`, `deque.c`
+or a proof header, and proves that one function, `MUTANTS_PAR` mutants at once; a row's function written `bytes:f`,
+`split:f`, `socket:f` or `deque:f` is proved in that run. It
 fails if a verdict differs from the row's expected one, or a row's pattern isn't found exactly once.
 
 **No Z3, and only sound provers count.** Z3 4.16 under Why3 1.8.2 proves false goals: an earlier "276 of 276" for
@@ -75,6 +78,12 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | `__cmsg_nxthdr` (glibc's, in `proof/include`) | proved (Bytes) | Stage 4, with two trusted facts of arithmetic. |
 | `sockets_ready`, `open_socket`, `addr_in`, `kept`, `listen_on`, `ratev_listen`, `ratev_listen_shared`, `ratev_socket`, `ratev_bind_datagram`, `ratev_connect_datagram`, `ratev_local_addr`, `ratev_tcp_listen`, `ratev_tcp_socket`, `ratev_local_port`, `ratev_set_option`, `ratev_pin_thread` | Eva | Blocking calls to the OS, which hand it what the proved functions build; Frama-C's libc specifies the calls. |
 | `ratev_pin_thread` on other OSes, `sockets_ready` under `_WIN32` | none | Not the Linux build. |
+
+### deque.c
+
+| Function | State | Why |
+|---|---|---|
+| `ratev_deque_init`, `ratev_deque_push`, `ratev_deque_pop`, `ratev_deque_steal`, `ratev_deque_len` | proved (Typed); their atomics GenMC's (`deque_last.c`, `deque_steal.c`, `deque_wrap.c`) | [The deque](#the-deque): the sequential contracts by WP, the orders by GenMC. |
 
 ### posix.c, version.c
 
@@ -443,8 +452,8 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
 3. **Behaviour.** No refactor below changes what the driver does: `make test`, the fuzzer (150 s each on
    io_uring and on epoll, ASan and UBSan), `bazel test //:driver_test` and ratio's runtime tests over the driver pass.
 
-115 mutants, the rows of `proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
-stage 4's 14). All are
+137 mutants, the rows of `proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
+stage 4's 14, and the deque's 22, [below](#the-deque)). All are
 killed; one is equivalent, explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
 
@@ -598,6 +607,10 @@ Each assumption is written in the code next to what it covers.
 | `backend_close` writes nothing common.c reads | `common.c`, under `__FRAMAC__` | It closes the backend's fds and frees its records and the driver's struct, which common.c doesn't model. |
 | `__builtin_clzll(x)` counts leading zeros | `proof/proof.h` | A compiler builtin. Two of its ensures are special cases of the first (`x < 2^26 ⇒ ≥ 38`, `x ≥ 64 ⇒ ≤ 57`), stated because no prover relates powers of two across a variable shift. |
 | `ids_left`: the thread-id counter is below 2^64 - 1 | `common.c` | Each new thread takes the next id; 2^64 threads don't happen. |
+| deque.c: to one thread, a fence orders nothing and a CAS compares then writes, or reads into `*e`; its loads and stores are `proof.h`'s | `deque.c`, under `__FRAMAC__` | WP has no threads. The orders are GenMC's ([the deque](#the-deque)). In `deque.c`, not `proof.h`: `common.c`'s CAS keeps Frama-C's builtin, as Eva analyses it (the macro took Eva from 625 alarms to 807). |
+| `land_mask`: `0 <= x & m <= m` for `x`, `m` at least 0 | axiom in `deque.c` | AND keeps no bit `m` lacks, true bit by bit. WP's bit theory bounds `x & m` only by the integer type, and Alt-Ergo can't derive it (a lemma times out). It is what keeps a masked slot index in the array. Unlike `low_bits` it can't be checked by a program: its domain is 64 bits wide. |
+| `ratev_deque_push`: `bottom < INT64_MAX` | `requires` of its `room` behavior | Each push moves `bottom` by one; 2^63 pushes don't happen (292 years at 10^9 a second). |
+| A deque's `slots` hold `cap` ids, apart from the struct, and one thread owns it | `requires` of `ratev_deque_init`'s `good` behavior; [DEQUE.md](DEQUE.md) | The caller's memory, which C can't check. The one-owner rule is the API's contract: WP proves one thread, GenMC one owner and the thieves. |
 | Unsigned `char`, LP64 | `proof/machdep.yaml` | WP's typed model would treat `char *` and `uint8_t *` as distinct types; the driver handles bytes only as `uint8_t`. |
 
 ## Refactors made for the proof
@@ -713,7 +726,7 @@ modelling first, and the concurrent parts are a model checker's (GenMC, [below](
 
 WP proves sequential code; the driver also has code that other threads, or the kernel, run at the same time. [GenMC](https://github.com/MPI-SWS/genmc) checks that part: a stateless model checker for C11 that runs a small program in every execution its memory model allows, and reports failed asserts, races on plain memory, use after free and double free. It checks small bounded harnesses, not the unbounded driver, so what it shows is: no bug in any interleaving at these bounds.
 
-`make genmc` (`GENMC=` the binary) runs every harness, then every mutant, and fails if a harness finds an error or a mutant survives. About two minutes on one core.
+`make genmc` (`GENMC=` the binary) runs every harness, then every mutant, and fails if a harness finds an error or a mutant survives. About six minutes on one core, most of it the deque's (its harnesses and mutants are in [The deque](#the-deque)).
 
 ### Setup
 
@@ -784,3 +797,107 @@ No bug was found: all five harnesses pass under RC11. Run once by hand under IMM
 ### CI
 
 The `genmc` job in `.github/workflows/ci.yml` builds GenMC v0.20.0 against Ubuntu 26.04's LLVM 20 (26.04 for kernel headers that know io_uring's 6.10 names), caches the build keyed by tag and LLVM, and runs `make genmc`. GenMC's `CMakeLists.txt` unsets `LLVM_DIR`, so `CMAKE_PREFIX_PATH` is what picks the LLVM; without it the build finds the runner's default LLVM.
+
+## The deque
+
+`deque.c` ([DEQUE.md](DEQUE.md)) is Chase and Lev's work-stealing deque in the C11 form of Lê et al. (PPoPP 2013),
+with a fixed array. It is proved in two halves, as the driver's lock-free code is: WP proves what one thread sees,
+GenMC that the memory orders make that hold for an owner and its thieves.
+
+### WP: the sequential contracts
+
+`make prove` runs `PROVE_DEQUE_FCT` over `deque.c`, in the Typed model with `-wp-rte`: 198 goals, all proved, the
+whole run in about 5 s. Each function's contract is a set of complete, disjoint behaviors over `deque_ok(q)`: `q` valid,
+its `mask` below `RATEV_DEQUE_MAX_CAP`, `slots[0 .. mask]` valid and apart from `q`, and
+`0 <= top <= bottom <= top + mask + 1`.
+
+| Function | Behaviors | What each ensures |
+|---|---|---|
+| `ratev_deque_init` | `bad` (NULL `q` or `slots`, or `cap` not a power of two in 1 .. 2^24), `good` | `bad`: -EINVAL, nothing written. `good`: 0, `deque_ok`, empty, `mask == cap - 1`, `slots` as given |
+| `ratev_deque_push` | `null`, `full` (`bottom - top == mask + 1`), `room` | `full`: -EAGAIN, nothing written. `room`: 0, `deque_ok`, `bottom` one more, `slots[old bottom & mask] == id`, and only that slot and `bottom` written |
+| `ratev_deque_pop` | `null` (NULL `q` or `id`), `empty`, `last` (one id), `more` | `empty`: -EAGAIN, `top` and `bottom` as they were. `last`: 0, `*id` the slot below `bottom`, then `top == bottom ==` the old `bottom`. `more`: 0, the same id, `bottom` one less, `top` as it was |
+| `ratev_deque_steal` | `null`, `empty`, `some` | `empty`: -EAGAIN, nothing written. `some`: 0, `*id == slots[top & mask]`, `top` one more |
+| `ratev_deque_len` | one | NULL: 0; else `bottom - top` |
+
+Every behavior also says what it leaves (`top` unchanged in pop's `empty` and `more`, say): a caller sees the union
+of a call's behaviors' `assigns`, so without it a pop that found the deque empty would look to have moved `top`.
+`proof/deque_seq.c` checks the contracts are strong enough to use: `round_trip` pushes an id and pops it back, finds
+the deque empty, pushes it again, steals it back, and finds it empty again, and WP proves each step's result from the
+contracts alone (`PROVE_DEQUE_SEQ_FCT`, 53 goals, all proved).
+
+`make prove-vacuity` puts `assert \false` first in each of the six: none is proved. For the five deque functions the
+probe is weak, as their requires allow a NULL `q`; `round_trip`'s requires `deque_ok` outright, so its probe is the
+one that shows `deque_ok` is satisfiable, and that `land_mask` (below) contradicts nothing WP knows.
+
+What WP doesn't show: that the ids in `[top, bottom)` sit in distinct slots, which needs `mask + 1` a power of two and
+`x & mask == x % (mask + 1)`, a law over all 64-bit `x` no prover here has. So the contracts state each operation's
+slot, not the order of several ids; the order (LIFO pop, FIFO steal, across wrap-around) is `deque_test.c`'s scripts'
+and GenMC's `deque_wrap.c`.
+
+Its trusted parts are in [What is assumed](#what-is-assumed): the fence and CAS stand-ins, the axiom `land_mask`,
+2^63 pushes, and the caller's memory.
+
+**Mutants.** 22 rows of `proof/mutants.tsv` (`deque_*`), all killed:
+
+| Function | Mutants (each killed) |
+|---|---|
+| `ratev_deque_init` | accept `cap` 0; accept up to twice the maximum; accept any `cap` (drop the power-of-two test); accept NULL `slots`; start with `bottom` 1; `mask = cap` |
+| `ratev_deque_push` | no NULL check; fill one past capacity; refuse one early; write the next slot; move `bottom` by 2 |
+| `ratev_deque_pop` | accept a NULL `id`; leave `bottom` lowered when empty; read the slot at `top`; skip the last id's CAS; leave `bottom` lowered after it |
+| `ratev_deque_steal` | accept a NULL `id`; read past an empty deque (`t > b`); read the next slot; move `top` by 2 |
+| `ratev_deque_len` | report `mask` when full; no NULL check |
+
+Two changes WP can't catch, as they differ only when another thread runs, are GenMC's below: pop keeping a last id
+it lost to a thief, and steal reading its slot after its CAS.
+
+### GenMC: the memory orders
+
+Three harnesses in `proof/genmc/`, each including the real `deque.c` through `deque.h`, which holds what they share.
+Ids are 1 .. IDS, each with a plain `int` payload the owner writes before pushing it and whoever takes the id reads:
+a missing release or acquire shows as a race on it. Each thread logs what it took; once all are joined the owner pops
+the rest, and each id must have been taken exactly as often as its push succeeded (once or never), and no other id at
+all. Every result code must be one the API lists.
+
+| Harness | Threads and bounds | What it is for | Executions (RC11) |
+|---|---|---|---|
+| `deque_last.c` | owner: push 1, pop. One thief: one steal. Capacity 2 | the classic race for the last id: the owner's pop against a steal | 8 |
+| `deque_steal.c` | owner: push 1, push 2, pop, push 3, pop. Two thieves, two steals each. Capacity 4 | steals racing each other on `top`, and the owner's pops racing them for the last id | 64,163, 12 s |
+| `deque_wrap.c` | owner: push 1 .. 3, pop, push 4. One thief, two steals. Capacity 2 | wrap-around: `bottom` passes the array twice, a push may find it full (the id is then never taken), and a slot is reused right after a steal frees it, while that steal may still be reading it | 87 |
+
+All three pass. `make genmc` runs them after the driver's, and then their mutants, all 11 caught:
+
+| Harness | Mutant | GenMC reports |
+|---|---|---|
+| deque_last | push's `bottom` store release → relaxed | assert (a payload or id not yet visible) |
+| deque_wrap | pop's claim of `bottom` (its decrement) release → relaxed | assert |
+| deque_steal | pop without its seq_cst fence | assert (an id taken twice) |
+| deque_wrap | pop's fence seq_cst → acq_rel | assert |
+| deque_wrap | pop reads `top` before it claims `bottom` | assert |
+| deque_last | pop keeps the last id though its CAS lost | assert (taken twice) |
+| deque_steal | steal without its seq_cst fence | assert |
+| deque_wrap | steal's fence seq_cst → acq_rel | assert |
+| deque_last | steal's `bottom` load acquire → relaxed | assert |
+| deque_wrap | steal reads its slot after the CAS | race (the owner reuses the slot) |
+| deque_wrap | push fills one past capacity | assert (an id overwritten, lost) |
+
+The second row is why pop's decrement is release. The paper's push ends with a release fence and a relaxed store of
+`bottom`, and that fence also covers pop's later relaxed stores of `bottom`; this push stores `bottom` with release
+instead (TSan models no fences: [DEQUE.md](DEQUE.md#what-is-proved)), so a thief that reads pop's decrement must
+synchronise with it to see the ids below.
+
+**Not caught.** Six weakenings pass every harness under RC11, and are kept as the paper has them: push's `top` load
+acquire → relaxed, steal's `top` load acquire → relaxed, and pop's and steal's CAS seq_cst → relaxed or acq_rel.
+Run once by hand under IMM (`--imm`, the hardware-level model, which allows load buffering where RC11 doesn't), the
+three harnesses pass, steal's CAS relaxed is caught (`deque_wrap.c`, a race), and the other five still pass. A
+reading, not a result: in the paper the array can grow, and these orders keep a thief off a buffer the owner
+replaced; with a fixed array of atomic slots, CASes on `top` alone settle who takes each id. So they are not shown to
+matter here, and not weakened either: the paper's proof covers them, and nothing here covers the weaker form.
+They cost nothing on x86 (an acquire load is a plain load; every CAS is `lock cmpxchg`).
+
+### What is not covered
+
+- **Bounds.** One owner, one or two thieves, at most four ids and five owner operations. The deque's state is two
+  counters and the slots, so these cover each pair of operations meeting; longer runs are `deque_test.c`'s stress
+  test (one owner, seven thieves, 200,000 ids) under TSan.
+- **Liveness.** A steal can lose every race (`-EBUSY`) for ever; nothing here shows a thief makes progress.
+- **The caller's half of the contract**: one owner, the memory valid. Neither can be checked.

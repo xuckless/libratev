@@ -114,3 +114,25 @@ uncontrol_info6	socket:from_control	killed	                struct in6_pktinfo in
 uncontrol_number	socket:from_control	killed	if (n >= sizeof number) memcpy	if (n >= 1) memcpy
 nxthdr_room	socket:__cmsg_nxthdr	killed	 < __size_needed) ||	 < sizeof(struct cmsghdr)) ||
 nxthdr_len	socket:__cmsg_nxthdr	killed	 ||\n        ((size_t)(__msg_control_ptr + __mhdr->msg_controllen - __cmsg_ptr - __size_needed) < __cmsg->cmsg_len))	)
+deque_init_zero	deque:ratev_deque_init	killed	if (!q || !slots || !cap || cap >	if (!q || !slots || cap >
+deque_init_max	deque:ratev_deque_init	killed	cap > RATEV_DEQUE_MAX_CAP ||	cap > 2 * RATEV_DEQUE_MAX_CAP ||
+deque_init_pow2	deque:ratev_deque_init	killed	 || (cap & (cap - 1))) return	) return
+deque_init_slots	deque:ratev_deque_init	killed	if (!q || !slots || !cap	if (!q || !cap
+deque_init_empty	deque:ratev_deque_init	killed	    q->bottom = 0;\n	    q->bottom = 1;\n
+deque_init_mask	deque:ratev_deque_init	killed	q->mask = cap - 1;	q->mask = cap;
+deque_push_null	deque:ratev_deque_push	killed	    if (!q) return -RATEV_DEQUE_EINVAL;\n    int64_t b	    int64_t b
+deque_push_full	deque:ratev_deque_push	killed	if ((uint64_t)(b - t) > q->mask) return	if ((uint64_t)(b - t) > (uint64_t)q->mask + 1) return
+deque_push_early_full	deque:ratev_deque_push	killed	if ((uint64_t)(b - t) > q->mask) return	if ((uint64_t)(b - t) >= q->mask) return
+deque_push_slot	deque:ratev_deque_push	killed	__atomic_store_n(&q->slots[(uint64_t)b & q->mask], id	__atomic_store_n(&q->slots[(uint64_t)(b + 1) & q->mask], id
+deque_push_bottom	deque:ratev_deque_push	killed	b + 1, __ATOMIC_RELEASE);\n    return 0;	b + 2, __ATOMIC_RELEASE);\n    return 0;
+deque_pop_null	deque:ratev_deque_pop	killed	int ratev_deque_pop(struct ratev_deque *q, uint64_t *id) {\n    if (!q || !id)	int ratev_deque_pop(struct ratev_deque *q, uint64_t *id) {\n    if (!q)
+deque_pop_restore	deque:ratev_deque_pop	killed	    if (t > b) {\n        __atomic_store_n(&q->bottom, b + 1, __ATOMIC_RELAXED);\n	    if (t > b) {\n
+deque_pop_slot	deque:ratev_deque_pop	killed	uint64_t x = __atomic_load_n(&q->slots[(uint64_t)b & q->mask]	uint64_t x = __atomic_load_n(&q->slots[(uint64_t)t & q->mask]
+deque_pop_last	deque:ratev_deque_pop	killed	    if (t == b) {	    if (0) {
+deque_pop_last_bottom	deque:ratev_deque_pop	killed	        __atomic_store_n(&q->bottom, b + 1, __ATOMIC_RELAXED);\n        if (!won)	        if (!won)
+deque_steal_null	deque:ratev_deque_steal	killed	int ratev_deque_steal(struct ratev_deque *q, uint64_t *id) {\n    if (!q || !id)	int ratev_deque_steal(struct ratev_deque *q, uint64_t *id) {\n    if (!q)
+deque_steal_empty	deque:ratev_deque_steal	killed	if (t >= b) return -RATEV_DEQUE_EAGAIN;	if (t > b) return -RATEV_DEQUE_EAGAIN;
+deque_steal_slot	deque:ratev_deque_steal	killed	&q->slots[(uint64_t)t & q->mask], __ATOMIC_RELAXED);\n    if (!__atomic	&q->slots[(uint64_t)(t + 1) & q->mask], __ATOMIC_RELAXED);\n    if (!__atomic
+deque_steal_top	deque:ratev_deque_steal	killed	if (!__atomic_compare_exchange_n(&q->top, &t, t + 1,	if (!__atomic_compare_exchange_n(&q->top, &t, t + 2,
+deque_len_clamp	deque:ratev_deque_len	killed	(uint64_t)n > q->mask ? (uint32_t)(q->mask + 1)	(uint64_t)n > q->mask ? (uint32_t)q->mask
+deque_len_null	deque:ratev_deque_len	killed	    if (!q) return 0;\n    int64_t t	    int64_t t

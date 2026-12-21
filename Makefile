@@ -1,11 +1,11 @@
 # libratev with GNU make and a C11 compiler.
 #
 #   make                  build/libratev.a and build/libratev.so (.dll on Windows)
-#   make install          ratev.h, both libraries and libratev.pc under PREFIX (/usr/local)
+#   make install          ratev.h, ratev_deque.h, both libraries and libratev.pc under PREFIX (/usr/local)
 #   make examples         the four echo examples, one per async discipline (examples/), not on Windows
-#   make test             run driver_test, and the examples under examples/smoke.c
+#   make test             run driver_test, deque_test, and the examples under examples/smoke.c
 #   make fuzz             build driver_fuzz (clang) and run it for FUZZ_TIME seconds
-#   make prove            check common.c's and socket.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
+#   make prove            check common.c's, socket.c's and deque.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
 #   make prove-vacuity    check that no proved function's requires is contradictory
 #   make mutants          check that each mutant of proof/mutants.tsv fails its proof
 #   (the three in the framac/frama-c:33.0 image: proof/box.sh make prove prove-vacuity mutants)
@@ -15,11 +15,13 @@
 #
 # Sanitizers: make test OUT=build/san CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
 # Or with no make at all, on Linux:
-#   cc -std=c11 -O2 -fPIC -c uring.c common.c socket.c posix.c version.c && ar rcs libratev.a *.o
+#   cc -std=c11 -O2 -fPIC -c uring.c epoll.c common.c socket.c posix.c version.c deque.c && ar rcs libratev.a *.o
 #
 # The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and the BSDs, iocp.c on
 # Windows (MSYS2's CLANG64 or MINGW64: clang or gcc with mingw-w64). common.c and socket.c
-# are every backend's, posix.c every one's but IOCP's.
+# are every backend's, posix.c every one's but IOCP's. deque.c, the work-stealing deque
+# (docs/DEQUE.md), needs none of them: it is in the library for one file to link, and a
+# static link leaves it out unless it is called.
 
 UNAME := $(shell uname -s)
 BACKEND_Linux := uring.c epoll.c
@@ -44,7 +46,7 @@ WINDOWS := $(findstring iocp,$(BACKEND))
 FUZZ_SAN := $(if $(WINDOWS),address,fuzzer,address),undefined
 FUZZ_MAIN := $(if $(WINDOWS),fuzz_main.c)
 FUZZ_ARGS := $(if $(WINDOWS),$(FUZZ_TIME),-max_total_time=$(FUZZ_TIME) -rss_limit_mb=4096 $(OUT)/corpus)
-SRCS := $(BACKEND) common.c socket.c $(if $(WINDOWS),,posix.c) version.c
+SRCS := $(BACKEND) common.c socket.c $(if $(WINDOWS),,posix.c) version.c deque.c
 OBJS := $(SRCS:%.c=$(OUT)/%.o)
 # Windows code is always position-independent, and its libraries are named apart.
 PIC := $(if $(WINDOWS),,-fPIC)
@@ -56,7 +58,7 @@ EXAMPLE_BINS := $(if $(WINDOWS),,$(EXAMPLES:%=$(OUT)/examples/%))
 
 all: $(OUT)/libratev.a $(OUT)/libratev.$(SO)
 
-$(OUT)/%.o: %.c ratev.h common.h | $(OUT)
+$(OUT)/%.o: %.c ratev.h common.h ratev_deque.h | $(OUT)
 	$(CC) $(WARN) $(CFLAGS) $(PIC) -c $< -o $@
 
 $(OUT)/libratev.a: $(OBJS)
@@ -69,11 +71,16 @@ $(OUT)/libratev.$(SO): $(OBJS)
 $(OUT)/driver_test: driver_test.c test_os.h $(SRCS) ratev.h common.h | $(OUT)
 	$(CC) $(WARN) $(CFLAGS) -DRATEV_TEST_HOOKS -pthread driver_test.c $(SRCS) $(LIBS) -o $@
 
+# deque.c alone: it needs nothing of the driver.
+$(OUT)/deque_test: deque_test.c deque.c ratev_deque.h | $(OUT)
+	$(CC) $(WARN) $(CFLAGS) -pthread deque_test.c deque.c -o $@
+
 # Twice: with the io_uring features the kernel has, and with all off, so each fallback runs too.
-# Then each example serves the smoke test's connections (examples/smoke.c).
-test: $(OUT)/driver_test $(EXAMPLE_BINS)
+# Then the deque's, and each example serves the smoke test's connections (examples/smoke.c).
+test: $(OUT)/driver_test $(OUT)/deque_test $(EXAMPLE_BINS)
 	$(OUT)/driver_test
 	RATEV_URING_OFF=msg_ring $(OUT)/driver_test
+	$(OUT)/deque_test
 	$(if $(EXAMPLE_BINS),$(OUT)/examples/smoke $(filter-out %/smoke,$(EXAMPLE_BINS)))
 
 examples: $(EXAMPLE_BINS)
@@ -90,6 +97,7 @@ INCLUDEDIR ?= $(PREFIX)/include
 install: all
 	install -d $(DESTDIR)$(INCLUDEDIR) $(DESTDIR)$(LIBDIR)/pkgconfig
 	install -m 644 ratev.h $(DESTDIR)$(INCLUDEDIR)/ratev.h
+	install -m 644 ratev_deque.h $(DESTDIR)$(INCLUDEDIR)/ratev_deque.h
 	install -m 644 $(OUT)/libratev.a $(DESTDIR)$(LIBDIR)/libratev.a
 	install -m 755 $(OUT)/libratev.$(SO) $(DESTDIR)$(LIBDIR)/libratev.$(SO)
 	sed -e 's|@LIBDIR@|$(LIBDIR)|' -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|' -e 's|@VERSION@|$(VERSION)|' \
@@ -121,6 +129,10 @@ PROVE_SPLIT_FCT := enqueue free_lent ratev_buf_alloc take_buf_held drain_closed
 # socket.c's moves between ratev_addr and ratev_dgram and the OS's sockaddrs and control messages,
 # in the Bytes model, over glibc's layouts (proof/include); __cmsg_nxthdr is glibc's, copied there.
 PROVE_SOCKET_FCT := to_sockaddr from_sockaddr add_control to_control from_control __cmsg_nxthdr
+# deque.c's sequential contracts (its threads are GenMC's), and proof/deque_seq.c's use of them
+# together: a pushed id comes back from pop and from steal.
+PROVE_DEQUE_FCT := ratev_deque_init ratev_deque_push ratev_deque_pop ratev_deque_steal ratev_deque_len
+PROVE_DEQUE_SEQ_FCT := round_trip
 comma := ,
 list = $(subst $(eval) ,$(comma),$(strip $(1)))
 # -wp-alias-vars=table keeps the handle table in WP's heap. Kept as a plain logic value, as WP
@@ -138,15 +150,19 @@ prove prove-vacuity mutants eva: export CPP := gcc -C -E -I. -Iproof/include
 # Each run with functions: name:functions. Its WP options by name, in PROVE_Name. The lemmas,
 # which -wp-fct leaves out, are a run of their own with no functions (PROVE_LEMMAS= drops it).
 PROVE_LEMMAS ?= Lemma:
-PROVE_RUNS = $(foreach r,Typed Bytes Split Socket,$(if $(strip $(PROVE_$(r)_FCT)),$(r):$(call list,$(PROVE_$(r)_FCT)))) $(PROVE_LEMMAS)
+PROVE_RUNS = $(foreach r,Typed Bytes Split Socket Deque DequeSeq,$(if $(strip $(PROVE_$(r)_FCT)),$(r):$(call list,$(PROVE_$(r)_FCT)))) $(PROVE_LEMMAS)
 PROVE_Typed_FCT = $(PROVE_FCT)
 PROVE_Bytes_FCT = $(PROVE_BYTES_FCT)
 PROVE_Split_FCT = $(PROVE_SPLIT_FCT)
 PROVE_Socket_FCT = $(PROVE_SOCKET_FCT)
+PROVE_Deque_FCT = $(PROVE_DEQUE_FCT)
+PROVE_DequeSeq_FCT = $(PROVE_DEQUE_SEQ_FCT)
 PROVE_Typed := -wp-model Typed
 PROVE_Bytes := -wp-model Bytes
 PROVE_Split := -wp-model Typed -wp-split
 PROVE_Socket := -wp-model Bytes
+PROVE_Deque := -wp-model Typed
+PROVE_DequeSeq := -wp-model Typed
 PROVE_Lemma := -wp-model Typed -wp-prop=@lemma
 
 # First the arithmetic the socket.c proofs take as given, against this libc (proof/cmsg_align.c).
@@ -156,7 +172,8 @@ prove: | $(OUT)
 	for run in $(PROVE_RUNS); do \
 		log=$(OUT)/prove-$${run%%:*}.log; \
 		f=common.c; case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; \
-			Socket:*) o='$(PROVE_Socket)'; f=socket.c;; Lemma:*) o='$(PROVE_Lemma)';; esac; \
+			Socket:*) o='$(PROVE_Socket)'; f=socket.c;; Lemma:*) o='$(PROVE_Lemma)';; \
+			Deque:*) o='$(PROVE_Deque)'; f=deque.c;; DequeSeq:*) o='$(PROVE_DequeSeq)'; f=proof/deque_seq.c;; esac; \
 		fct=$${run#*:}; $(FRAMA_C) $$o $$f $${fct:+-wp-fct $$fct} > $$log 2>&1 || status=1; \
 		grep -E '^\[wp\] \[(Timeout|Unknown|Failure|Unsuccess)|Proved goals|^\[kernel\].*[Ee]rror' $$log; \
 		grep -Eq 'Proved goals: +([0-9]+) / \1$$' $$log || status=1; \
@@ -167,7 +184,8 @@ prove: | $(OUT)
 prove-vacuity: | $(OUT)
 	for run in $(filter-out Lemma:,$(PROVE_RUNS)); do \
 		f=common.c; case $$run in Typed:*) o='$(PROVE_Typed)';; Bytes:*) o='$(PROVE_Bytes)';; Split:*) o='$(PROVE_Split)';; \
-			Socket:*) o='$(PROVE_Socket)'; f=socket.c;; esac; \
+			Socket:*) o='$(PROVE_Socket)'; f=socket.c;; \
+			Deque:*) o='$(PROVE_Deque)'; f=deque.c;; DequeSeq:*) o='$(PROVE_DequeSeq)'; f=proof/deque_seq.c;; esac; \
 		proof/vacuity.sh $(OUT)/$${run%%:*} $$f $(FRAMA_C) $$o -- $$(echo $${run#*:} | tr , ' ') || exit 1; \
 	done
 

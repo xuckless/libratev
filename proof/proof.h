@@ -1,4 +1,4 @@
-// Frama-C/WP only: common.h includes it under __FRAMAC__, so no build sees it. It holds
+// Frama-C/WP only: common.h and deque.c include it under __FRAMAC__, so no build sees it. It holds
 // what the proofs take as given about the compiler, libc and threads, each as narrow as
 // the code needs and each with why it holds (docs/DRIVER_PROOFS.md, "Assumptions").
 
