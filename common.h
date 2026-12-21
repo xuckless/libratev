@@ -23,6 +23,7 @@ enum data {
     OUT_LEN,   // output: a buffer of op->len bytes
     IN_PATH,   // input: a path ending in its only NUL, and op->len its RATEV_O_* flags (OPENAT)
     OUT_STAT,  // output: STAT_ROOM bytes, for the OS's own stat; reaped as a struct ratev_stat (STATX)
+    HOW,       // op->len is the halves to end, RATEV_SHUT_* (SHUTDOWN)
     KEY,       // op->addr is a user value (CANCEL's target)
 };
 
@@ -133,11 +134,16 @@ void from_sockaddr(const void *addr, int32_t len, struct ratev_addr *ratev);
 // ratev_stat over its start once reaped.
 #define STAT_ROOM 256u
 
-// The file ops on POSIX, for the readiness backends (epoll, kqueue), blocking: OPENAT of the path
-// in `bytes` with RATEV_O_* `flags` and the mode in `offset`, FSYNC of fd with `flags`, STATX of fd
-// into `bytes` (STAT_ROOM), FTRUNCATE of fd to `offset`. Their result. And the RATEV_O_* flags
-// push let through, as open(2)'s (close-on-exec), for io_uring's OPENAT too. posix.c.
-int32_t file_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_t offset);
+// RATEV_SHUT_* as shutdown(2)'s `how`: SHUT_RD, SHUT_WR, SHUT_RDWR, and Winsock's SD_*, are 0, 1, 2
+// (posix.c and iocp.c assert it).
+#define SHUT_NATIVE(halves) ((int)((halves) - 1))
+
+// The ops that are one plain call on POSIX, for the readiness backends (epoll, kqueue). Files,
+// blocking: OPENAT of the path in `bytes` with RATEV_O_* `flags` and the mode in `offset`, FSYNC of
+// fd with `flags`, STATX of fd into `bytes` (STAT_ROOM), FTRUNCATE of fd to `offset`. And SHUTDOWN of
+// fd's `flags` halves, which never waits. Their result. And the RATEV_O_* flags push let through, as
+// open(2)'s (close-on-exec), for io_uring's OPENAT too. posix.c.
+int32_t plain_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_t offset);
 int open_flags(uint64_t flags);
 
 // Closes the fds that came with a RECVMSG that succeeded (rights): no binding can see them, so a
@@ -171,7 +177,7 @@ enum hold { IN_OS, NOTIFYING, FREED };
 // the op's user value.
 struct held {
     uint64_t user;
-    uint8_t *bytes; // NULL: the slot is free
+    uint8_t *bytes; // NULL: the slot is free; of a lent buffer, where in it the op's begin (push_buf_at)
     size_t len;
     int output;     // take copies bytes out
     uint32_t msg;   // the bytes begin with a head of this many bytes: struct head (SENDTO, RECVFROM),

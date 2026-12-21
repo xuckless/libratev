@@ -91,7 +91,7 @@ struct op {
     uint64_t user;
     uint64_t arg;      // READ, WRITE: the file position; CANCEL: the target's user; OPENAT: the mode;
                        // FTRUNCATE: the length
-    uint64_t flags;    // OPENAT: RATEV_O_*; FSYNC: RATEV_FSYNC_DATA (op->len)
+    uint64_t flags;    // OPENAT: RATEV_O_*; FSYNC: RATEV_FSYNC_DATA; SHUTDOWN: RATEV_SHUT_* (op->len)
     uint64_t deadline; // TIMING: when it is due, on ratev_clock_ns; a CONNECT: 0 unless retrying
     uint8_t *bytes;    // the op's held data, or NULL
     size_t len;
@@ -394,12 +394,14 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
     }
     case RATEV_CANCEL:
         return cancel(d, o->arg);
-    // A file is always ready, and epoll has no file ops: the blocking call, here (THROUGHPUT_NERFS.md).
+    // A file is always ready, and epoll has no file ops: the blocking call, here (NERFS.md #31). SHUTDOWN
+    // never waits; it wakes the fd's waiting ops, which see the end.
     case RATEV_OPENAT:
     case RATEV_FSYNC:
     case RATEV_STATX:
     case RATEV_FTRUNCATE:
-        return file_op(o->opcode, o->fd, o->bytes, o->flags, o->arg);
+    case RATEV_SHUTDOWN:
+        return plain_op(o->opcode, o->fd, o->bytes, o->flags, o->arg);
     // Ready to read, or hung up or failed, as io_uring's poll reports it: POLLIN, POLLHUP,
     // POLLERR are EPOLLIN, EPOLLHUP, EPOLLERR.
     case RATEV_READABLE:
@@ -440,8 +442,10 @@ static int32_t cancel(struct ratev_driver *d, uint64_t user) {
     struct shared *s = &d->shared;
     uint32_t slot = (uint32_t)user, found = NONE;
     if (slot < s->held_cap && s->held[slot].bytes && s->held[slot].user == user) {
+        // Its record, unless it completed and another op took that: the users tell, where the
+        // bytes might not (a lent buffer's end can be the next block's start).
         struct op *o = &d->ops[s->held[slot].op];
-        if ((o->phase == WATCHING || o->phase == TIMING) && o->bytes == s->held[slot].bytes) found = s->held[slot].op;
+        if ((o->phase == WATCHING || o->phase == TIMING) && o->bytes && o->user == user) found = s->held[slot].op;
     } else {
         for (uint32_t i = 0; i < d->ops_cap && found == NONE; i++) {
             if ((d->ops[i].phase == WATCHING || d->ops[i].phase == TIMING) && d->ops[i].user == user) found = i;

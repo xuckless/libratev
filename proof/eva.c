@@ -109,7 +109,7 @@ int main(void) {
                               Frama_C_unsigned_int_interval(0, UINT_MAX)};
         size_t len = Frama_C_size_t_interval(0, ROOM);
         // NULL and a buffer at call sites of their own: Eva would join them into one pointer.
-        switch (Frama_C_interval(0, 15)) {
+        switch (Frama_C_interval(0, 16)) {
         case 0: ratev_driver_push(handle, &op, data, len); break;
         case 1: ratev_driver_push(handle, &op, NULL, len); break;
         case 2: ratev_driver_push_buf(handle, &op, id, any_u64()); break;
@@ -125,6 +125,7 @@ int main(void) {
         case 12: ratev_buf_free(handle, any_u64()); break;
         case 13: ratev_buf_return(Frama_C_nondet(0, 1) ? id : any_u64()); break;
         case 14: ratev_driver_notify(handle); break;
+        case 15: ratev_driver_push_buf_at(handle, &op, Frama_C_nondet(0, 1) ? id : any_u64(), any_u64(), any_u64()); break;
         default: ratev_driver_drain(handle, Frama_C_interval(INT_MIN, INT_MAX)); break;
         }
         struct ratev_lent lent = {ptr, size};
@@ -151,6 +152,6 @@ int main(void) {
     ratev_driver_version();
     // As epoll.c calls it: OPENAT's path ends in a NUL (push checked), STATX has STAT_ROOM bytes.
     data[ROOM - 1] = 0;
-    file_op(Frama_C_unsigned_int_interval(0, UINT_MAX), fd, data, any_u64(), any_u64());
+    plain_op(Frama_C_unsigned_int_interval(0, UINT_MAX), fd, data, any_u64(), any_u64());
     return 0;
 }

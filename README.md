@@ -97,7 +97,7 @@ The proofs and checks, all in the Makefile: `make prove`, `make prove-vacuity`, 
 
 ## Status
 
-ABI 2.6, numbered on from the driver it was inside ratio. CI builds and tests it on Linux (io_uring and epoll), macOS,
+ABI 2.7, numbered on from the driver it was inside ratio. CI builds and tests it on Linux (io_uring and epoll), macOS,
 FreeBSD and Windows. The ABI is stable within a major version.
 
 Copyright 2026 xuckless. Apache 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).

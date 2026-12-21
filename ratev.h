@@ -36,7 +36,7 @@
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATEV_DRIVER_VERSION_MAJOR 2
-#define RATEV_DRIVER_VERSION_MINOR 6
+#define RATEV_DRIVER_VERSION_MINOR 7
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -131,7 +131,9 @@ enum ratev_opcode {
     RATEV_FSYNC = 18,     // fd, len (RATEV_FSYNC_DATA: the data alone, as fdatasync)
     RATEV_STATX = 19,     // fd; output, one struct ratev_stat (op->len is ignored); result is its size
     RATEV_FTRUNCATE = 20, // fd, offset (the new length)
-    RATEV_OPCODES = 21,
+    RATEV_SHUTDOWN = 21,  // fd, len (RATEV_SHUT_*): ends one half of a connected stream socket, or both,
+                          // leaving the fd open (2.7)
+    RATEV_OPCODES = 22,
 };
 
 // The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the
@@ -153,6 +155,10 @@ enum ratev_opcode {
 #define RATEV_O_EXCL 32u    // makes the file, -EEXIST if it exists
 // FSYNC's flag.
 #define RATEV_FSYNC_DATA 1u
+// SHUTDOWN's halves, or both or'ed; push refuses any other op->len. WRITE: the peer reads the bytes
+// already sent, then its end, and later sends fail with -EPIPE. READ: nothing more is received.
+#define RATEV_SHUT_READ 1u
+#define RATEV_SHUT_WRITE 2u
 // What STATX gives of a file, the same on every OS: what a newer minor adds goes after.
 struct ratev_stat {
     uint64_t size; // in bytes
@@ -330,6 +336,14 @@ int ratev_buf_return(uint64_t id);
 // take_buf gives it back. push's errors, and -EINVAL for another opcode; then -ENOENT (no lent
 // buffer has this id), -EBUSY (an op has it), -EINVAL (len above the buffer's size).
 int ratev_driver_push_buf(int64_t driver, const struct ratev_op *op, uint64_t id, size_t len);
+
+// push_buf from byte `at` of the buffer (2.7): the op sends, or receives into, bytes at .. at + len,
+// and touches no other. So a partial SEND goes on where it stopped, and a RECV appends after bytes
+// not parsed yet, with no memmove. take_buf gives the whole buffer back, its own start and size, and
+// counts the bytes that arrived, which lie from `at`; take copies them out from there. push_buf's
+// errors, -EINVAL also for at + len past the buffer's size (no sum wraps). push_buf(d, op, id, len)
+// is push_buf_at(d, op, id, 0, len).
+int ratev_driver_push_buf_at(int64_t driver, const struct ratev_op *op, uint64_t id, size_t at, size_t len);
 
 // take without the copy: gives op `user`'s buffer back as a lent one, its id in *id, its bytes
 // in *ptr and its size in *size, and returns the bytes that arrived, as take counts them. An op

@@ -180,6 +180,7 @@ static const struct {
     {"cancel nothing", {.opcode = RATEV_CANCEL, .addr = 12345}, NULL, 0, -RATEV_ENOENT, -RATEV_ENOENT},
     // The kernel reads off as a sockaddr for SEND; the driver must not pass it through.
     {"send ignores offset", {.opcode = RATEV_SEND, .fd = -1, .offset = 0xdead0000}, "x", 1, -RATEV_EBADF, 0},
+    {"shutdown bad fd", {.opcode = RATEV_SHUTDOWN, .fd = -1, .len = RATEV_SHUT_WRITE}, NULL, 0, -RATEV_EBADF, -RATEV_ENOENT},
     {"read ignores addr", {.opcode = RATEV_READ, .addr = 0xdead0000, .len = 1, .fd = -1}, NULL, 0, -RATEV_EBADF, 0},
 };
 
@@ -269,6 +270,9 @@ static void rejects(int64_t d) {
         // User 0 is the runtime's UNWATCHED: its data would hold slot 0 against the op keyed there.
         {"input on user 0", {.opcode = RATEV_TIMEOUT}, sixteen, 16, -RATEV_EINVAL},
         {"output on user 0", {.opcode = RATEV_RECV, .len = 1}, NULL, 0, -RATEV_EINVAL},
+        {"shutdown of neither half", {.opcode = RATEV_SHUTDOWN}, NULL, 0, -RATEV_EINVAL},
+        {"shutdown of a third half", {.opcode = RATEV_SHUTDOWN, .len = 4}, NULL, 0, -RATEV_EINVAL},
+        {"shutdown past 32 bits", {.opcode = RATEV_SHUTDOWN, .len = 1ull << 32 | RATEV_SHUT_WRITE}, NULL, 0, -RATEV_EINVAL},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         CHECK(rows[i].name, ratev_driver_push(d, &rows[i].op, rows[i].in, rows[i].in_len), rows[i].want);
@@ -979,6 +983,82 @@ static void streams(int64_t d) {
     }
 }
 
+// SHUTDOWN (2.7) on one end of a socket pair and of a TCP connection, with a RECV in flight there:
+// after the write half a SEND there fails and the peer reads its end, but the peer still sends and
+// that RECV gets it; after the read half the RECV ends, and a SEND still arrives. [iocp]: a RECV in
+// flight under the read half is the backend's (CONTRACT.md §8), so none is. Then fds with no
+// connection to end.
+#ifdef _WIN32
+#define READ_HALF_ENDS_RECV 0
+#else
+#define READ_HALF_ENDS_RECV 1
+#endif
+static void half_close(int64_t d) {
+    static const struct {
+        const char *name;
+        uint64_t halves;
+        int32_t recv, send, peer; // the RECV in flight; then a SEND of 5 bytes there; then the peer's RECV
+    } rows[] = {
+        {"shutdown of the write half", RATEV_SHUT_WRITE, 2, -RATEV_EPIPE, 0},
+        {"shutdown of the read half", RATEV_SHUT_READ, 0, 5, 5},
+        {"shutdown of both halves", RATEV_SHUT_READ | RATEV_SHUT_WRITE, 0, -RATEV_EPIPE, 0},
+    };
+    int listener = ratev_tcp_listen(0x7f000001, 0, 4);
+    struct ratev_addr at;
+    CHECK("shutdown's listener", ratev_local_addr(listener, &at, sizeof at), 0);
+    int32_t result, taken;
+    for (size_t i = 0; i < 2 * (sizeof rows / sizeof *rows); i++) {
+        size_t k = i / 2;
+        const char *name = rows[k].name;
+        int ends[2];
+        if (i % 2) {
+            struct call connect = {.op = {.opcode = RATEV_CONNECT, .fd = ends[0] = ratev_tcp_socket()}, .in = &at, .in_len = sizeof at};
+            run(d, &connect, 1, &result, &taken);
+            CHECK(name, result, 0);
+            ends[1] = accepted(d, listener);
+        } else {
+            CHECK(name, t_socketpair(ends), 0);
+        }
+        int reads = !(rows[k].halves & RATEV_SHUT_READ), recv = reads || READ_HALF_ENDS_RECV;
+        struct ratev_op ops[2] = {
+            {.user = 1, .opcode = RATEV_RECV, .fd = ends[0], .len = 8},
+            {.user = 2, .opcode = RATEV_SHUTDOWN, .fd = ends[0], .len = rows[k].halves},
+        };
+        int32_t results[3] = {0, recv ? NOT_YET : rows[k].recv, NOT_YET};
+        char got[8] = {0};
+        if (recv) CHECK(name, ratev_driver_push(d, &ops[0], NULL, 0), 0);
+        ratev_driver_wait(d, 0);
+        CHECK(name, ratev_driver_push(d, &ops[1], NULL, 0), 0);
+        // The write half leaves the RECV waiting, for what the peer sends now.
+        until(d, results, 2, reads, got, sizeof got);
+        CHECK(name, results[2], 0);
+        if (reads) CHECK(name, t_write(ends[1], "hi", 2), 2);
+        until(d, results, 2, 0, got, sizeof got);
+        CHECK(name, results[1], rows[k].recv);
+        CHECK(name, memcmp(got, reads ? "hi" : "", 2 * (size_t)reads), 0);
+        struct call after[2] = {
+            {.op = {.opcode = RATEV_SEND, .fd = ends[0]}, .in = "hello", .in_len = 5},
+            {.op = {.opcode = RATEV_RECV, .fd = ends[1], .len = sizeof got}, .out = got, .out_len = sizeof got},
+        };
+        run(d, &after[0], 1, &result, &taken);
+        CHECK(name, result, rows[k].send);
+        run(d, &after[1], 1, &result, &taken);
+        CHECK(name, result, rows[k].peer);
+        for (int e = 0; e < 2; e++) CHECK(name, ratev_close(ends[e]), 0);
+    }
+    const struct {
+        const char *name;
+        int fd;
+        int32_t want;
+    } none[] = {{"shutdown of an unconnected socket", ratev_tcp_socket(), -RATEV_ENOTCONN}, {"shutdown of a pipe", pipe_fds[0], -RATEV_ENOTSOCK}};
+    for (size_t i = 0; i < 2; i++) {
+        struct call shut = {.op = {.opcode = RATEV_SHUTDOWN, .fd = none[i].fd, .len = RATEV_SHUT_WRITE}};
+        run(d, &shut, 1, &result, &taken);
+        CHECK(none[i].name, result, none[i].want);
+    }
+    CHECK("shutdown's sockets", ratev_close(none[0].fd) | ratev_close(listener), 0);
+}
+
 // Shared listeners (2.6): two on one TCP port, each taking connections, where the OS
 // balances (Linux, FreeBSD); -EOPNOTSUPP elsewhere, and for a Unix path everywhere.
 #if defined(__linux__) || defined(__FreeBSD__)
@@ -1175,64 +1255,87 @@ static void bad_addresses(int64_t d) {
 
 // Lent buffers (CONTRACT.md §6, "Lent buffers"): one walk through every transition, the
 // refused ones included, in order. Buffer A goes Free → Lent → InFlight → Reaped → Lent, sends
-// and then receives in place, and is freed; C takes A's entry and must never answer to A's id;
+// and then receives in place, at its start and at an offset, and is freed; C takes A's entry and must never answer to A's id;
 // D is a copying READ's buffer, lent out by take_buf; OTHER is another driver's. WRITEs and
 // READs go through the pipe; FEED writes `text` to it.
 static void lent_buffers(int64_t d) {
-    enum call { ALLOC, FREE, PUSH_BUF, PUSH, FEED, REAP, TAKE_BUF, TAKE };
+    enum call { ALLOC, FREE, PUSH_BUF, PUSH_AT, PUSH, FEED, REAP, TAKE_BUF, TAKE };
     enum buf { A, C, D, OTHER, NO_ID, BUFS };
     static const struct {
         const char *name;
         enum call call;
         enum buf buf;
-        struct ratev_op op; // PUSH_BUF, PUSH, REAP, TAKE_BUF, TAKE: user 1 but where named
-        size_t len;         // ALLOC: the size; PUSH_BUF: the bytes
-        const char *text;   // ALLOC: written in; FEED: written to the pipe; TAKE_BUF: what the buffer holds
+        struct ratev_op op; // PUSH_BUF, PUSH_AT, PUSH, REAP, TAKE_BUF, TAKE: user 1 but where named
+        size_t len;         // ALLOC: the size; PUSH_BUF, PUSH_AT: the bytes
+        const char *text;   // ALLOC: written in; FEED: written to the pipe; TAKE_BUF: what the buffer
+                            // holds, from its start; TAKE: what it copies out, or NULL to copy nothing
         int want;           // the call's result; REAP: the op's
+        size_t at;          // PUSH_AT: the first byte's offset
     } rows[] = {
-        {"alloc", ALLOC, A, {0}, 8, "hello", 0},
-        {"push a lent write", PUSH_BUF, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, 0},
-        {"free an id in flight", FREE, A, {0}, 0, NULL, -RATEV_EBUSY},
-        {"push an id in flight", PUSH_BUF, A, {.user = 2, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_EBUSY},
-        {"take_buf before reap", TAKE_BUF, A, {.user = 1}, 0, NULL, -RATEV_EBUSY},
-        {"the lent write completes", REAP, A, {.user = 1}, 0, NULL, 5},
-        {"take_buf gives it back, as it was", TAKE_BUF, A, {.user = 1}, 0, "hello", 0},
-        {"take_buf twice", TAKE_BUF, A, {.user = 1}, 0, NULL, -RATEV_ENOENT},
-        {"push a lent read", PUSH_BUF, A, {.user = 1, .opcode = RATEV_READ, .offset = -1}, 8, NULL, 0},
-        {"the lent read completes", REAP, A, {.user = 1}, 0, NULL, 5},
-        {"take_buf gives the bytes in place", TAKE_BUF, A, {.user = 1}, 0, "hello", 5},
-        {"push more than the buffer", PUSH_BUF, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 9, NULL, -RATEV_EINVAL},
-        {"push_buf an op with an address", PUSH_BUF, A, {.user = 1, .opcode = RATEV_CONNECT}, 8, NULL, -RATEV_EINVAL},
-        {"push_buf id 0", PUSH_BUF, NO_ID, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_ENOENT},
-        {"push another driver's id", PUSH_BUF, OTHER, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_ENOENT},
-        {"free another driver's id", FREE, OTHER, {0}, 0, NULL, -RATEV_ENOENT},
-        {"free", FREE, A, {0}, 0, NULL, 0},
-        {"free twice", FREE, A, {0}, 0, NULL, -RATEV_ENOENT},
-        {"push a freed id", PUSH_BUF, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_ENOENT},
-        {"a new buffer on the freed entry", ALLOC, C, {0}, 8, "world", 0},
-        {"the old id stays dead", PUSH_BUF, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_ENOENT},
-        {"push the new one", PUSH_BUF, C, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, 0},
-        {"it completes", REAP, C, {.user = 1}, 0, NULL, 5},
-        {"take copies, and lends it back", TAKE, C, {.user = 1}, 0, NULL, 0},
-        {"push it to read", PUSH_BUF, C, {.user = 1, .opcode = RATEV_READ, .offset = -1}, 8, NULL, 0},
-        {"it reads", REAP, C, {.user = 1}, 0, NULL, 5},
-        {"free a reaped buffer, with its op's data", FREE, C, {0}, 0, NULL, 0},
-        {"its op's data went with it", TAKE, C, {.user = 1}, 0, NULL, -RATEV_ENOENT},
-        {"feed a copying read", FEED, D, {0}, 0, "abc", 0},
-        {"a copying read", PUSH, D, {.user = 3, .opcode = RATEV_READ, .len = 8, .offset = -1}, 0, NULL, 0},
-        {"it reads too", REAP, D, {.user = 3}, 0, NULL, 3},
-        {"take_buf lends its buffer out", TAKE_BUF, D, {.user = 3}, 0, "abc", 3},
-        {"which frees like any", FREE, D, {0}, 0, NULL, 0},
+        {"alloc", ALLOC, A, {0}, 8, "hello", 0, 0},
+        {"push a lent write", PUSH_BUF, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, 0, 0},
+        {"free an id in flight", FREE, A, {0}, 0, NULL, -RATEV_EBUSY, 0},
+        {"push an id in flight", PUSH_BUF, A, {.user = 2, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_EBUSY, 0},
+        {"take_buf before reap", TAKE_BUF, A, {.user = 1}, 0, NULL, -RATEV_EBUSY, 0},
+        {"the lent write completes", REAP, A, {.user = 1}, 0, NULL, 5, 0},
+        {"take_buf gives it back, as it was", TAKE_BUF, A, {.user = 1}, 0, "hello", 0, 0},
+        {"take_buf twice", TAKE_BUF, A, {.user = 1}, 0, NULL, -RATEV_ENOENT, 0},
+        {"push a lent read", PUSH_BUF, A, {.user = 1, .opcode = RATEV_READ, .offset = -1}, 8, NULL, 0, 0},
+        {"the lent read completes", REAP, A, {.user = 1}, 0, NULL, 5, 0},
+        {"take_buf gives the bytes in place", TAKE_BUF, A, {.user = 1}, 0, "hello", 5, 0},
+        {"push more than the buffer", PUSH_BUF, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 9, NULL, -RATEV_EINVAL, 0},
+        {"push_buf an op with an address", PUSH_BUF, A, {.user = 1, .opcode = RATEV_CONNECT}, 8, NULL, -RATEV_EINVAL, 0},
+        {"send from an offset", PUSH_AT, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 2, NULL, 0, 3},
+        {"push at an offset, in flight", PUSH_AT, A, {.user = 2, .opcode = RATEV_WRITE, .offset = -1}, 2, NULL, -RATEV_EBUSY, 6},
+        {"it sends only those bytes", REAP, A, {.user = 1}, 0, NULL, 2, 0},
+        {"take_buf gives the whole buffer", TAKE_BUF, A, {.user = 1}, 0, "hello", 0, 0},
+        {"receive after the bytes there", PUSH_AT, A, {.user = 1, .opcode = RATEV_READ, .offset = -1}, 3, NULL, 0, 5},
+        {"what was sent from the offset", REAP, A, {.user = 1}, 0, NULL, 2, 0},
+        {"take_buf counts what arrived there", TAKE_BUF, A, {.user = 1}, 0, "hellolo", 2, 0},
+        {"feed another", FEED, A, {0}, 0, "xy", 0, 0},
+        {"receive in the middle", PUSH_AT, A, {.user = 1, .opcode = RATEV_READ, .offset = -1}, 2, NULL, 0, 1},
+        {"it arrives", REAP, A, {.user = 1}, 0, NULL, 2, 0},
+        {"take copies out from the offset", TAKE, A, {.user = 1}, 0, "xy", 2, 0},
+        {"no bytes, at the end", PUSH_AT, A, {.user = 1, .opcode = RATEV_WRITE, .fd = -1, .offset = -1}, 0, NULL, 0, 8},
+        {"its fd was bad", REAP, A, {.user = 1}, 0, NULL, -RATEV_EBADF, 0},
+        {"the rest of the buffer stayed", TAKE_BUF, A, {.user = 1}, 0, "hxylolo", 0, 0},
+        {"no bytes, past the end", PUSH_AT, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 0, NULL, -RATEV_EINVAL, 9},
+        {"one byte past the end", PUSH_AT, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_EINVAL, 4},
+        {"an offset that wraps", PUSH_AT, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 2, NULL, -RATEV_EINVAL, SIZE_MAX},
+        {"a length that wraps", PUSH_AT, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, SIZE_MAX, NULL, -RATEV_EINVAL, 1},
+        {"push_buf_at an op with an address", PUSH_AT, A, {.user = 1, .opcode = RATEV_CONNECT}, 4, NULL, -RATEV_EINVAL, 4},
+        {"push_buf_at id 0", PUSH_AT, NO_ID, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 1, NULL, -RATEV_ENOENT, 1},
+        {"push_buf id 0", PUSH_BUF, NO_ID, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_ENOENT, 0},
+        {"push another driver's id", PUSH_BUF, OTHER, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_ENOENT, 0},
+        {"free another driver's id", FREE, OTHER, {0}, 0, NULL, -RATEV_ENOENT, 0},
+        {"free", FREE, A, {0}, 0, NULL, 0, 0},
+        {"free twice", FREE, A, {0}, 0, NULL, -RATEV_ENOENT, 0},
+        {"push a freed id", PUSH_BUF, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_ENOENT, 0},
+        {"a new buffer on the freed entry", ALLOC, C, {0}, 8, "world", 0, 0},
+        {"the old id stays dead", PUSH_BUF, A, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, -RATEV_ENOENT, 0},
+        {"push the new one", PUSH_BUF, C, {.user = 1, .opcode = RATEV_WRITE, .offset = -1}, 5, NULL, 0, 0},
+        {"it completes", REAP, C, {.user = 1}, 0, NULL, 5, 0},
+        {"take copies, and lends it back", TAKE, C, {.user = 1}, 0, NULL, 0, 0},
+        {"push it to read", PUSH_BUF, C, {.user = 1, .opcode = RATEV_READ, .offset = -1}, 8, NULL, 0, 0},
+        {"it reads", REAP, C, {.user = 1}, 0, NULL, 5, 0},
+        {"free a reaped buffer, with its op's data", FREE, C, {0}, 0, NULL, 0, 0},
+        {"its op's data went with it", TAKE, C, {.user = 1}, 0, NULL, -RATEV_ENOENT, 0},
+        {"feed a copying read", FEED, D, {0}, 0, "abc", 0, 0},
+        {"a copying read", PUSH, D, {.user = 3, .opcode = RATEV_READ, .len = 8, .offset = -1}, 0, NULL, 0, 0},
+        {"it reads too", REAP, D, {.user = 3}, 0, NULL, 3, 0},
+        {"take_buf lends its buffer out", TAKE_BUF, D, {.user = 3}, 0, "abc", 3, 0},
+        {"which frees like any", FREE, D, {0}, 0, NULL, 0, 0},
     };
     int64_t other = ratev_driver_open(8);
     uint64_t ids[BUFS] = {0};
     uint8_t *ptrs[BUFS] = {0};
+    size_t sizes[BUFS] = {0};
     CHECK("another driver's buffer", ratev_buf_alloc(other, 8, &ids[OTHER], &ptrs[OTHER]), 0);
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         const char *name = rows[i].name;
         enum buf b = rows[i].buf;
         struct ratev_op op = rows[i].op;
-        op.fd = op.opcode == RATEV_WRITE ? pipe_fds[1] : pipe_fds[0];
+        if (!op.fd) op.fd = op.opcode == RATEV_WRITE ? pipe_fds[1] : pipe_fds[0];
         uint64_t id = 0;
         uint8_t *ptr = NULL;
         size_t size = 0;
@@ -1240,9 +1343,11 @@ static void lent_buffers(int64_t d) {
         case ALLOC:
             CHECK(name, ratev_buf_alloc(d, rows[i].len, &ids[b], &ptrs[b]), rows[i].want);
             memcpy(ptrs[b], rows[i].text, strlen(rows[i].text));
+            sizes[b] = rows[i].len;
             break;
         case FREE: CHECK(name, ratev_buf_free(d, ids[b]), rows[i].want); break;
         case PUSH_BUF: CHECK(name, ratev_driver_push_buf(d, &op, ids[b], rows[i].len), rows[i].want); break;
+        case PUSH_AT: CHECK(name, ratev_driver_push_buf_at(d, &op, ids[b], rows[i].at, rows[i].len), rows[i].want); break;
         case PUSH: CHECK(name, ratev_driver_push(d, &op, NULL, 0), rows[i].want); break;
         case FEED: CHECK(name, t_write(pipe_fds[1], rows[i].text, strlen(rows[i].text)), (int)strlen(rows[i].text)); break;
         case REAP:
@@ -1264,13 +1369,18 @@ static void lent_buffers(int64_t d) {
             if (r < 0) break;
             // Its own id and bytes back, or a new id for a copying op's.
             if (ids[b]) CHECK(name, id, ids[b]);
-            if (ptrs[b]) CHECK(name, ptr == ptrs[b], 1);
+            if (ptrs[b]) CHECK(name, ptr == ptrs[b] && size == sizes[b], 1);
             ids[b] = id;
             ptrs[b] = ptr;
             CHECK(name, memcmp(ptr, rows[i].text, strlen(rows[i].text)), 0);
             break;
         }
-        case TAKE: CHECK(name, ratev_driver_take(d, op.user, NULL, 0), rows[i].want); break;
+        case TAKE: {
+            char out[8] = {0};
+            CHECK(name, ratev_driver_take(d, op.user, rows[i].text ? (uint8_t *)out : NULL, sizeof out), rows[i].want);
+            CHECK(name, strcmp(out, rows[i].text ? rows[i].text : ""), 0);
+            break;
+        }
         }
     }
     // ratev_buf_bytes is the slice of a binding's record, and a valid empty one for none.
@@ -1443,13 +1553,14 @@ static int on_uring(void) {
 static void send_zc(int64_t d) {
     static const struct {
         const char *name;
-        int lent;    // pushed from a lent buffer, taken back with take_buf_msg; else copied in
+        int lent;    // 1 + the offset: pushed from there in a lent buffer, taken back with take_buf_msg; 0: copied in
         int memlock; // the soft RLIMIT_MEMLOCK is 0 for the send
     } rows[] = {
         {"send_zc, copied in", 0, 0},
         {"send_zc, from a lent buffer", 1, 0},
         {"send_zc that can't pin: a copy, flagged", 0, 1},
-        {"send_zc from a lent buffer that can't pin", 1, 1},
+        {"send_zc from an offset", 5, 0},
+        {"send_zc from an offset that can't pin", 5, 1},
     };
     int listener = ratev_tcp_listen(0x7f000001, 0, 4), client = ratev_tcp_socket();
     struct ratev_addr at;
@@ -1473,9 +1584,10 @@ static void send_zc(int64_t d) {
         size_t size;
         struct ratev_op op = {.user = 1, .opcode = RATEV_SEND_ZC, .fd = client};
         if (rows[i].lent) {
-            CHECK(name, ratev_buf_alloc(d, sizeof text, &id, &ptr), 0);
-            memcpy(ptr, text, sizeof text);
-            CHECK(name, ratev_driver_push_buf(d, &op, id, sizeof text), 0);
+            size_t at = (size_t)rows[i].lent - 1;
+            CHECK(name, ratev_buf_alloc(d, at + sizeof text, &id, &ptr), 0);
+            memcpy(ptr + at, text, sizeof text);
+            CHECK(name, ratev_driver_push_buf_at(d, &op, id, at, sizeof text), 0);
         } else {
             CHECK(name, ratev_driver_push(d, &op, ptr, sizeof text), 0);
         }
@@ -1628,7 +1740,7 @@ static void drains(void) {
             };
             if (rows[i].pending == ALL) {
                 CHECK(name, ratev_driver_push(d, &ops[0], NULL, 0), 0);
-                CHECK(name, ratev_driver_push_buf(d, &ops[1], id, 8), 0);
+                CHECK(name, ratev_driver_push_buf_at(d, &ops[1], id, 3, 5), 0);
                 CHECK(name, ratev_driver_push(d, &ops[3], (const uint8_t *)ONE_S, sizeof ONE_S), 0);
             }
             // The writes' bytes would feed a read: they go to a pipe of their own.
@@ -1638,7 +1750,7 @@ static void drains(void) {
             CHECK(name, ratev_driver_push(d, &ops[2], (const uint8_t *)"x", 1), 0);
             if (rows[i].pending == REAPED) {
                 CHECK(name, ratev_buf_alloc(d, 8, &wid, &ptr), 0);
-                CHECK(name, ratev_driver_push_buf(d, &ops[4], wid, 1), 0);
+                CHECK(name, ratev_driver_push_buf_at(d, &ops[4], wid, 7, 1), 0);
             }
             // Reaped, and not taken.
             for (int written = 0; written != (rows[i].pending == REAPED ? 3 : 1);) {
@@ -2589,11 +2701,13 @@ static void iocp_only(void) {
         long failed_reposts;
         enum then then;
         int32_t cancel; // the CANCEL's result, for CANCEL
+        size_t at;      // the WRITE's byte is at this offset of a lent buffer; 0: copied in
     } rows[] = {
-        {"router starts and stops", 0, REAP, 0},
-        {"a failed repost still completes", 1, REAP, 0},
-        {"cancel after a failed repost", 1, CANCEL, -RATEV_ENOENT},
-        {"close after a failed repost", 1, CLOSE, 0},
+        {"router starts and stops", 0, REAP, 0, 0},
+        {"a failed repost still completes", 1, REAP, 0, 0},
+        {"cancel after a failed repost", 1, CANCEL, -RATEV_ENOENT, 0},
+        {"close after a failed repost", 1, CLOSE, 0, 0},
+        {"close frees a lent buffer from its start", 1, CLOSE, 0, 5},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         __atomic_store_n(&ratev_test_router, 0, __ATOMIC_RELAXED);
@@ -2605,7 +2719,13 @@ static void iocp_only(void) {
             {.user = 1, .opcode = RATEV_WRITE, .fd = pipe_fds[1], .offset = -1},
             {.user = 2, .opcode = RATEV_CANCEL, .addr = 1},
         };
-        CHECK(rows[i].name, ratev_driver_push(d, &ops[0], (const uint8_t *)"x", 1), 0);
+        uint64_t id;
+        uint8_t *ptr;
+        if (rows[i].at) {
+            CHECK(rows[i].name, ratev_buf_alloc(d, 8, &id, &ptr), 0);
+            ptr[rows[i].at] = 'x';
+        }
+        CHECK(rows[i].name, rows[i].at ? ratev_driver_push_buf_at(d, &ops[0], id, rows[i].at, 1) : ratev_driver_push(d, &ops[0], (const uint8_t *)"x", 1), 0);
         ratev_driver_wait(d, 0);
         Sleep(100); // the write's completion reaches the router
         if (rows[i].then == CANCEL) CHECK(rows[i].name, ratev_driver_push(d, &ops[1], NULL, 0), 0);
@@ -2646,6 +2766,7 @@ int main(void) {
     unwatched_beside_slot_zero(d);
     tcp_round_trip(d);
     streams(d);
+    half_close(d);
     shared_listeners(d);
     pinning();
     pending_connect(d);

@@ -1,5 +1,5 @@
 // What the POSIX backends (uring.c, epoll.c, kqueue.c) share beyond common.c: native errors as
-// RATEV_E*, ratev_close, the clock and the file ops. The socket helpers are socket.c's.
+// RATEV_E*, ratev_close, the clock and the ops of one plain call. The socket helpers are socket.c's.
 
 #ifdef __linux__
 #define _GNU_SOURCE
@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -133,7 +134,11 @@ int open_flags(uint64_t flags) {
     return native;
 }
 
-int32_t file_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_t offset) {
+_Static_assert(SHUT_NATIVE(RATEV_SHUT_READ) == SHUT_RD && SHUT_NATIVE(RATEV_SHUT_WRITE) == SHUT_WR &&
+                   SHUT_NATIVE(RATEV_SHUT_READ | RATEV_SHUT_WRITE) == SHUT_RDWR,
+               "SHUT_NATIVE is shutdown(2)'s how");
+
+int32_t plain_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_t offset) {
     struct stat st;
     int r = -1;
     errno = EINVAL;
@@ -149,6 +154,7 @@ int32_t file_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_
         break;
     // A length past off_t's: -EINVAL, as io_uring's.
     case RATEV_FTRUNCATE: r = offset > INT64_MAX ? -1 : ftruncate(fd, (off_t)offset); break;
+    case RATEV_SHUTDOWN: r = shutdown(fd, SHUT_NATIVE(flags)); break;
     }
     return r < 0 ? error_of(errno) : r;
 }

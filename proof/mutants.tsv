@@ -41,14 +41,23 @@ addr_msg	bytes:check_addr	killed	    if (kind == IN_PEER || kind == IN_MSG || (k
 addr_meta_none	bytes:check_addr	killed	if (kind == IN_META && dgram->peer.family == RATEV_AF_NONE) m->head.addr_len = 0;	if (kind == IN_META) m->head.addr_len = 0;
 addr_control	bytes:check_addr	killed	if (!bad && kind == IN_META) bad = to_control	if (kind == IN_META) bad = to_control
 fill_payload	bytes:fill	killed	memmove(bytes + msg, data, len);	memmove(bytes + msg, data, len + 1);
-fill_control	bytes:fill	killed	if (input) memcpy(mh->control, m.control, control_len);	if (input) memcpy(mh->control, m.control, control_len + 16);
+fill_control	bytes:fill	killed	if (input) memmove(mh->control, m->control, control_len);	if (input) memmove(mh->control, m->control, control_len + 16);
+fill_addr	bytes:fill	killed	memmove(h->addr, m->head.addr, (size_t)addr_len);	memmove(h->addr, m->head.addr, (size_t)addr_len + 512);
 push_reserved	push	killed	    bad = check_user(op->user, NOWHERE);\n    if (bad) return bad;\n	
 push_slot	push	killed	    if (!bad) bad = check_user(op->user, KINDS[kind].way);\n	
 push_path	push	killed	if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len)))	if (kind == IN_PATH && check_flags(op->len))
 push_flags	push	killed	if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len)))	if (kind == IN_PATH && check_path(data, data_len))
+push_halves	push	killed	    if (kind == HOW && (!op->len || op->len > (RATEV_SHUT_READ | RATEV_SHUT_WRITE))) return -RATEV_EINVAL;\n	
+push_half_none	push	killed	if (kind == HOW && (!op->len || op->len >	if (kind == HOW && (op->len >
+push_half_third	push	killed	op->len > (RATEV_SHUT_READ | RATEV_SHUT_WRITE))	op->len > 4)
+push_at	push	killed	(size_t)len, id, at, &m);	(size_t)len, id, 0, &m);
 enqueue_exists	split:enqueue	killed	    if (held && held->bytes) return -RATEV_EEXIST;\n	
 enqueue_busy	split:enqueue	killed	    if (lent && lent->phase == HELD) return -RATEV_EBUSY;\n	
-enqueue_size	split:enqueue	killed	    if (lent && len > lent->size) return -RATEV_EINVAL;\n	
+enqueue_size	split:enqueue	killed	    if (lent && (at > lent->size || len > lent->size - at)) return -RATEV_EINVAL;\n	
+enqueue_at_len	split:enqueue	killed	if (lent && (at > lent->size || len > lent->size - at)) return	if (lent && (at > lent->size || len > lent->size)) return
+enqueue_at_end	split:enqueue	killed	if (lent && (at > lent->size || len > lent->size - at)) return	if (lent && len > lent->size - at) return
+enqueue_at_wrap	split:enqueue	killed	if (lent && (at > lent->size || len > lent->size - at)) return	if (lent && at + len > lent->size) return
+enqueue_at_drop	split:enqueue	killed	lent ? lent->bytes + at : pooled(d, k)	lent ? lent->bytes : pooled(d, k)
 hold_phase	hold	killed	        d->lent[h.lent - 1].phase = HELD;	        d->lent[h.lent - 1].phase = LENT;
 hold_user	hold	killed	        d->lent[h.lent - 1].user = h.user;	        d->lent[h.lent - 1].user = 0;
 pooled_class	pooled	killed	uint8_t *bytes = d->spare[k * SPARES + --d->spares[k]];	uint8_t *bytes = d->spare[(k ? k - 1 : 0) * SPARES + --d->spares[k]];
@@ -95,6 +104,7 @@ destroy_null	destroy	killed	if (h->bytes && h->phase == FREED) {	if (h->phase ==
 destroy_spares	destroy	killed	j < d->spares[k]; j++	j <= d->spares[k]; j++
 destroy_table	destroy	killed	free_lents(d->lent);	free_lents(d->lent + 1);
 destroy_entry	destroy	killed	d->lent[h->lent - 1].bytes	d->lent[h->lent].bytes
+destroy_slot	destroy	killed	free_block(h->lent ? d->lent[h->lent - 1].bytes : h->bytes);	free_block(h->bytes);
 drain_owner	split:drain_closed	killed	    __atomic_store_n(&table[d->slot].owner, 0, __ATOMIC_RELEASE);\n	
 drain_open	split:drain_closed	killed	free_returns(d, CLOSED);	free_returns(d, NULL);
 shut_driver	shut	killed	    destroy(d);\n    table[slot].driver = NULL;\n	    destroy(d);\n

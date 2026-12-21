@@ -186,7 +186,7 @@ Groups:
 - **What:** readiness APIs have no file operations and call a regular file always ready, so on epoll and kqueue the driver's `wait` makes OPENAT's `open`, FSYNC's `fsync`/`fdatasync`, STATX's `fstat` and FTRUNCATE's `ftruncate` itself as it starts each op (driver 2.5), as READ and WRITE on a file already did. io_uring runs all of them in its kernel workers.
 - **Protects against:** nothing unsafe; it buys simplicity. One contract for files on every backend, with no thread pool in the driver for the tests, the fuzzer and a later Frama-C proof to cover.
 - **Cost:** with the file in the page cache, none: 1 GiB written and read in 1 MiB blocks ran within 2% of io_uring, epoll ahead (ratio's `bench/README.md`, "Files"). Where a call blocks, the owner thread stops for its whole latency and its other work waits (a work-stealing runtime's other threads can take it): a cold read, a disk-bound write, an `fsync`, an NFS server. Not measured: tmpfs has no cold case, and dropping the cache needs root.
-- **Where:** `epoll.c` and `kqueue.c` `attempt` (the file arms), `posix.c` `file_op`.
+- **Where:** `epoll.c` and `kqueue.c` `attempt` (the file arms), `posix.c` `plain_op`.
 - **To reverse:** a pool of blocking threads in `epoll.c` and `kqueue.c` that runs the call and posts the completion with a notify. Must hold: the op's held buffer stays the driver's until the pool's call returns, and CLOSE and cancel wait for it.
 - **In other languages:** tokio runs every file op on its blocking pool on every backend; Go parks the goroutine and blocks an OS thread.
 

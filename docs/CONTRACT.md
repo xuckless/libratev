@@ -48,6 +48,7 @@ Errors are negative `RATEV_E*` values from `ratev.h`, the same numbers on every 
 | 2.4 | `ratev_buf_return(id)` ([§6](#giving-back-from-any-thread)): `ratev_buf_free` from any thread, even racing close. The owner frees the buffer at its next call into the driver, so the lent table stays one thread's. A binding no longer has to send a buffer home to its owner's thread to free it. Nothing a 2.3 binding calls changes. |
 | 2.5 | Files ([§8](#files)): `RATEV_OPENAT` (a NUL-terminated path in the op's data, checked at push, and portable `RATEV_O_*` flags), `RATEV_FSYNC` (with `RATEV_FSYNC_DATA`), `RATEV_STATX` (a portable `struct ratev_stat`) and `RATEV_FTRUNCATE`; `RATEV_FILE_PATH_MAX`. [uring] native ops, all in the opcode probe at open; [epoll], [kqueue] the blocking call inline; [iocp] -EOPNOTSUPP. The errors `RATEV_ENOTDIR`, `RATEV_ENAMETOOLONG` and `RATEV_ELOOP`. Nothing a 2.4 binding calls changes. |
 | 2.6 | Thread per core ([§9](#socket-helpers)): `ratev_listen_shared`, a listener others share by `SO_REUSEPORT` so the kernel spreads connections over them (Linux; FreeBSD `SO_REUSEPORT_LB`; -EOPNOTSUPP elsewhere); `RATEV_OPT_INCOMING_CPU` (`SO_INCOMING_CPU`, Linux); `ratev_pin_thread`, which pins the calling thread to CPUs of its affinity mask (Linux). Nothing a 2.5 binding calls changes. |
+| 2.7 | `ratev_driver_push_buf_at` ([§6](#lent-buffers)): push_buf from a byte offset of the lent buffer, so a partial SEND goes on where it stopped and a RECV appends to bytes not parsed yet, with no memmove; push_buf is the case at 0. `RATEV_SHUTDOWN` ([§8](#8-opcodes-and-their-data)): half-close, with `RATEV_SHUT_READ` and `RATEV_SHUT_WRITE`. Nothing a 2.6 binding calls changes. |
 | 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATEV_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
@@ -58,7 +59,7 @@ All integers are fixed-width, in the host's byte order. Layouts are C's, and bin
 |---|---|---|---|
 | `struct ratev_op` (40 bytes) | `user` | u64 | Comes back unchanged in the op's completion ([Users](#7-users)). |
 | | `addr` | u64 | Read only by CANCEL: the target's user. Ignored by every other opcode; never an address. |
-| | `len` | u64 | Bytes to read, for output ops; OPENAT's `RATEV_O_*` flags; FSYNC's `RATEV_FSYNC_DATA`. Ignored by others. |
+| | `len` | u64 | Bytes to read, for output ops; OPENAT's `RATEV_O_*` flags; FSYNC's `RATEV_FSYNC_DATA`; SHUTDOWN's `RATEV_SHUT_*`. Ignored by others. |
 | | `offset` | u64 | File position for READ and WRITE; `UINT64_MAX` (-1) is the file's current position. FTRUNCATE's new length; OPENAT's mode. Ignored by others. |
 | | `fd` | i32 | The fd the op acts on, where the opcode has one. |
 | | `opcode` | u32 | An `enum ratev_opcode`. |
@@ -147,15 +148,16 @@ Every transition, refused ones included (driver_test's `lent_buffers` walks them
 |---|---|---|---|
 | Free | `ratev_buf_alloc(d, len, &id, &ptr)` | Lent | 0; `ptr` valid for `len` bytes, not zeroed |
 | Lent | `ratev_driver_push_buf(d, op, id, n)`, `n` ≤ size, a READ, WRITE, RECV or SEND | InFlight | 0, as push |
-| Lent | `push_buf` with `n` above the size | Lent | -EINVAL |
+| Lent | `ratev_driver_push_buf_at(d, op, id, at, n)` (2.7), `at + n` ≤ size | InFlight | 0, as push; the op's bytes are `at .. at + n`, and no other is read or written |
+| Lent | `push_buf` with `n` above the size, `push_buf_at` with `at + n` above it (a sum that wraps too) | Lent | -EINVAL |
 | Lent | `push_buf` of another opcode (one with an address or a time) | Lent | -EINVAL |
 | Lent | `ratev_buf_free(d, id)` | Free | 0 |
 | InFlight | its op's completion reaped ([uring] a SEND_ZC's: its notification too) | Reaped | - |
 | InFlight | `ratev_buf_free` | InFlight | -EBUSY |
 | InFlight | `push_buf` again | InFlight | -EBUSY |
 | InFlight | `ratev_driver_take_buf(d, user, ...)` or `take` | InFlight | -EBUSY |
-| Reaped | `take_buf(d, user, &id, &ptr, &size)` | Lent | the bytes that arrived, as take counts them; the same id and `ptr` |
-| Reaped | `take` or `take_msg` | Lent | as take: arrived bytes copied out, the buffer the caller's again |
+| Reaped | `take_buf(d, user, &id, &ptr, &size)` | Lent | the bytes that arrived, as take counts them; the same id and `ptr`, and the whole size, wherever in the buffer the op's bytes began ([at an offset](#at-an-offset)) |
+| Reaped | `take` or `take_msg` | Lent | as take: arrived bytes copied out (from the op's `at`), the buffer the caller's again |
 | Reaped | `ratev_driver_take_buf_msg(d, user, &id, &ptr, &size, &msg, n)` | Lent | as take_buf, and `msg` as take_msg writes it: a RECV_DGRAM's `RATEV_MSG_TRUNC`, a SEND_ZC's `RATEV_MSG_COPIED` (driver_test's `datagrams`, the lent RECV_DGRAM rows; `send_zc`) |
 | Reaped | `ratev_buf_free` | Free | 0; its op's held data goes too, so a later take gives -ENOENT |
 | Reaped | `push_buf` again | Reaped | -EBUSY: take it first |
@@ -169,6 +171,17 @@ Every transition, refused ones included (driver_test's `lent_buffers` walks them
 | Reaped | `ratev_driver_close(d)` | gone | freed with the held data the OS let go of ([§11](#11-close)) |
 
 A lent buffer is held data like any op's while it is InFlight or Reaped: the held slot of its op's user is busy, and §7's rules on users apply unchanged.
+
+### At an offset
+
+`ratev_driver_push_buf_at(d, op, id, at, len)` (2.7) gives the op bytes `at .. at + len` of the lent buffer. A buffer still has one op at a time, and is HELD whole while it does: the bytes outside the range are the caller's again only with the buffer, and the op leaves them as they were.
+
+- **take_buf** gives the buffer back as it always does: the same id, its own start in `*ptr`, its whole size in `*size`. The count it returns is of the bytes that arrived, and they lie at `ptr + at`. The driver doesn't give `at` back: the caller chose it.
+- **take** copies the arrived bytes out from `at`.
+- `at` may be the buffer's size when `len` is 0.
+- A SEND that sent `n` of `len` bytes goes on as `push_buf_at(d, op, id, at + n, len - n)`. A parser that has `k` bytes and needs more receives them with `push_buf_at(d, op, id, k, size - k)`.
+
+driver_test's `lent_buffers` has a row per rule; `send_zc` sends from an offset, also when the OS can't pin the pages and the driver sends the same bytes again; the `IOCP only` section closes over an op at one. `driver_fuzz` checks that no op changes a byte outside its range.
 
 ### Giving back from any thread
 
@@ -232,6 +245,7 @@ A backend that needs no tag must still refuse the same users, so that a binding 
 | `FSYNC` (18, 2.5) | fd, len (`RATEV_FSYNC_DATA`) | none | 0 | `IORING_OP_FSYNC`, `IORING_FSYNC_DATASYNC` for the data alone | `fsync`/`fdatasync` at the next wait, blocking (macOS: `fsync` for both) | -EOPNOTSUPP |
 | `STATX` (19, 2.5) | fd | output: one `struct ratev_stat` (`len` is ignored) | `sizeof(struct ratev_stat)` | `IORING_OP_STATX` of the fd (`AT_EMPTY_PATH`, `STATX_SIZE`) into a 256-byte held room; reap writes the `ratev_stat` over its start | `fstat` at the next wait | -EOPNOTSUPP |
 | `FTRUNCATE` (20, 2.5) | fd, offset (the length) | none | 0; -EINVAL for a length past `INT64_MAX` | `IORING_OP_FTRUNCATE` (6.9) | `ftruncate` at the next wait | -EOPNOTSUPP |
+| `SHUTDOWN` (21, 2.7) | fd, len (`RATEV_SHUT_READ` 1, `RATEV_SHUT_WRITE` 2, or both) | none | 0; -ENOTCONN on an unconnected socket, -ENOTSOCK on no socket | `IORING_OP_SHUTDOWN` (5.11), which a kernel worker runs | `shutdown` at the next wait; it never blocks | `shutdown` at the next wait |
 | `RECV_DGRAM` (14) | fd, len | output, `len` bytes; the flags, for `take_msg` | bytes received, at most `len`, of one datagram; a longer one's rest is lost and its `ratev_msg` says `RATEV_MSG_TRUNC`, with no sender. `take_buf_msg` of a lent one gives its bytes and the flag. On a stream socket: the backend's (Linux drops the bytes it counts), so don't | `IORING_OP_RECV`, `MSG_TRUNC`: the result is the datagram's whole length, which reap cuts to `len` and flags | `recvmsg(MSG_DONTWAIT)` with no name, its `msg_flags` read at once | `WSARecv`, overlapped; truncation as RECVFROM's |
 
 Notes:
@@ -243,6 +257,7 @@ Notes:
 - **offset** is read only by READ, WRITE, FTRUNCATE (a length) and OPENAT (a mode), and **addr** only by CANCEL: no caller integer becomes an address (driver_test: "send ignores offset", "read ignores addr").
 - **Addresses** are converted at push: one whose family is no `RATEV_AF_*` (or NONE) refuses the push with -EAFNOSUPPORT, a Unix path too long or a CONNECT whose data is not exactly 120 bytes with -EINVAL (driver_test's `bad_addresses`). A family the OS lacks fails at the helper that makes the socket.
 - **Datagrams** keep their boundaries: one RECVFROM gets one datagram, a zero-length one included (result 0, its sender named). Truncation is never silent: the result is the bytes received and `take_msg`'s flags say `RATEV_MSG_TRUNC`. A RECVFROM on a stream socket works as RECV and names no sender. SENDTO on a connected datagram socket is the backend's: the BSDs give -EISCONN, Linux and Windows send to the address given. A binding sends with SEND there, and a connected-socket type with no `send_to` can't ask. driver_test's `datagrams` checks each backend's outcome. RECV on a datagram socket truncates silently, as the OS does: use RECV_DGRAM to know, which costs no sender (a connected-socket receive, say), or RECVFROM. driver_test's `datagrams`, per family, a whole, a cut and an empty datagram for RECV_DGRAM.
+- **SHUTDOWN** (2.7) ends one half of a connected stream socket, or both, and leaves the fd open: close it as before. `RATEV_SHUT_WRITE` is the half-close a proxy, HTTP and TLS need: the peer reads what was sent, then its end (RECV 0), while this side still receives; a later SEND gives -EPIPE, never `SIGPIPE`. `RATEV_SHUT_READ`: nothing more is received, and a SEND still goes. An `op->len` that is neither, nor both, is refused at push (-EINVAL), in OPENAT's flags' place in push's order. No order is promised between ops in flight ([§10](#10-completion-and-cancel)): push SHUTDOWN after the last SEND's completion, not beside it, and a CLOSE after SHUTDOWN's own, or the CLOSE may cut it off. After the read half a RECV, one in flight included, gives 0 ([uring], [epoll], [kqueue]); on [iocp] a later RECV gives -EPIPE, one in flight isn't promised to end, and data that arrives after it may reset the connection: Winsock's rules, so cancel the RECV there. driver_test's `half_close`.
 - **SEND_ZC** is for large sends: the OS sends from the driver's buffer instead of copying it into the socket, and keeps the buffer until the peer has acknowledged it. On a bare ring that saved 35–53% of the server's CPU per MB with 64 KB sends, but through the driver on loopback, at 32 connections, it cost 2–11% ([NERFS.md](NERFS.md) #26); the kernel's own notes (6.10) put the break-even near 3 KB on real NICs. Measure on the real network before turning it on. On loopback, a send under one MSS (64 KB) waits for the peer's delayed ACK before its notification: at 16 KB an echo fell to 155 MB/s. Its completion is the send's result; its data is freed for take, buf_free or another push only once the notification came, so a caller that reuses buffers keeps two (driver_test's `send_zc`). [kqueue], [iocp]: plain SEND, whose take succeeds at once.
 - A new opcode is one row in `ratev.h`'s enum, one in each backend's table, and one here.
 
@@ -310,7 +325,7 @@ Queues the op; it reaches the OS at the next `wait`. Returns 0 (the op will comp
 | -EBADF | a CLOSE whose `fd` is any live driver's fd |
 | -EINVAL | data above `RATEV_MAX_DATA` (`data_len` for input, `len` for output); TIMEOUT's `data_len` not 16; input with `data_len` > 0 and `data` NULL |
 | -EINVAL | CONNECT's data not exactly 120 bytes; SENDTO's under 120, SENDMSG's under 256; SENDTO's or RECVFROM's payload above `RATEV_MAX_DATAGRAM`, SENDMSG's or RECVMSG's above `RATEV_MAX_DATAGRAM_MSG` |
-| -EINVAL | OPENAT's path or flags ([Files](#files)) |
+| -EINVAL | OPENAT's path or flags ([Files](#files)); SHUTDOWN's halves (`len` not 1, 2 or 3) |
 | -EINVAL | a reserved user ([§7](#7-users)): `UINT64_MAX` or tagged for any op |
 | -EAFNOSUPPORT, -EINVAL | CONNECT's, SENDTO's or SENDMSG's address: a family that is no `RATEV_AF_*`, or NONE (SENDMSG: NONE is the connected peer); a Unix path longer than the OS takes |
 | -EOPNOTSUPP, -EINVAL | SENDMSG's metadata: what the OS can't send, or out of range ([Datagram metadata](#datagram-metadata)) |
@@ -381,7 +396,7 @@ Taking is how data is freed. A binding takes after every reaped completion whose
 
 ### Lent buffers: `ratev_buf_alloc`, `ratev_buf_free`, `ratev_driver_push_buf`, `ratev_driver_take_buf`
 
-Owner only, all four (`ratev_buf_return` excepted: any thread); the states are [§6's](#lent-buffers). Pointer arguments (`id`, `ptr`, `size`) must be valid or NULL; NULL gives -EINVAL.
+Owner only, all of them (`ratev_buf_return` excepted: any thread); the states are [§6's](#lent-buffers). Pointer arguments (`id`, `ptr`, `size`) must be valid or NULL; NULL gives -EINVAL.
 
 | Call | Returns, in the order checked |
 |---|---|
@@ -389,6 +404,7 @@ Owner only, all four (`ratev_buf_return` excepted: any thread); the states are [
 | `int ratev_buf_free(int64_t d, uint64_t id)` | 0; -EBADF; -ENOENT (no lent buffer of this driver has `id`); -EBUSY (its op isn't reaped, or is a SEND_ZC the OS hasn't let go of) |
 | `int ratev_buf_return(uint64_t id)` (2.4) | Any thread. -ENOENT (id 0); -EBADF (no driver has the id's slot); on the owner's thread, `ratev_buf_free`'s; elsewhere -ENOMEM, or 0 with the free to come ([Giving back](#giving-back-from-any-thread)) |
 | `int ratev_driver_push_buf(int64_t d, const struct ratev_op *op, uint64_t id, size_t len)` | push's results, in push's order, with -EINVAL also for an opcode whose data isn't plain bytes; then -ENOENT (no such buffer; id 0); -EBUSY (an op has it); -EINVAL (`len` above its size); then push's -EBUSY (queue full) and -ENOMEM. An input op sends the buffer's first `len` bytes, an output op receives up to `len` into it; `op->len` is ignored |
+| `int ratev_driver_push_buf_at(int64_t d, const struct ratev_op *op, uint64_t id, size_t at, size_t len)` (2.7) | push_buf's results, in its order, with -EINVAL for `at + len` above the buffer's size, and the op's bytes from `at` ([At an offset](#at-an-offset)). `push_buf(d, op, id, len)` is `push_buf_at(d, op, id, 0, len)` |
 | `int ratev_driver_take_buf(int64_t d, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size)` | the bytes that arrived; -EBADF; -EINVAL (a NULL pointer); -ENOENT, -EBUSY as take; -EINVAL (data that isn't plain bytes); -ENOMEM (no room to lend). Writes `*id`, `*ptr`, `*size` only on success |
 | `struct ratev_bytes ratev_buf_bytes(const struct ratev_lent *lent)` | `{lent->ptr, lent->size}`, or `{non-null, 0}` for none ([Leases](#leases)). Any thread; never fails |
 | `int ratev_driver_take_buf_msg(int64_t d, uint64_t user, uint64_t *id, uint8_t **ptr, size_t *size, void *msg, size_t msg_len)` | take_buf's results; on success also writes `msg` as `take_msg` does. `take_buf(d, u, i, p, s)` is `take_buf_msg(d, u, i, p, s, NULL, 0)` |

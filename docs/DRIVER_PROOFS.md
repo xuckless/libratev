@@ -65,7 +65,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | `take_returns` | trusted, Eva | Its drain is `free_returns`', proved; what keeps every other driver's invariant is a frame Alt-Ergo couldn't follow in time. Other threads' pushes are GenMC's (`returns.c`). |
 | `ratev_buf_return` | Eva, GenMC | Another thread's push onto a driver's return stack: a compare-and-swap loop, which WP's sequential model can't follow. |
 | `ratev_driver_open` | Eva | Its table stores were never put under contract: the proved functions assume what open sets up (`table_ok`). |
-| `ratev_driver_push`, `ratev_driver_push_buf` | Eva | `owned`, then `push`: both proved, the wrappers not. |
+| `ratev_driver_push`, `ratev_driver_push_buf`, `ratev_driver_push_buf_at` | Eva | `owned`, then `push`: both proved, the wrappers not. |
 | `push_now`, `ratev_driver_drain` | Eva | Drain loops over waits and reaps of the backend, which have no contract. |
 | `watch_forks` | Eva | One call to `pthread_atfork`. |
 | `forked` | none | A fork handler: driver_test's `forks`. |
@@ -92,7 +92,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | Function | State | Why |
 |---|---|---|
 | `write_op` | none | Its signal calls aren't in Frama-C's libc; driver_test's `broken_pipe`. |
-| `error_of` (Linux), `closes_of`, `ratev_close`, `close_rights`, `ratev_clock_ns`, `open_flags`, `file_op`, `ratev_driver_version` | Eva | Thin calls to libc, or arithmetic. |
+| `error_of` (Linux), `closes_of`, `ratev_close`, `close_rights`, `ratev_clock_ns`, `open_flags`, `plain_op`, `ratev_driver_version` | Eva | Thin calls to libc, or arithmetic. |
 | `error_of` (the BSDs' table) | none | Not the Linux build. |
 
 ### The backends
@@ -160,7 +160,7 @@ CONTRACT.md's order:
 | `check_flags` | 0 exactly for OPENAT's known flags that read or write, making or cutting only with a write (`flags_ok`). |
 | `check_addr` (Bytes) | The address, read out of the data into a `struct ratev_addr`, refused with -EAFNOSUPPORT when its family is none of INET, INET6, UNIX (a SENDMSG's NONE excepted: no destination), and with -EINVAL for a Unix path over `UNIX_PATH` (108; 104 on the BSDs); on 0, the sockaddr's length is 1 ..= 128 and the control messages' at most 240. |
 | `push` | Keeps `SHARED_OK`; gives only CONTRACT.md's errors (0, -EBADF, -EINVAL, -EAFNOSUPPORT, -EOPNOTSUPP, -ENOMEM, -EEXIST, -ENOENT, -EBUSY); an unknown opcode, a reserved user, a length `check_len` refuses, and a bad OPENAT path or flags each give -EINVAL, or -EBADF from the fd check before; user 0 or an out-of-range user on an op with data gives one of those or the address's error, which comes before it in CONTRACT.md's order; on 0, none of these holds, and an op with data holds its slot, IN_OS. |
-| `enqueue` (split) | What `push` does once its checks pass: the held slot (-ENOMEM, -EEXIST), the lent buffer (-ENOENT, -EBUSY, -EINVAL past its size), the backend's room, then the bytes. Keeps `SHARED_OK`; on 0 the op with data holds its slot, IN_OS. |
+| `enqueue` (split) | What `push` does once its checks pass: the held slot (-ENOMEM, -EEXIST), the lent buffer (-ENOENT, -EBUSY, -EINVAL for bytes past its size), the backend's room, then the bytes. Keeps `SHARED_OK`; on 0 the op with data holds its slot, IN_OS, and a lent op's bytes are exactly the buffer's `at .. at + len`, inside its size (`lent_at`). |
 | `hold` | Records the op's held bytes in its free slot and its lent buffer as HELD: `release` undone. Keeps `SHARED_OK`, links included. |
 | `fill` (Bytes) | Writes the held bytes only: CONNECT's sockaddr, a datagram op's head and an input's payload, within `msg + len` bytes. |
 
@@ -431,7 +431,7 @@ after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations
 | `close_rights` (6) | 6 | The same summary: the control messages it reads are a held slot's, which the reap that calls it has just written; `rights`, proved, writes the fds it counts. |
 | `proof/eva.c`: the model's reap (61), `main` (5) | 66 | The same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
 | `listen_on` (3), `ratev_bind_datagram` (3), `ratev_connect_datagram` (1) | 7 | A relation Eva doesn't keep: the address and its length are written when `addr_in` gives 0, and read only then. |
-| `ratev_set_option` (1), `file_op` (1), `ratev_pin_thread` (1) | 3 | The libc specs: Frama-C's `getsockname` and `fstat`, and the proof header's `sched_getaffinity`, don't say they fill the struct they are given on success. |
+| `ratev_set_option` (1), `plain_op` (1), `ratev_pin_thread` (1) | 3 | The libc specs: Frama-C's `getsockname` and `fstat`, and the proof header's `sched_getaffinity`, don't say they fill the struct they are given on success. |
 | `error_of` (1), `ratev_local_port` (1) | 2 | `errno` is any `int` in Frama-C's libc, where POSIX's are positive: `-e` could overflow at INT_MIN, and a failed `ratev_local_addr` give 0 or more, so its address looks read unwritten. |
 
 That is 156 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
@@ -504,7 +504,7 @@ clause at the point it must hold, so its failing is the clause's.
 | `addr_meta_none` | `check_addr` | treat every SENDMSG as to the connected peer | ensures (55/57) |
 | `addr_control` | `check_addr` | convert the metadata even after a bad address | ensures (55/58) |
 | `fill_payload` | `fill` | copy one byte past the payload | memmove's requires, assigns (33/36) |
-| `fill_control` | `fill` | copy 16 bytes past the control messages | memcpy's requires (34/36) |
+| `fill_control` | `fill` | copy 16 bytes past the control messages | memmove's requires (34/36) |
 | `push_reserved` | `push` | drop the reserved-user check | ensures (32/33) |
 | `push_slot` | `push` | drop the slot check of a user with data | `enqueue`'s requires (31/32) |
 | `push_path` | `push` | drop OPENAT's path check | ensures (31/33) |
@@ -637,8 +637,9 @@ None changes behaviour (point 3 above).
 - **`push` is a table and checkers** (stage 1, above). `TAGGED` is a range of the low 32 bits instead of a bit and a
   mask, the same users; the OPENAT flag masks are 64 bits wide. `to_sockaddr` takes a typed `struct ratev_addr`, and
   `socket.c`'s three callers share `addr_in`, which copies the caller's bytes and replaced `family_of`. `fill` copies
-  the payload with `memmove`, as nothing tells the proof the caller's data is no spare buffer. `enqueue` takes the op
-  by value, so the proof knows the bytes it writes aren't the op. `check_len` negates its error as an `int64_t`:
+  the payload with `memmove`, as nothing tells the proof the caller's data is no spare buffer. `enqueue` took the op
+  by value and `fill` the head's metadata, so the proof knew the bytes they write aren't either; both go by pointer
+  since 2.7 (512 bytes a push, [IO_URING.md](IO_URING.md)), and `enqueue`'s contract speaks of the op as it was. `check_len` negates its error as an `int64_t`:
   Frama-C gives an enum constant the enum's unsigned type, where C gives `int`.
 - **take_msg's work is `take_held`**, and `owned` reads the slot's driver once into `d` (stage 2). Take copies with
   `copy_bytes`, `memcpy` outside Frama-C.
@@ -692,8 +693,9 @@ None changes behaviour (point 3 above).
   timed out at 60 s; after the reorder each is a store with no call after it, or one store before the drain, in
   `drain_closed`. GenMC's `returns.c` (close racing two give-back threads) passes on the new order.
 - **A free of a reaped lent buffer names the entry's bytes** (`destroy`): `d->lent[h->lent - 1].bytes`, where it
-  named the slot's `h->bytes`. The same pointer: `hold` requires the slot's bytes to be the entry's, and neither
-  changes while the entry is HELD. Tried as invariants instead, that equality in `lent_linked` and the tables' offsets
+  named the slot's `h->bytes`. The same block, and the same pointer but
+  for `push_buf_at` (2.7), whose slot points into it: `enqueue` ensures the slot's bytes lie in the
+  entry's (`lent_at`), and neither changes while the entry is HELD. Tried as invariants instead, that equality in `lent_linked` and the tables' offsets
   in `shape` put goals of `free_returns`, `unpool` and `take_held` past 60 s in the full run; the offsets are in
   `slot_ok` now, which only owner calls' requires read.
 - **`free_lent` states that the held and lent tables' sizes stay**, and `free_returns` asserts, before the busy ids

@@ -93,7 +93,7 @@ Enters per request fell from 2.1 to under 0.1, user cycles per request by 30–3
 | `IORING_CQE_F_SOCK_NONEMPTY` | 5.19 | not tried | Would tell the runtime more bytes wait; the submit policy above already lets the next RECV go in at once when it completes inline |
 | `SOCKET`, `BIND`, `LISTEN` | 5.19, 6.11 | not applicable | Socket setup is blocking in the ABI (no I/O wait); one call each |
 | `URING_CMD` socket commands (`GETSOCKOPT`, `SETSOCKOPT`, `SIOCINQ`, `SIOCOUTQ`, `GETSOCKNAME`, `TX_TIMESTAMP`) | 6.7–6.18 | not applicable | `ratev_set_option` and `ratev_local_addr` never wait; TX timestamps would be a QUIC feature, a row of `ratev_dgram` when asked for |
-| `SHUTDOWN` | 5.11 | not applicable yet | Half-close, which a proxy wants. One row when a binding asks |
+| `SHUTDOWN` | 5.11 | **used** | Driver 2.7: half-close, for proxies, HTTP and TLS. The kernel always runs it in a worker (`REQ_F_FORCE_ASYNC`), so it costs a worker wake where `shutdown(2)` costs a syscall; once per connection |
 | NAPI busy poll (`REGISTER_NAPI`) | 6.9 | not testable here | Real NICs only; a per-driver setter when one can be measured |
 
 ### Waking, timers and the rest
@@ -107,7 +107,7 @@ Enters per request fell from 2.1 to under 0.1, user cycles per request by 30–3
 | `EPOLL_CTL`, `EPOLL_WAIT` | 5.6, 6.15 | not applicable | Bridging a foreign epoll set; READABLE covers one fd |
 | `LINK_TIMEOUT`, `TIMEOUT_REMOVE`, `TIMEOUT_MULTISHOT` | 5.5–6.4 | not applicable | A runtime's timers can live in its own structure bounding the wait (ratio: a wheel per worker, ratio's [`bench/README.md`](https://github.com/xuckless/ratio/blob/main/bench/README.md), "Timers"); an op's deadline is a timer and a CANCEL |
 | `IOSQE_IO_HARDLINK` | 5.5 | **used** | CLOSE's fd cancel runs first, whatever it finds |
-| `IOSQE_CQE_SKIP_SUCCESS` | 5.17 | not tried | Could skip the CLOSE cancel's CQE, which reap drops anyway: one CQE per close |
+| `IOSQE_CQE_SKIP_SUCCESS` | 5.17 | **measured, rejected** | On the CLOSE cancel, whose CQE reap drops anyway. A churn of connected TCP pairs, each made and then closed by two CLOSEs (`bench/driver_ops.c churn`, 9 rounds): user cycles per close 561 → 552 at 2 closes a wait, 412 → 403 at 32, 401 → 396 at 256 (−1 to −2%, spreads 4%), and ns per close 11692 → 11609, 11555 → 11552, 11916 → 11791, all inside the spread. One CQE is nothing beside a TCP close |
 | `IOSQE_IO_DRAIN`, `IOSQE_ASYNC`, `POLL_ADD_MULTI`, `READ_MULTISHOT`, `REGISTER_EVENTFD`, `PERSONALITY`, `SYNC_CANCEL`, `REGISTER_QUERY` | — | not applicable | Ordering barriers, forced worker offload, readiness multishot, CQ notification to another loop, credentials, blocking cancel; `QUERY` (6.18) could replace the version markers in the open probe once the oldest supported kernel has it |
 
 ## What is left, by size

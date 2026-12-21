@@ -77,6 +77,7 @@ static const struct {
     [RATEV_FSYNC] = {IORING_OP_FSYNC, 0, 0, 0},
     [RATEV_STATX] = {IORING_OP_STATX, AT_EMPTY_PATH, 0, 0},
     [RATEV_FTRUNCATE] = {IORING_OP_FTRUNCATE, 0, 0, 1}, // 6.9
+    [RATEV_SHUTDOWN] = {IORING_OP_SHUTDOWN, 0, 0, 0},
 };
 _Static_assert(sizeof(struct statx) <= STAT_ROOM, "STATX's room holds a statx");
 
@@ -390,6 +391,7 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
         break;
     }
     case IN_TIME: sqe->len = 1; sqe->off = 0; break;
+    case HOW: sqe->len = (uint32_t)SHUT_NATIVE(op->len); break;
     // A target that holds data is known to the kernel by its tagged user. The users the driver
     // keeps name its own ops, and others' tagged: those find nothing, as CUT_USER does.
     case KEY:

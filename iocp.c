@@ -155,7 +155,11 @@ static const int32_t AT_END[RATEV_OPCODES] = {
     [RATEV_FSYNC] = END_FAILS,
     [RATEV_STATX] = END_FAILS,
     [RATEV_FTRUNCATE] = END_FAILS,
+    [RATEV_SHUTDOWN] = END_FAILS,
 };
+_Static_assert(SHUT_NATIVE(RATEV_SHUT_READ) == SD_RECEIVE && SHUT_NATIVE(RATEV_SHUT_WRITE) == SD_SEND &&
+                   SHUT_NATIVE(RATEV_SHUT_READ | RATEV_SHUT_WRITE) == SD_BOTH,
+               "SHUT_NATIVE is shutdown's how");
 
 // The most queued ops a driver takes, as io_uring's limit.
 #define MAX_ENTRIES 32768
@@ -211,7 +215,9 @@ struct io {
     uint64_t user;
     uint32_t opcode;
     HANDLE handle;      // what CancelIoEx cancels: the op's fd, or the AFD device
-    uint8_t *bytes;     // the op's held buffer, or NULL; the record's own once its driver closed
+    uint8_t *bytes;     // where the op's held bytes begin, or NULL
+    uint8_t *block;     // the whole block they are in (a lent buffer's, for push_buf_at), or NULL:
+                        // the record's own once its driver closed
     size_t len;
     int64_t deadline;   // TIMEOUT: when it fires, in QueryPerformanceCounter ns
     int afd;            // READABLE went to AFD (a socket), not a zero-byte read
@@ -228,7 +234,7 @@ struct io {
 // A pushed op, until wait starts it.
 struct queued {
     struct ratev_op op;
-    uint8_t *bytes;
+    uint8_t *bytes, *block; // as in struct io
     size_t len;
 };
 
@@ -381,7 +387,7 @@ static void free_orphan(struct io *io) {
         free(io->cancels);
         io->cancels = next;
     }
-    free(io->bytes);
+    free(io->block);
     free(io);
 }
 
@@ -587,7 +593,12 @@ int backend_room(struct shared *s, const struct ratev_op *op) {
 
 void backend_queue(struct shared *s, const struct ratev_op *op, struct held *held) {
     struct ratev_driver *d = (struct ratev_driver *)s;
-    d->queue[d->queued++] = (struct queued){*op, held ? held->bytes : NULL, held ? held->len : 0};
+    d->queue[d->queued++] = (struct queued){
+        .op = *op,
+        .bytes = held ? held->bytes : NULL,
+        .block = !held ? NULL : held->lent ? s->lent[held->lent - 1].bytes : held->bytes,
+        .len = held ? held->len : 0,
+    };
     d->owed++;
 }
 
@@ -875,6 +886,11 @@ static void start(struct ratev_driver *d, const struct queued *q) {
     case RATEV_CANCEL:
         cancel(d, op->user, op->addr);
         return;
+    case RATEV_SHUTDOWN: {
+        HANDLE h = handle_of(op->fd);
+        complete(d, op->user, !h ? -RATEV_EBADF : shutdown((SOCKET)h, SHUT_NATIVE(op->len)) == 0 ? 0 : error_of(WSAGetLastError()), held);
+        return;
+    }
     // Files (2.5) need handles opened overlapped, which no fd here names yet (CONTRACT.md, "IOCP").
     case RATEV_OPENAT:
     case RATEV_FSYNC:
@@ -888,7 +904,7 @@ static void start(struct ratev_driver *d, const struct queued *q) {
         complete(d, op->user, -RATEV_ENOMEM, held);
         return;
     }
-    *io = (struct io){.index = d->index, .serial = d->serial, .user = op->user, .opcode = op->opcode, .bytes = q->bytes, .len = q->len, .fd = op->fd};
+    *io = (struct io){.index = d->index, .serial = d->serial, .user = op->user, .opcode = op->opcode, .bytes = q->bytes, .block = q->block, .len = q->len, .fd = op->fd};
     if (op->opcode == RATEV_TIMEOUT) {
         int64_t when[2];
         memcpy(when, q->bytes, sizeof when);

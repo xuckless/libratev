@@ -40,6 +40,7 @@ const struct opcode OPCODES[RATEV_OPCODES] = {
     [RATEV_FSYNC] = {NO_DATA, 0, 0, 0},
     [RATEV_STATX] = {OUT_STAT, 0, 0, 0},
     [RATEV_FTRUNCATE] = {NO_DATA, 0, 0, 0},
+    [RATEV_SHUTDOWN] = {HOW, 0, 0, 0},
 };
 _Static_assert(sizeof(struct ratev_stat) <= STAT_ROOM, "STATX's room holds a ratev_stat");
 
@@ -64,6 +65,7 @@ static const struct kind {
     [OUT_LEN] = {OUTWARD, 0, 0, 0, 1},
     [IN_PATH] = {INWARD, 0, 0, 0, 0},
     [OUT_STAT] = {OUTWARD, 0, 0, STAT_ROOM, 0},
+    [HOW] = {NOWHERE, 0, 0, 0, 0},
     [KEY] = {NOWHERE, 0, 0, 0, 0},
 };
 
@@ -1044,8 +1046,7 @@ static void fill(uint8_t *bytes, enum data kind, uint32_t msg, const struct mhea
         h.len <= RATEV_MAX_DATA && h.len + h.msg <= RATEV_MAX_DATA && h.lent <= d->lent_cap;
     requires h.lent == 0 ==> buf_ok(d, h.bytes, h.len + h.msg) && block(h.bytes, h.class) &&
         h.len + h.msg <= 1 << (MIN_SHIFT + h.class) && buf_ok(d, h.bytes, 1 << (MIN_SHIFT + h.class));
-    requires h.lent != 0 ==> h.msg == 0 && d->lent[h.lent - 1].phase == LENT && d->lent[h.lent - 1].bytes == h.bytes &&
-        h.len <= d->lent[h.lent - 1].size;
+    requires h.lent != 0 ==> h.msg == 0 && buf_ok(d, h.bytes, h.len) && d->lent[h.lent - 1].phase == LENT;
     assigns *held, { d->lent[k].phase | integer k; h.lent != 0 && k == h.lent - 1 }, { d->lent[k].user | integer k; h.lent != 0 && k == h.lent - 1 };
     ensures SHARED_OK(d);
     ensures *held == h && holds(d, h.user);
@@ -1090,11 +1091,19 @@ static void hold(struct shared *d, struct held *held, struct held h) {
 
 /*@ predicate opens_ok(struct ratev_op op, uint8_t *data, integer data_len) =
         OPCODES[op.opcode].data != IN_PATH || (path_ok(data, data_len) && flags_ok(op.len));
+    // SHUTDOWN names the read half, the write half or both.
+    predicate halves_ok(struct ratev_op op) = OPCODES[op.opcode].data != HOW || 1 <= op.len <= 3;
+    // Op `user` holds bytes at .. at + len of lent buffer `id`.
+    predicate lent_at(struct shared *d, uint64_t user, integer id, integer at, integer len) =
+        \let h = d->held[(uint32_t)user];
+        h.lent == id % RATEV_MAX_HELD + 1 && h.bytes == d->lent[id % RATEV_MAX_HELD].bytes + at && h.len == len &&
+        at + len <= d->lent[id % RATEV_MAX_HELD].size;
 */
 // The op push checked, of held length `len` and head m, queued: its held slot, its lent buffer,
 // the backend's room, then its held bytes. Apart from push for the proof, so that its goals and
-// push's stay small. It reads the op in place: a copy would reload the fd and opcode, which the
-// caller has just stored apart, as one word, and wait for both stores (docs/IO_URING.md).
+// push's stay small. The op by pointer: a copy would reload the fd and opcode, which the caller
+// has just stored apart, as one word, and wait for both stores (docs/IO_URING.md). Its user and
+// opcode are read once, first: nothing tells the proof the op isn't in the driver's memory.
 // Its assigns is left out: it writes a block pooled gives it, which the caller can't name.
 /*@ requires SHARED_OK(d) && \valid_read(op) && \valid_read(m) && \separated(m, d);
     requires op->opcode < RATEV_OPCODES && len <= RATEV_MAX_DATA - OPCODES[op->opcode].head;
@@ -1109,43 +1118,46 @@ static void hold(struct shared *d, struct held *held, struct held h) {
         \result == -RATEV_ENOENT || \result == -RATEV_EBUSY;
     ensures \result == 0 && \old(KINDS[OPCODES[op->opcode].data].way != NOWHERE) ==>
         holds(d, \old(op->user)) && d->held[(uint32_t)\old(op->user)].phase == IN_OS;
+    ensures \result == 0 && id != 0 ==> lent_at(d, \old(op->user), id, at, len);
 */
-static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t len, uint64_t id, const struct mhead *m) {
-    enum data kind = OPCODES[op->opcode].data;
-    struct held *held = KINDS[kind].way != NOWHERE ? held_slot(d, op->user) : NULL;
+static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t len, uint64_t id, size_t at, const struct mhead *m) {
+    uint64_t user = op->user;
+    uint32_t opcode = op->opcode;
+    enum data kind = OPCODES[opcode].data;
+    struct held *held = KINDS[kind].way != NOWHERE ? held_slot(d, user) : NULL;
     //@ assert SHARED_OK(d);
     if (KINDS[kind].way != NOWHERE && !held) return -RATEV_ENOMEM;
     if (held && held->bytes) return -RATEV_EEXIST;
     struct lent *lent = id ? lent_of(d, id) : NULL;
     if (id && !lent) return -RATEV_ENOENT;
     if (lent && lent->phase == HELD) return -RATEV_EBUSY;
-    if (lent && len > lent->size) return -RATEV_EINVAL;
+    if (lent && (at > lent->size || len > lent->size - at)) return -RATEV_EINVAL;
     int room = backend_room(d, op);
     if (room) return room;
     if (held) {
         // CONNECT holds its sockaddr alone; a datagram op its head, then its payload.
-        uint32_t msg = OPCODES[op->opcode].head;
+        uint32_t msg = OPCODES[opcode].head;
         size_t size = kind == IN_PEER ? (size_t)m->head.addr_len : len;
         //@ assert KINDS[kind].plain != 0 ==> msg == 0 && KINDS[kind].room == 0 && kind != IN_PEER;
         unsigned k = class_of(size + msg);
-        //@ assert lent != \null ==> lent_ok(d, id % RATEV_MAX_HELD) && msg == 0 && size <= lent->size;
-        uint8_t *bytes = lent ? lent->bytes : pooled(d, k);
+        //@ assert lent != \null ==> lent_ok(d, id % RATEV_MAX_HELD) && msg == 0 && at + size <= lent->size;
+        uint8_t *bytes = lent ? lent->bytes + at : pooled(d, k);
         //@ assert SHARED_OK(d);
         if (!bytes) return -RATEV_ENOMEM;
         //@ assert lent == \null ==> buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size + msg <= 1 << (MIN_SHIFT + k);
         //@ assert buf_ok(d, bytes, size + msg);
         fill(bytes, kind, msg, m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
-        hold(d, held, (struct held){.user = op->user, .bytes = bytes, .len = size, .output = KINDS[kind].way == OUTWARD, .msg = msg,
-                                    .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .class = k, .opcode = op->opcode});
-        //@ assert holds(d, op->user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
+        hold(d, held, (struct held){.user = user, .bytes = bytes, .len = size, .output = KINDS[kind].way == OUTWARD, .msg = msg,
+                                    .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .class = k, .opcode = opcode});
+        //@ assert holds(d, user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
     }
     backend_queue(d, op, held);
     return 0;
 }
 
 
-// push and push_buf: `id` 0 copies `data` in (or allocates for output); another id is a lent
-// buffer, whose first `data_len` bytes the op sends or receives into. Each check is a checker
+// push and push_buf_at: `id` 0 copies `data` in (or allocates for output); another id is a lent
+// buffer, whose `data_len` bytes from `at` the op sends or receives into. Each check is a checker
 // above, then enqueue acts.
 /*@ requires SHARED_OK(d) && \valid_read(op);
     requires data != \null ==> \valid_read(data + (0 .. data_len - 1));
@@ -1160,18 +1172,22 @@ static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *d
         \result == -RATEV_EBADF || \result == -RATEV_EINVAL || \result == -RATEV_EAFNOSUPPORT || \result == -RATEV_EOPNOTSUPP;
     ensures \old(op->opcode < RATEV_OPCODES && !len_ok(*op, data, data_len, id)) ==> \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
     ensures \old(op->opcode < RATEV_OPCODES && !opens_ok(*op, data, data_len)) ==> \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
+    ensures \old(op->opcode < RATEV_OPCODES && !halves_ok(*op)) ==> \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
     ensures \result == 0 ==> \old(op->opcode < RATEV_OPCODES && !reserved(op->user) && len_ok(*op, data, data_len, id) &&
-        opens_ok(*op, data, data_len) && !(KINDS[OPCODES[op->opcode].data].way != NOWHERE && no_slot(op->user)));
+        opens_ok(*op, data, data_len) && halves_ok(*op) && !(KINDS[OPCODES[op->opcode].data].way != NOWHERE && no_slot(op->user)));
     ensures \result == 0 && \old(KINDS[OPCODES[op->opcode].data].way != NOWHERE) ==>
         holds(d, \old(op->user)) && d->held[(uint32_t)\old(op->user)].phase == IN_OS;
+    // A lent op's bytes are the lent buffer's from `at`, none past its size.
+    ensures \result == 0 && id != 0 ==> lent_at(d, \old(op->user), id, at, data_len);
 */
-static int push(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
+static int push(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id, size_t at) {
     int bad = check_opcode(d, op);
     if (bad) return bad;
     enum data kind = OPCODES[op->opcode].data;
     int64_t len = check_len(op, data, data_len, id);
     if (len < 0) return (int)len;
     if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len))) return -RATEV_EINVAL;
+    if (kind == HOW && (!op->len || op->len > (RATEV_SHUT_READ | RATEV_SHUT_WRITE))) return -RATEV_EINVAL;
     // CONTRACT.md's order: the users the driver keeps before the address, an op with data's
     // user that keys no slot after it.
     bad = check_user(op->user, NOWHERE);
@@ -1182,19 +1198,23 @@ static int push(struct shared *d, const struct ratev_op *op, const uint8_t *data
     if (!bad) bad = check_user(op->user, KINDS[kind].way);
     if (bad) return bad;
     //@ assert KINDS[kind].way == INWARD && kind != IN_PEER && id == 0 ==> KINDS[kind].room == 0 && len <= data_len;
-    return enqueue(d, op, data, (size_t)len, id, &m);
+    return enqueue(d, op, data, (size_t)len, id, at, &m);
 }
 
 int ratev_driver_push(int64_t handle, const struct ratev_op *op, const uint8_t *data, size_t data_len) {
     struct shared *d = owned(handle);
-    return d ? push(d, op, data, data_len, 0) : -RATEV_EBADF;
+    return d ? push(d, op, data, data_len, 0, 0) : -RATEV_EBADF;
 }
 
 int ratev_driver_push_buf(int64_t handle, const struct ratev_op *op, uint64_t id, size_t len) {
+    return ratev_driver_push_buf_at(handle, op, id, 0, len);
+}
+
+int ratev_driver_push_buf_at(int64_t handle, const struct ratev_op *op, uint64_t id, size_t at, size_t len) {
     struct shared *d = owned(handle);
     if (!d) return -RATEV_EBADF;
     // Id 0 names no buffer: push would take it for "copy".
-    return id ? push(d, op, NULL, len, id) : -RATEV_ENOENT;
+    return id ? push(d, op, NULL, len, id, at) : -RATEV_ENOENT;
 }
 
 struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t flags) {
@@ -1773,7 +1793,7 @@ int ratev_test_drain_timer_fails = 0;
 // Pushes `op` (without data, or a TIMEOUT's), submitting the queue while it is full.
 static int push_now(int64_t handle, struct shared *d, const struct ratev_op *op, const void *data, size_t len) {
     int r;
-    while ((r = push(d, op, data, len, 0)) == -RATEV_EBUSY) ratev_driver_wait(handle, 0);
+    while ((r = push(d, op, data, len, 0, 0)) == -RATEV_EBUSY) ratev_driver_wait(handle, 0);
     return r;
 }
 
