@@ -33,6 +33,30 @@ What ratio does now, a policy any binding can copy: after a task run that pushed
 
 Enters per request fell from 2.1 to under 0.1, user cycles per request by 30–35% (the syscall's own cache and TLB cost lands in user time), system time by 1 µs. The runtime's fairness bound is untouched: batched is FIFO.
 
+## The driver's own cost per op
+
+`bench/driver_ops.c`, one thread on one P core: push, wait, reap and take of a batch of ops that complete at once, so what is left of `perf stat`'s user cycles is the driver's code and the syscall's edge. 2026-12-21, gcc 16.2.1 `-O2`, static library, under a machine-wide lock that keeps other jobs out; medians of 5 interleaved rounds [min–max], user cycles per op at 32 ops a wait (RECV and SEND of 64 bytes on a socket pair; lent: `push_buf`, `take_buf`):
+
+| op | 2.6 | 2.7 | |
+|---|---:|---:|---:|
+| NOP | 65.6 [65.5–68.5] | 62.7 [62.5–62.9] | −4% |
+| RECV, copied | 177.6 [169.2–180.2] | 151.2 [148.0–151.6] | −15% |
+| RECV, lent | 165.1 [164.7–168.5] | 146.0 [145.3–147.7] | −12% |
+| SEND, copied | 177.5 [176.3–200.3] | 157.4 [154.0–160.6] | −11% |
+| SEND, lent | 170.9 [168.3–179.9] | 149.1 [147.3–154.9] | −13% |
+
+In time that is 1–4 ns of an op whose syscall share dwarfs it (RECV 139 → 135 ns, SEND 308 → 305), so it shows only where ops are cheap.
+
+**What it was.** Push handed the datagram head room, `struct mhead` (512 bytes), to `fill` by value: every op with data copied 512 bytes, which only SENDMSG and RECVMSG read. And `enqueue` took the op by value: the copy loads the fd and opcode, two stores of the caller a moment before, as one word, which can't be forwarded from either. Both go by pointer now. The profile is flat after it (`push` 23%, `take` 13%, `owned` 13%, `reap` 11% of a lent RECV).
+
+**Measured and rejected:**
+
+- **Skipping the enter when nothing is pending and the CQ already holds `min_complete`**: a check in `submit`, before the enter. On echo servers (`bench/driver_echo.c`, copied, lent and depth-first `e8`; 64 connections × 16 KB pipelined, and 256 × 64 B) not one of 923,000 enters was skippable: a loop that reaps what it has before it waits again leaves nothing in the CQ, or has something to submit. The check costs 0.4–2% of user cycles (NOP at 2 a wait 129.2 → 129.7, at 32 62.9 → 63.6, RECV at 2 335.8 → 342.3). It would also have to keep the wake read armed and run the deferred task work that an enter runs.
+- **`IOSQE_CQE_SKIP_SUCCESS`** on CLOSE's cancel: in the inventory below.
+- **`thread_id` as an initial-exec TLS variable** in the shared library: `owned` reads it through `__tls_get_addr` there. −4 to −6% of the `.so`'s user cycles per op (77.7 → 72.7 for a NOP), 1 ns; but a library with initial-exec TLS needs static TLS room, so a late `dlopen` of it can fail (always, on musl), and Python and Node bindings load it so.
+
+**For a user who counts cycles:** link the static library (the shared one costs a NOP 77.7 cycles for 63.3, a RECV 187 for 166) and build it with `-flto` with your program: 63.3 → 61.6 for a NOP, 165.7 → 136.6 for a RECV, 162.1 → 124.6 for a lent one (measured before the `fill` change). `-O3` alone gives 4–7% on ops with data. The default stays `-O2` without LTO, whose objects tie a library to one compiler.
+
 ## The inventory
 
 ### Setup flags
