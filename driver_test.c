@@ -112,6 +112,17 @@ static void until(int64_t d, int32_t *results, int n, int any, void *out, size_t
     }
 }
 
+#ifndef _WIN32
+#include <sys/wait.h>
+// Whether `child`, a forked test, ran to its end with no failure.
+static void joined(const char *name, pid_t child) {
+    int status = 1;
+    waitpid(child, &status, 0);
+    CHECK(name, WIFSIGNALED(status) ? WTERMSIG(status) : 0, 0);
+    CHECK(name, WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+}
+#endif
+
 static int pipe_fds[2];
 static const int64_t ONE_MS[2] = {0, 1000000};
 static const int64_t ONE_S[2] = {1, 0};
@@ -1825,6 +1836,42 @@ static void driver_fds(void) {
 // notify racing close, many at once: owner threads each open, use and close drivers in a
 // loop, publishing each handle, while hammer threads notify every published handle. Run
 // under TSan too: make -C sys test OUT=build/tsan CC=clang CFLAGS='-g -O1 -fsanitize=thread'.
+#ifndef _WIN32
+// A fork: the child has none of the parent's drivers. Every call on the inherited handle gives -EBADF
+// there, a driver of its own works, and the parent's queue is as it was.
+static void forks(int64_t d) {
+    struct ratev_op nop = {.user = 1, .opcode = RATEV_NOP};
+    CHECK("fork: the parent's op", ratev_driver_push(d, &nop, NULL, 0), 0);
+    pid_t child = fork();
+    if (child == 0) {
+        struct ratev_done done;
+        CHECK("push in the child", ratev_driver_push(d, &nop, NULL, 0), -RATEV_EBADF);
+        CHECK("wait in the child", ratev_driver_wait(d, 0), -RATEV_EBADF);
+        CHECK("reap in the child", ratev_driver_reap(d, &done, 1), -RATEV_EBADF);
+        CHECK("take in the child", ratev_driver_take(d, 1, NULL, 0), -RATEV_EBADF);
+        CHECK("notify in the child", ratev_driver_notify(d), -RATEV_EBADF);
+        CHECK("close in the child", ratev_driver_close(d), -RATEV_EBADF);
+        int64_t own = ratev_driver_open(8);
+        struct call call = {.op = {.opcode = RATEV_NOP}};
+        int32_t result = 1, taken;
+        run(own, &call, 1, &result, &taken);
+        CHECK("the child's own driver", result, 0);
+        CHECK("its close", ratev_driver_close(own), 0);
+        _exit(failures != 0);
+    }
+    joined("fork", child);
+    nop.user = 2;
+    CHECK("fork: the parent's next op", ratev_driver_push(d, &nop, NULL, 0), 0);
+    int32_t results[3] = {0, NOT_YET, NOT_YET};
+    until(d, results, 2, 0, NULL, 0);
+    CHECK("fork: the parent's ops", results[1] | results[2], 0);
+}
+#else
+static void forks(int64_t d) {
+    (void)d;
+}
+#endif
+
 #define OWNERS 8
 #define HAMMERS 4
 static int64_t published[OWNERS];
@@ -2036,7 +2083,6 @@ static void file_rejects(int64_t d) {
 // rely on these, and other backends skip them, epoll too.
 #ifdef __linux__
 #ifdef RATEV_TEST_HOOKS
-#include <sys/wait.h>
 extern int ratev_test_no_min_wait, ratev_test_probe_fails;
 int64_t ratev_test_uring_features(int64_t handle);
 void ratev_test_unchoose(void);
@@ -2068,9 +2114,7 @@ static void probe_falls_back(void) {
         CHECK("close after the fallback", ratev_driver_close(d), 0);
         _exit(failures != 0);
     }
-    int status = 1;
-    waitpid(child, &status, 0);
-    CHECK("the fallback child", WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+    joined("the fallback child", child);
 }
 #endif
 // Each row opens a driver with `entries`, fills its queue until push refuses, and waits
@@ -2168,9 +2212,7 @@ static void uring_only(void) {
             CHECK(features[i].name, ratev_driver_close(f), 0);
             _exit(failures != 0);
         }
-        int status = 1;
-        waitpid(child, &status, 0);
-        CHECK(features[i].name, WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+        joined(features[i].name, child);
     }
 #else
     (void)fallback;
@@ -2266,6 +2308,7 @@ int main(void) {
     stale_file(d);
     notify_wakes_wait(d);
     waits_min(d);
+    forks(d);
     handles(d);
     driver_fds();
     notify_races_close();

@@ -15,6 +15,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 const struct opcode OPCODES[RATEV_OPCODES] = {
@@ -439,11 +440,40 @@ static void destroy(struct shared *d) {
     backend_close(d);
 }
 
+#ifndef _WIN32
+// In a forked child, under `table_lock`, taken before the fork so that the table is whole there.
+// The child has none of its parent's drivers: their rings and queues are the parent's too, and an op
+// of the child's would overwrite the parent's. Its copies of their fds are closed, and each handle is
+// -EBADF, notify's as well; their memory leaks, as the OS may still write to it.
+static void forked(void) {
+    for (uint32_t slot = 0; slot < DRIVERS; slot++) {
+        struct shared *d = table[slot].driver;
+        if (!d) continue;
+        mark_driver_fds(d, 0);
+        // A kqueue, one fd given twice, isn't inherited: its number is another's by now, or none's.
+        for (int i = 0; i < 2 && d->fds[0] != d->fds[1]; i++) close(d->fds[i]);
+        table[slot].driver = NULL;
+        __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&table[slot].returns, CLOSED, __ATOMIC_RELEASE);
+    }
+    unlock_table();
+}
+
+// Under `table_lock`: sees to it, once, that a fork leaves the child with no driver.
+static void watch_forks(void) {
+    static int watching;
+    if (!watching) watching = pthread_atfork(lock_table, unlock_table, forked) == 0;
+}
+#else
+static void watch_forks(void) {}
+#endif
+
 // Open and close make and drop the fds under `table_lock`, so ratev_close and a pushed
 // CLOSE never see a driver's fd unmarked while it is the driver's.
 int64_t ratev_driver_open(uint32_t entries) {
     int err = 0;
     lock_table();
+    watch_forks();
     struct shared *d = backend_open(entries, &err);
     // Before destroy, which wants a sound driver: no free lent entry yet.
     if (d) d->lent_free = LENT_NONE;

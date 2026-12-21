@@ -15,6 +15,8 @@
 //   it; any other gets -EBADF, also one that starts after the owner exits.
 //   notify works from any thread, even racing a close. An owner that exits
 //   without closing its driver leaks it until the process exits.
+// - A forked child has none of its parent's drivers: any call on their handles
+//   gives -EBADF there.
 // - The driver owns all memory the kernel reads or writes. push copies input
 //   bytes in; take copies output bytes out, only after the op's completion
 //   was reaped, and only the bytes the op received. Ops still in flight at
