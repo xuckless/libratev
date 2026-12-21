@@ -90,13 +90,19 @@ static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t 
 // into `out`.
 #define NOT_YET INT32_MIN
 static void until(int64_t d, int32_t *results, int n, int any, void *out, size_t out_len) {
-    for (;;) {
+    for (int idle = 0;;) {
         int left = 0;
         for (int u = 1; u <= n; u++) left += results[u] == NOT_YET;
         if (left == 0 || (any && left < n)) return;
-        ratev_driver_wait(d, 1);
+        // As run: what never comes fails here instead of hanging.
+        ratev_driver_wait_min(d, 1, 0, 1000000000);
         struct ratev_done done[8];
         int got = ratev_driver_reap(d, done, 8);
+        idle = got ? 0 : idle + 1;
+        if (idle == 10) {
+            for (int u = 1; u <= n; u++) if (results[u] == NOT_YET) fprintf(stderr, "FAIL until: user %d still pending after 10 s\n", u);
+            abort();
+        }
         for (int k = 0; k < got; k++) {
             CHECK("completion names a pushed op", done[k].user >= 1 && done[k].user <= (uint64_t)n, 1);
             if (done[k].user < 1 || done[k].user > (uint64_t)n) continue;
@@ -454,6 +460,48 @@ static void reused_fd(int64_t d) {
     CHECK("recv gets the new socket's bytes", memcmp(got, "hello", 5), 0);
     t_close(fresh[0]);
     t_close(fresh[1]);
+}
+
+// A closed file that a dup keeps alive: a READABLE (user 1) waited on its number, and ended by a
+// CLOSE, or by a CANCEL and then ratev_close. A new socket takes the number, and a READABLE on it
+// must not complete for what then happens to the old file ([epoll] keeps that one's registration
+// under the number), only for its own bytes.
+static void stale_file(int64_t d) {
+    static const struct {
+        const char *name;
+        int closes; // by CLOSE, which cuts the READABLE off; else CANCEL, then ratev_close
+    } rows[] = {{"a dup outlives CLOSE", 1}, {"a dup outlives ratev_close", 0}};
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        int old[2], fresh[2];
+        CHECK(name, t_socketpair(old), 0);
+        int number = old[0], keep = t_dup(number);
+        struct ratev_op readable = {.user = 1, .opcode = RATEV_READABLE, .fd = number};
+        struct ratev_op end = {.user = 2, .opcode = rows[i].closes ? RATEV_CLOSE : RATEV_CANCEL, .fd = number, .addr = 1};
+        CHECK(name, ratev_driver_push(d, &readable, NULL, 0), 0);
+        ratev_driver_wait(d, 0);
+        CHECK(name, ratev_driver_push(d, &end, NULL, 0), 0);
+        int32_t results[3] = {0, NOT_YET, NOT_YET};
+        until(d, results, 2, 0, NULL, 0);
+        CHECK(name, results[1], -RATEV_ECANCELED);
+        CHECK(name, results[2], 0);
+        if (!rows[i].closes) CHECK(name, ratev_close(number), 0);
+        CHECK(name, t_socketpair(fresh), 0);
+        readable.fd = fresh[0] = t_renumber(fresh[0], number);
+        CHECK(name, ratev_driver_push(d, &readable, NULL, 0), 0);
+        ratev_driver_wait(d, 0);
+        CHECK(name, t_write(old[1], "x", 1), 1);
+        ratev_driver_wait_min(d, 1, 0, 50000000);
+        struct ratev_done done;
+        int early = ratev_driver_reap(d, &done, 1);
+        CHECK(name, early, 0);
+        CHECK(name, t_write(fresh[1], "x", 1), 1);
+        results[1] = early ? 1 : NOT_YET;
+        until(d, results, 1, 0, NULL, 0);
+        CHECK(name, results[1] > 0, 1);
+        int fds[4] = {keep, old[1], fresh[0], fresh[1]};
+        for (int k = 0; k < 4; k++) t_close(fds[k]);
+    }
 }
 
 // Portable addresses: loopback for each IP family, a temp path for Unix.
@@ -2145,7 +2193,9 @@ int main(void) {
     lent_buffers(d);
     returns(d);
     send_zc(d);
+    send_zc_cut(d);
     reused_fd(d);
+    stale_file(d);
     notify_wakes_wait(d);
     waits_min(d);
     handles(d);

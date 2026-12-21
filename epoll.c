@@ -76,7 +76,8 @@ static const uint32_t WAKES[2] = {EPOLLIN | EPOLLERR | EPOLLHUP, EPOLLOUT | EPOL
 #define NONE UINT32_MAX
 // attempt's result for an op that would block.
 #define WAIT INT32_MIN
-// The epoll key of the notify eventfd; every other key is an fd.
+// The epoll key of the notify eventfd; every other key is its fd's `generation` << 32 | fd,
+// the fd below WATCH_FDS.
 #define WAKE UINT64_MAX
 // How often a Unix CONNECT to a full backlog tries again: nothing it can wait on says when
 // the listener has room.
@@ -115,6 +116,9 @@ enum reg { UNSEEN, IDLE, ARMED };
 struct fd_watch {
     struct watch side[2]; // readers, writers
     uint32_t armed;
+    // Moves on at each arm. epoll keeps a closed file's registration while a dup or a fork has
+    // the file, and it may fire once more, after the number names another: its key is older.
+    uint32_t generation;
     enum reg reg;
 };
 
@@ -192,7 +196,7 @@ static void arm(struct ratev_driver *d, uint32_t fd) {
     struct fd_watch *f = &d->watches[fd];
     uint32_t want = (f->side[0].head != NONE ? EPOLLIN : 0) | (f->side[1].head != NONE ? EPOLLOUT : 0);
     if (!want || (f->reg == ARMED && (f->armed & want) == want)) return;
-    struct epoll_event ev = {.events = want | EPOLLONESHOT, .data.u64 = fd};
+    struct epoll_event ev = {.events = want | EPOLLONESHOT, .data.u64 = (uint64_t)++f->generation << 32 | fd};
     int add = f->reg == UNSEEN;
     int r = epoll_ctl(ep(d), add ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, (int)fd, &ev);
     // The number may name another file than this driver thinks: the registration went with
@@ -638,7 +642,7 @@ static int ep_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec,
             // A wake's read resets the eventfd, which would fire again at once (level-triggered);
             // it returns 8 or, with nothing to read, -1: either way a notify came.
             if (key == WAKE) d->woken = read(d->shared.fds[1], &count, sizeof count) != 0;
-            else if (key < d->watches_cap) ready(d, (uint32_t)key, d->events[k].events, 0);
+            else if (d->watches[(uint32_t)key].generation == key >> 32) ready(d, (uint32_t)key, d->events[k].events, 0);
         }
         now = ratev_clock_ns();
     }
