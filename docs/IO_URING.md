@@ -37,17 +37,17 @@ Enters per request fell from 2.1 to under 0.1, user cycles per request by 30–3
 
 `bench/driver_ops.c`, one thread on one P core: push, wait, reap and take of a batch of ops that complete at once, so what is left of `perf stat`'s user cycles is the driver's code and the syscall's edge. 2026-12-21, gcc 16.2.1 `-O2`, static library, under a machine-wide lock that keeps other jobs out; medians of 5 interleaved rounds [min–max], user cycles per op at 32 ops a wait (RECV and SEND of 64 bytes on a socket pair; lent: `push_buf`, `take_buf`):
 
-| op | 2.6 | 2.7 | |
+| op | before | after | |
 |---|---:|---:|---:|
-| NOP | 65.6 [65.5–68.5] | 62.7 [62.5–62.9] | −4% |
-| RECV, copied | 177.6 [169.2–180.2] | 151.2 [148.0–151.6] | −15% |
-| RECV, lent | 165.1 [164.7–168.5] | 146.0 [145.3–147.7] | −12% |
-| SEND, copied | 177.5 [176.3–200.3] | 157.4 [154.0–160.6] | −11% |
-| SEND, lent | 170.9 [168.3–179.9] | 149.1 [147.3–154.9] | −13% |
+| NOP | 68.3 [67.9–69.7] | 67.1 [67.0–67.6] | −2% |
+| RECV, copied | 181.1 [171.8–182.2] | 145.3 [144.7–147.0] | −20% |
+| RECV, lent | 175.1 [166.0–177.3] | 151.7 [150.5–154.4] | −13% |
+| SEND, copied | 177.2 [176.7–187.8] | 155.2 [154.9–158.2] | −12% |
+| SEND, lent | 174.2 [169.9–178.6] | 153.8 [153.2–154.4] | −12% |
 
-In time that is 1–4 ns of an op whose syscall share dwarfs it (RECV 139 → 135 ns, SEND 308 → 305), so it shows only where ops are cheap.
+Before is main at 9a8b0b7, after is 2.7 on it. 2.6 itself, in the same rounds: 66.5, 169.5, 168.0, 176.9, 174.5. In time the medians fall by 4–11 ns on ops whose syscall takes most of it (RECV 142 → 135 ns, SEND 315 → 304), but their ranges overlap: count it as cycles, not as latency.
 
-**What it was.** Push handed the datagram head room, `struct mhead` (512 bytes), to `fill` by value: every op with data copied 512 bytes, which only SENDMSG and RECVMSG read. And `enqueue` took the op by value: the copy loads the fd and opcode, two stores of the caller a moment before, as one word, which can't be forwarded from either. Both go by pointer now. The profile is flat after it (`push` 23%, `take` 13%, `owned` 13%, `reap` 11% of a lent RECV).
+**What it was.** Push handed the datagram head room, `struct mhead` (512 bytes), to `fill` by value: every op with data copied 512 bytes, which only SENDMSG and RECVMSG read. And `enqueue` took the op by value: the copy loads the fd and opcode, two stores of the caller a moment before, as one word, which can't be forwarded from either. Both go by pointer now. The profile is flat after it (`push` 23%, `take` 13%, `owned` 13%, `reap` 11% of a lent RECV). The rounds below this table's were taken on 2.6, before the fixes between it and 2.7.
 
 **Measured and rejected:**
 

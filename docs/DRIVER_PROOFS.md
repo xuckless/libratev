@@ -344,9 +344,10 @@ races two give-back threads against the owner's call and close.
 
 ## Stage 4: socket.c's bounds
 
-**51 functions, 3097 goals, Alt-Ergo only**: stage 3's 2606 and `socket.c`'s 491, in the Bytes model. Every goal
-proves at the pinned 60 s, the slowest in 22.9 s (one of `common.c`'s Typed goals, with an Eva run beside it);
-`socket.c`'s slowest takes 1.8 s. None proves `\false`
+**51 functions, 3141 goals, Alt-Ergo only** (2.7): `common.c`'s 2650 (stage 3's 2606 and what 2.7's contracts add)
+and `socket.c`'s 491, in the Bytes model. Every goal proves at the pinned 60 s. The slowest took 50.8 s on a machine
+kept busy by other proofs, one of the split goals; busier still, 7 goals timed out that prove here, so a timeout wants a
+second run on a quiet machine. `socket.c`'s slowest takes 4.5 s. None proves `\false`
 at its entry.
 
 `socket.c` moves addresses and datagram metadata between the portable structs (`struct ratev_addr`,
