@@ -1,15 +1,13 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
-load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
-# libratev: the OS driver as a standalone C library, with no Rattle in it.
-# The only C in ratio, and the only code that makes syscalls. CONTRACT.md specifies it.
+# libratev: depend on @libratev//:ratev and include "ratev.h". docs/CONTRACT.md specifies it.
+# bazel build //:ratev also gives the files to ship, bazel-bin/libratev.a and libratev.so.
 # The backend is chosen by OS: uring.c on Linux, kqueue.c on macOS and FreeBSD, iocp.c on
 # Windows (a mingw-w64 toolchain: iocp.c uses GNU C builtins). common.c and socket.c are
 # every backend's, posix.c every one's but IOCP's.
 cc_library(
-    name = "driver",
+    name = "ratev",
     srcs = ["common.c", "common.h", "socket.c", "version.c"] + select(
         {
             "@platforms//os:linux": ["uring.c", "epoll.c", "posix.c"],
@@ -17,7 +15,7 @@ cc_library(
             "@platforms//os:freebsd": ["kqueue.c", "posix.c"],
             "@platforms//os:windows": ["iocp.c"],
         },
-        no_match_error = "no ratio driver backend for this OS yet (sys/CONTRACT.md, \"Writing a backend\")",
+        no_match_error = "no libratev backend for this OS yet (docs/CONTRACT.md, \"Writing a backend\")",
     ),
     hdrs = ["ratev.h"],
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
@@ -28,24 +26,11 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
-# The library as files to ship: bazel build //sys:ratev_driver //sys:ratev_driver_shared
-# gives bazel-bin/sys/libratev.a and libratev.so.
-cc_static_library(
-    name = "ratev_driver",
-    deps = [":driver"],
-)
-
-cc_shared_library(
-    name = "ratev_driver_shared",
-    shared_lib_name = "libratev.so",
-    deps = [":driver"],
-)
-
 cc_test(
     name = "driver_test",
     size = "small",
     srcs = ["driver_test.c", "test_os.h"],
     linkopts = ["-pthread"],
     visibility = ["//visibility:public"],
-    deps = [":driver"],
+    deps = [":ratev"],
 )

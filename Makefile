@@ -1,7 +1,9 @@
-# libratev without Bazel or Rattle: GNU make and a C11 compiler.
+# libratev with GNU make and a C11 compiler.
 #
 #   make                  build/libratev.a and build/libratev.so (.dll on Windows)
-#   make test             build and run driver_test
+#   make install          ratev.h, both libraries and libratev.pc under PREFIX (/usr/local)
+#   make examples         the four echo examples, one per async discipline (examples/), not on Windows
+#   make test             run driver_test, and the examples under examples/smoke.c
 #   make fuzz             build driver_fuzz (clang) and run it for FUZZ_TIME seconds
 #   make prove            check common.c's and socket.c's contracts with Frama-C/WP (docs/DRIVER_PROOFS.md)
 #   make prove-vacuity    check that no proved function's requires is contradictory
@@ -28,7 +30,7 @@ BACKEND_NetBSD := kqueue.c
 # Windows under MSYS2 or MinGW: uname says MINGW64_NT-..., MSYS_NT-...
 BACKEND := $(if $(findstring _NT,$(UNAME)),iocp.c,$(BACKEND_$(UNAME)))
 ifeq ($(wildcard $(BACKEND)),)
-$(error no ratio driver backend for $(UNAME) yet: $(or $(BACKEND),none) is not written (CONTRACT.md, "Writing a backend"))
+$(error no libratev backend for $(UNAME) yet: $(or $(BACKEND),none) is not written (docs/CONTRACT.md, "Writing a backend"))
 endif
 
 CC ?= cc
@@ -48,6 +50,9 @@ OBJS := $(SRCS:%.c=$(OUT)/%.o)
 PIC := $(if $(WINDOWS),,-fPIC)
 SO := $(if $(WINDOWS),dll,so)
 LIBS := $(if $(WINDOWS),-lws2_32 -lntdll)
+# The examples are POSIX (fork, ucontext, a non-blocking recv): none on Windows.
+EXAMPLES := state_machine callbacks coroutines readiness smoke
+EXAMPLE_BINS := $(if $(WINDOWS),,$(EXAMPLES:%=$(OUT)/examples/%))
 
 all: $(OUT)/libratev.a $(OUT)/libratev.$(SO)
 
@@ -65,9 +70,30 @@ $(OUT)/driver_test: driver_test.c test_os.h $(SRCS) ratev.h common.h | $(OUT)
 	$(CC) $(WARN) $(CFLAGS) -DRATEV_TEST_HOOKS -pthread driver_test.c $(SRCS) $(LIBS) -o $@
 
 # Twice: with the io_uring features the kernel has, and with all off, so each fallback runs too.
-test: $(OUT)/driver_test
+# Then each example serves the smoke test's connections (examples/smoke.c).
+test: $(OUT)/driver_test $(EXAMPLE_BINS)
 	$(OUT)/driver_test
 	RATEV_URING_OFF=msg_ring $(OUT)/driver_test
+	$(if $(EXAMPLE_BINS),$(OUT)/examples/smoke $(filter-out %/smoke,$(EXAMPLE_BINS)))
+
+examples: $(EXAMPLE_BINS)
+
+$(OUT)/examples/%: examples/%.c examples/echo.h $(OUT)/libratev.a
+	@mkdir -p $(@D)
+	$(CC) $(WARN) $(CFLAGS) -I. $< $(OUT)/libratev.a -pthread $(LIBS) -o $@
+
+# pkg-config's version is the header's.
+VERSION := $(shell sed -n 's/^\#define RATEV_DRIVER_VERSION_MAJOR //p' ratev.h).$(shell sed -n 's/^\#define RATEV_DRIVER_VERSION_MINOR //p' ratev.h)
+PREFIX ?= /usr/local
+LIBDIR ?= $(PREFIX)/lib
+INCLUDEDIR ?= $(PREFIX)/include
+install: all
+	install -d $(DESTDIR)$(INCLUDEDIR) $(DESTDIR)$(LIBDIR)/pkgconfig
+	install -m 644 ratev.h $(DESTDIR)$(INCLUDEDIR)/ratev.h
+	install -m 644 $(OUT)/libratev.a $(DESTDIR)$(LIBDIR)/libratev.a
+	install -m 755 $(OUT)/libratev.$(SO) $(DESTDIR)$(LIBDIR)/libratev.$(SO)
+	sed -e 's|@LIBDIR@|$(LIBDIR)|' -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|' -e 's|@VERSION@|$(VERSION)|' \
+		-e 's|@LIBS@|$(LIBS)|' libratev.pc.in > $(DESTDIR)$(LIBDIR)/pkgconfig/libratev.pc
 
 # libFuzzer needs clang. Leak checks are off: close leaks in-flight ops' data by design.
 $(OUT)/driver_fuzz: driver_fuzz.c test_os.h $(FUZZ_MAIN) $(SRCS) ratev.h common.h | $(OUT)
@@ -79,7 +105,7 @@ fuzz: $(OUT)/driver_fuzz
 	ASAN_OPTIONS=detect_leaks=0 $(OUT)/driver_fuzz $(FUZZ_ARGS)
 
 # Frama-C 33 with Alt-Ergo 2.6, as in the framac/frama-c:33.0 image CI runs. Alt-Ergo only: Z3
-# under Why3 1.8 proves false goals (ISSUES.md, "Proof tool issues"). Every goal must be
+# under Why3 1.8 proves false goals (docs/ISSUES.md, "Proof tool issues"). Every goal must be
 # proved: the run fails on any timeout or unknown. No cache, so a proof is redone, never
 # remembered. PROVE_FCT is each function whose contract WP checks; the rest of common.c is
 # trusted (docs/DRIVER_PROOFS.md names each part and why).
@@ -175,4 +201,4 @@ $(OUT):
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all test fuzz prove prove-vacuity mutants eva genmc clean
+.PHONY: all install examples test fuzz prove prove-vacuity mutants eva genmc clean

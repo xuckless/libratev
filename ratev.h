@@ -25,8 +25,8 @@
 // backend maps its native errors to them. -EBADF in these comments means
 // -RATEV_EBADF, and so on.
 
-#ifndef RATEV_DRIVER_H
-#define RATEV_DRIVER_H
+#ifndef RATEV_H
+#define RATEV_H
 
 #include <stddef.h>
 #include <stdint.h>
