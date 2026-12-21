@@ -50,6 +50,12 @@ static const short FILTER[RATEV_OPCODES] = {
 #else
 #define SEND_FLAGS MSG_DONTWAIT
 #endif
+// An fd that comes with a datagram is close-on-exec for the moment it lives; macOS can't ask.
+#ifdef MSG_CMSG_CLOEXEC
+#define RECV_FLAGS (MSG_DONTWAIT | MSG_CMSG_CLOEXEC)
+#else
+#define RECV_FLAGS MSG_DONTWAIT
+#endif
 
 // The most entries open takes, as io_uring's.
 #define MAX_ENTRIES 32768
@@ -309,9 +315,12 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         struct iovec iov = {o->bytes + head, o->len};
         struct msghdr m = {.msg_name = h ? h->addr : NULL, .msg_namelen = h ? sizeof h->addr : 0, .msg_iov = &iov, .msg_iovlen = 1,
                            .msg_control = mh ? mh->control : NULL, .msg_controllen = mh ? CONTROL : 0};
-        ssize_t n = recvmsg(o->fd, &m, MSG_DONTWAIT);
+        ssize_t n = recvmsg(o->fd, &m, RECV_FLAGS);
         if (h) h->addr_len = n < 0 ? 0 : (int32_t)m.msg_namelen;
-        if (mh && n >= 0) mh->control_len = (uint32_t)m.msg_controllen;
+        if (mh && n >= 0) {
+            mh->control_len = (uint32_t)m.msg_controllen;
+            close_rights(mh);
+        }
         o->msg_flags = n >= 0 && (m.msg_flags & MSG_TRUNC) ? RATEV_MSG_TRUNC : 0;
         return result(n, EAGAIN);
     }

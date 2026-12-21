@@ -128,7 +128,7 @@ PROVE_BYTES_FCT := check_addr fill write_msg
 PROVE_SPLIT_FCT := enqueue free_lent ratev_buf_alloc take_buf_held drain_closed
 # socket.c's moves between ratev_addr and ratev_dgram and the OS's sockaddrs and control messages,
 # in the Bytes model, over glibc's layouts (proof/include); __cmsg_nxthdr is glibc's, copied there.
-PROVE_SOCKET_FCT := to_sockaddr from_sockaddr add_control to_control from_control __cmsg_nxthdr
+PROVE_SOCKET_FCT := to_sockaddr from_sockaddr add_control to_control from_control rights __cmsg_nxthdr
 # deque.c's sequential contracts (its threads are GenMC's), and proof/deque_seq.c's use of them
 # together: a pushed id comes back from pop and from steal.
 PROVE_DEQUE_FCT := ratev_deque_init ratev_deque_push ratev_deque_pop ratev_deque_steal ratev_deque_len
@@ -199,7 +199,7 @@ mutants: | $(OUT)
 # Eva over the driver's files that need no kernel ring, as proof/eva.c's closed program
 # (docs/DRIVER_PROOFS.md, "Stage 5"). Its alarms are explained there, not zero: it fails when
 # their count is not EVA_ALARMS, so a new one is triaged before it is let in.
-EVA_ALARMS := 625
+EVA_ALARMS := 662
 eva: | $(OUT)
 	frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -cpp-frama-c-compliant \
 		common.c socket.c posix.c version.c proof/eva.c -eva -main main -then -metrics -metrics-eva-cover > $(OUT)/eva.log 2>&1

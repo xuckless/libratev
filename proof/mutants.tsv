@@ -108,10 +108,14 @@ unsock_room	socket:from_sockaddr	killed	        if (room > sizeof un->sun_path) 
 control_space	socket:add_control	killed	*used += (uint32_t)CMSG_SPACE(n);	*used += (uint32_t)CMSG_LEN(n);
 control_data	socket:add_control	killed	(control + *used)), data, n);	(control + *used)), data, n + 1);
 control_info6	socket:to_control	killed	IPV6_PKTINFO, &info, sizeof info);	IPV6_PKTINFO, &info, sizeof info + 200);
-uncontrol_clamp	socket:from_control	killed	        if (n > (size_t)(end - data)) n = (size_t)(end - data);\n	
-uncontrol_len	socket:from_control	killed	.msg_controllen = len < CONTROL ? len : CONTROL}	.msg_controllen = len}
+uncontrol_clamp	socket:from_control	killed	        if (n > (size_t)(end - data)) n = (size_t)(end - data);\n        // A number	        // A number
+uncontrol_len	socket:from_control	killed	.msg_controllen = len < CONTROL ? len : CONTROL};\n    // A message's	.msg_controllen = len};\n    // A message's
 uncontrol_info6	socket:from_control	killed	                struct in6_pktinfo info;\n                if (n < sizeof info) break;\n	                struct in6_pktinfo info;\n
 uncontrol_number	socket:from_control	killed	if (n >= sizeof number) memcpy	if (n >= 1) memcpy
+rights_clamp	socket:rights	killed	if (n > (size_t)(end - data)) n = (size_t)(end - data);\n        /*@ loop invariant 0 <= at	/*@ loop invariant 0 <= at
+rights_len	socket:rights	killed	msg_controllen = len < CONTROL ? len : CONTROL};\n    const uint8_t *end = control + m.msg_controllen;\n    int got	msg_controllen = len};\n    const uint8_t *end = control + m.msg_controllen;\n    int got
+rights_room	socket:rights	killed	 && got < (int)RIGHTS; at	 ; at
+rights_part	socket:rights	killed	n - at >= sizeof *fds &&	n - at >= 1 &&
 nxthdr_room	socket:__cmsg_nxthdr	killed	 < __size_needed) ||	 < sizeof(struct cmsghdr)) ||
 nxthdr_len	socket:__cmsg_nxthdr	killed	 ||\n        ((size_t)(__msg_control_ptr + __mhdr->msg_controllen - __cmsg_ptr - __size_needed) < __cmsg->cmsg_len))	)
 deque_init_zero	deque:ratev_deque_init	killed	if (!q || !slots || !cap || cap >	if (!q || !slots || cap >

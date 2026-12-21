@@ -74,6 +74,7 @@ int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
         if (h->output) Frama_C_make_unknown((char *)h->bytes, h->msg + h->len);
         if (h->output && h->msg) ((struct head *)h->bytes)->addr_len = Frama_C_interval(0, 128);
         if (h->output && h->msg == sizeof(struct mhead)) ((struct mhead *)h->bytes)->control_len = Frama_C_interval(0, CONTROL);
+        if (h->opcode == RATEV_RECVMSG) close_rights((struct mhead *)h->bytes);
         int32_t result = Frama_C_interval(-4095, h->output ? (int32_t)h->len : INT_MAX);
         out[n++] = (struct ratev_done){h->user, result, 0};
         reaped(d, h->user, result, Frama_C_interval(0, 3));

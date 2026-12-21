@@ -67,13 +67,15 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | `ratev_driver_open` | Eva | Its table stores were never put under contract: the proved functions assume what open sets up (`table_ok`). |
 | `ratev_driver_push`, `ratev_driver_push_buf` | Eva | `owned`, then `push`: both proved, the wrappers not. |
 | `push_now`, `ratev_driver_drain` | Eva | Drain loops over waits and reaps of the backend, which have no contract. |
+| `watch_forks` | Eva | One call to `pthread_atfork`. |
+| `forked` | none | A fork handler: driver_test's `forks`. |
 | `lock_table`, `unlock_table` | Eva | A pthread mutex (an SRW lock on Windows): threads are TSan's, GenMC's and the tests'. |
 
 ### socket.c
 
 | Function | State | Why |
 |---|---|---|
-| `to_sockaddr`, `from_sockaddr`, `add_control`, `to_control`, `from_control` | proved (Bytes) | Stage 4, the Linux build with glibc. |
+| `to_sockaddr`, `from_sockaddr`, `add_control`, `to_control`, `from_control`, `rights` | proved (Bytes) | Stage 4, the Linux build with glibc. |
 | `to_control`, `from_control` under `_WIN32` | none | Windows' two stubs: no control messages. |
 | `__cmsg_nxthdr` (glibc's, in `proof/include`) | proved (Bytes) | Stage 4, with two trusted facts of arithmetic. |
 | `sockets_ready`, `open_socket`, `addr_in`, `kept`, `listen_on`, `ratev_listen`, `ratev_listen_shared`, `ratev_socket`, `ratev_bind_datagram`, `ratev_connect_datagram`, `ratev_local_addr`, `ratev_tcp_listen`, `ratev_tcp_socket`, `ratev_local_port`, `ratev_set_option`, `ratev_pin_thread` | Eva | Blocking calls to the OS, which hand it what the proved functions build; Frama-C's libc specifies the calls. |
@@ -89,7 +91,8 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 
 | Function | State | Why |
 |---|---|---|
-| `error_of` (Linux), `closes_of`, `ratev_close`, `ratev_clock_ns`, `open_flags`, `file_op`, `ratev_driver_version` | Eva | Thin calls to libc, or arithmetic. |
+| `write_op` | none | Its signal calls aren't in Frama-C's libc; driver_test's `broken_pipe`. |
+| `error_of` (Linux), `closes_of`, `ratev_close`, `close_rights`, `ratev_clock_ns`, `open_flags`, `file_op`, `ratev_driver_version` | Eva | Thin calls to libc, or arithmetic. |
 | `error_of` (the BSDs' table) | none | Not the Linux build. |
 
 ### The backends
@@ -358,6 +361,7 @@ at its entry.
 | `add_control` | One control message at `control + *used`: its header and `n` bytes of data within `CONTROL`, and `*used` moved by exactly `CMSG_SPACE(n)`, so the next starts aligned. |
 | `to_control` | The contract `common.h` gave it, trusted until now: 0, -EOPNOTSUPP or -EINVAL, and on 0 at most 240 bytes. The most it writes is 112: GSO, TOS and traffic class 24 each, IPv6 packet info 40. |
 | `from_control` | The walk over a RECVMSG's control messages reads only the first `min(len, 240)` bytes: each header lies wholly in them (`__cmsg_nxthdr`), and each message's data is cut at their end. The walk ends: each step moves forward. |
+| `rights` | The same walk, for the fds a Unix peer sent along: it reads only those bytes and writes at most the 60 ints that fit in them, so `close_rights` closes only what the OS wrote. |
 | `__cmsg_nxthdr` | glibc's step from one control message to the next, copied: the next header lies wholly in the buffer, past this one, or there is none. |
 
 The proof is of the Linux build with glibc on x86-64: `socket.c`'s `__linux__` branches. The BSDs' and `_WIN32`'s
@@ -401,11 +405,11 @@ unknown within their room, as a backend writes them. Its `main` opens a driver, 
 bitmap, which open destroys; then calls every entry point in any order, any number of times, with any arguments:
 handles live, stale and forged, any user, op, length and lease id, and bytes Eva knows nothing of. Last come
 `socket.c`'s blocking helpers and `posix.c`'s file ops on any bytes, the OS answering as Frama-C's libc specs allow.
-Eva reaches all 98 functions `main` can call, and 1946 of their 1998 statements (`eva.log` lists the rest by
-function), in about 3 minutes at its default precision. Eva's alarms are every place it can't rule out undefined
+Eva reaches all but one of the 103 functions `main` can call, and 2016 of their 2068 statements (`eva.log` lists the
+rest by function; the one is `forked`, a fork handler, which it sees registered and never run), in about 3 minutes at its default precision. Eva's alarms are every place it can't rule out undefined
 behaviour: an access out of bounds, a read of an uninitialized or freed value, an overflow, a misaligned pointer.
 
-**625 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
+**662 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
 is. The first run had two such statuses, and each was looked at:
 
 - **A fault, fixed.** `ratev_driver_open` called `destroy`, whose requires is the driver invariant, on a new driver
@@ -418,18 +422,19 @@ What Eva can't follow is the driver's heap. The held and lent tables grow by `re
 `malloc`; Eva keeps one summary per allocation site, so once a table has been grown or freed more than once it no
 longer knows which of its bytes are written, or whether a pointer into it is to the live table or a freed one. Most
 alarms are about that summary, not the code. More precision doesn't help: at `-eva-precision 3` the run hadn't ended
-after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations a site, still left 622 of 625.
+after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations a site, still left 622 of the 625 there were then.
 
 | Where | Alarms | Why none is a fault |
 |---|---|---|
 | The functions WP proves | the rest | WP proves these same accesses, with `-wp-rte`, for any state the function's requires allow. Eva can't carry those requires (`SHARED_OK`, a quantified invariant) through its summary of the heap. |
 | `ratev_driver_drain` (35), `ratev_buf_return` (20), `take_returns` (12), `lent_room` (3), `held_slot` (2) | 72 | The heap summary: a held slot, lent entry, driver field or handle slot read as uninitialized, out of bounds or freed. `held_slot` zeroes the slots it grows and `lent_room` links the entries it grows, so each slot below `held_cap` and entry below `lent_cap` is written; a driver's tables are freed only by `destroy`, after which no handle names it. `ratev_buf_return`'s slot is `id / 2^20 % 1024`, always in the table. |
-| `proof/eva.c`: the model's reap (54), `main` (5) | 59 | The same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
+| `close_rights` (6) | 6 | The same summary: the control messages it reads are a held slot's, which the reap that calls it has just written; `rights`, proved, writes the fds it counts. |
+| `proof/eva.c`: the model's reap (61), `main` (5) | 66 | The same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
 | `listen_on` (3), `ratev_bind_datagram` (3), `ratev_connect_datagram` (1) | 7 | A relation Eva doesn't keep: the address and its length are written when `addr_in` gives 0, and read only then. |
 | `ratev_set_option` (1), `file_op` (1), `ratev_pin_thread` (1) | 3 | The libc specs: Frama-C's `getsockname` and `fstat`, and the proof header's `sched_getaffinity`, don't say they fill the struct they are given on success. |
 | `error_of` (1), `ratev_local_port` (1) | 2 | `errno` is any `int` in Frama-C's libc, where POSIX's are positive: `-e` could overflow at INT_MIN, and a failed `ratev_local_addr` give 0 or more, so its address looks read unwritten. |
 
-That is 143 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
+That is 156 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
 functions. `make eva` fails when the count changes, so each new alarm is looked at before it is let in.
 
 **Not covered.** `uring.c` talks to the kernel through rings the kernel writes into shared memory (`mmap` of
@@ -572,6 +577,10 @@ clause at the point it must hold, so its failing is the clause's.
 | `uncontrol_len` | `from_control` | walk `len` bytes, past 240 | memory accesses, `__cmsg_nxthdr`'s requires (100/108) |
 | `uncontrol_info6` | `from_control` | read IPv6 packet info from a shorter message | memcpy's source (111/112) |
 | `uncontrol_number` | `from_control` | read an int from a message of 1 byte | memcpy's source (111/112) |
+| `rights_clamp` | `rights` | drop the cut at the filled bytes' end | memcpy's source and separation (50/52) |
+| `rights_len` | `rights` | walk `len` bytes, past 240 | memory accesses, memcpy, `__cmsg_nxthdr`'s requires (45/50) |
+| `rights_room` | `rights` | drop the bound on how many it writes | a loop invariant, memcpy's destination (52/54) |
+| `rights_part` | `rights` | copy an fd from 1 byte | a loop invariant, memcpy's source and separation (51/54) |
 | `nxthdr_room` | `__cmsg_nxthdr` | check room for a header, not with its padding | the `fits` assert (18/19) |
 | `nxthdr_len` | `__cmsg_nxthdr` | drop glibc's check of the length | the `fits` assert (15/16) |
 

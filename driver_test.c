@@ -2031,6 +2031,46 @@ static void lingers(int64_t d) {
     CHECK("lingers: nothing to reap", ratev_driver_reap(d, &done, 1), 0);
 }
 
+// The fds a Unix peer sends with its datagrams: RECVMSG closes them, and no other receive gets any.
+// Fifty more would stay open per row otherwise.
+static void passed_fds(int64_t d) {
+    static const struct {
+        const char *name;
+        uint32_t opcode;
+        size_t sent; // fds with each datagram: 80 are more than a RECVMSG has room for
+    } rows[] = {
+        {"recvmsg with ten fds", RATEV_RECVMSG, 10},
+        {"recvmsg with too many", RATEV_RECVMSG, 80},
+        {"recvfrom with ten fds", RATEV_RECVFROM, 10},
+        {"recv with ten fds", RATEV_RECV, 10},
+    };
+    int pair[2];
+    CHECK("passed fds: pair", socketpair(AF_UNIX, SOCK_DGRAM, 0, pair), 0);
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        int before = 0, after = 0;
+        for (int fd = 0; fd < T_FD_END; fd++) before += t_open(fd);
+        for (int round = 0; round < 5; round++) {
+            _Alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(80 * sizeof(int))] = {0};
+            struct iovec iov = {"x", 1};
+            struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = CMSG_SPACE(rows[i].sent * sizeof(int))};
+            struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_len = CMSG_LEN(rows[i].sent * sizeof(int));
+            for (size_t k = 0; k < rows[i].sent; k++) memcpy(CMSG_DATA(c) + k * sizeof(int), &pipe_fds[0], sizeof(int));
+            CHECK(rows[i].name, (int)sendmsg(pair[1], &m, 0), 1);
+            struct call receive = {.op = {.opcode = rows[i].opcode, .fd = pair[0], .len = 8}};
+            int32_t result, taken;
+            run(d, &receive, 1, &result, &taken);
+            CHECK(rows[i].name, result, 1);
+        }
+        for (int fd = 0; fd < T_FD_END; fd++) after += t_open(fd);
+        CHECK(rows[i].name, after, before);
+    }
+    t_close(pair[0]);
+    t_close(pair[1]);
+}
+
 // A fork: the child has none of the parent's drivers. Every call on the inherited handle gives -EBADF
 // there, a driver of its own works, and the parent's queue is as it was.
 static void forks(int64_t d) {
@@ -2062,6 +2102,9 @@ static void forks(int64_t d) {
 }
 #else
 static void lingers(int64_t d) {
+    (void)d;
+}
+static void passed_fds(int64_t d) {
     (void)d;
 }
 static void forks(int64_t d) {
@@ -2511,6 +2554,7 @@ int main(void) {
     waits_min(d);
     late_close(d);
     lingers(d);
+    passed_fds(d);
     forks(d);
     handles(d);
     driver_fds();

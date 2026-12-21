@@ -278,6 +278,7 @@ static void received(struct op *o, const struct msghdr *m) {
     o->msg_flags = m->msg_flags & MSG_TRUNC ? RATEV_MSG_TRUNC : 0;
     if (head) ((struct head *)o->bytes)->addr_len = (int32_t)m->msg_namelen;
     if (head == sizeof(struct mhead)) ((struct mhead *)o->bytes)->control_len = (uint32_t)m->msg_controllen;
+    if (o->opcode == RATEV_RECVMSG) close_rights((struct mhead *)o->bytes);
 }
 
 // Tries op i: its first try at start (events 0), or again once its fd fired with `events`
@@ -351,7 +352,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
         struct msghdr m;
         struct iovec iov;
         msghdr_of(o, &m, &iov);
-        ssize_t n = recvmsg(o->fd, &m, MSG_DONTWAIT);
+        ssize_t n = recvmsg(o->fd, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
         if (n >= 0) received(o, &m);
         return result(n);
     }
@@ -425,7 +426,7 @@ static void attempt_run(struct ratev_driver *d, const uint32_t *run, uint32_t n,
         v[k].msg_len = 0;
     }
     int sends = WAITS[d->ops[run[0]].opcode] == WRITING, fd = d->ops[run[0]].fd;
-    int done = sends ? sendmmsg(fd, v, n, MSG_DONTWAIT | MSG_NOSIGNAL) : recvmmsg(fd, v, n, MSG_DONTWAIT, NULL);
+    int done = sends ? sendmmsg(fd, v, n, MSG_DONTWAIT | MSG_NOSIGNAL) : recvmmsg(fd, v, n, MSG_DONTWAIT | MSG_CMSG_CLOEXEC, NULL);
     int32_t failed = done < 0 ? result(-1) : WAIT;
     uint32_t stop = done < 0 ? 0 : (uint32_t)done;
     for (uint32_t k = 0; k < n; k++) {

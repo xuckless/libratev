@@ -71,6 +71,11 @@ int ratev_close(int32_t fd) {
     return result;
 }
 
+void close_rights(const struct mhead *m) {
+    int fds[RIGHTS];
+    for (int n = rights(m->control, m->control_len, fds); n > 0; n--) close(fds[n - 1]);
+}
+
 // CLOCK_MONOTONIC, which io_uring's and kqueue's timers count on too.
 uint64_t ratev_clock_ns(void) {
     struct timespec now;

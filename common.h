@@ -91,6 +91,16 @@ int to_control(const struct ratev_dgram *dgram, size_t payload, uint8_t *control
 */
 void from_control(const uint8_t *control, uint32_t len, struct ratev_dgram *dgram);
 
+// The fds a Unix socket's peer sent along (SCM_RIGHTS), which the OS made this process's: those in
+// the first `len` bytes of a RECVMSG's control messages, into `fds`, and how many. socket.c, POSIX's.
+#define RIGHTS (CONTROL / sizeof(int))
+/*@ requires \valid_read(control + (0 .. CONTROL - 1)) && \valid(fds + (0 .. RIGHTS - 1));
+    requires \separated(control + (0 .. CONTROL - 1), fds + (0 .. RIGHTS - 1));
+    assigns fds[0 .. RIGHTS - 1];
+    ensures 0 <= \result <= RIGHTS;
+*/
+int rights(const uint8_t *control, uint32_t len, int *fds);
+
 // The longest Unix socket path the OS takes, with no NUL: sockaddr_un's sun_path (socket.c
 // checks it).
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
@@ -129,6 +139,14 @@ void from_sockaddr(const void *addr, int32_t len, struct ratev_addr *ratev);
 // push let through, as open(2)'s (close-on-exec), for io_uring's OPENAT too. posix.c.
 int32_t file_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_t offset);
 int open_flags(uint64_t flags);
+
+// Closes the fds that came with a RECVMSG that succeeded (rights): no binding can see them, so a
+// peer could use up the process's. posix.c.
+void close_rights(const struct mhead *m);
+
+// WRITE's call for the readiness backends: write(2) at `offset` (UINT64_MAX, or a pipe or socket: the
+// current position), but never a SIGPIPE. posix.c.
+int64_t write_op(int fd, const uint8_t *bytes, size_t len, uint64_t offset);
 
 // How often the library closed fd, by ratev_close or any driver's CLOSE: under `table_lock`,
 // counted before the close, so an unchanged count there means the number names the same file still

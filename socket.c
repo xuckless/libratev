@@ -533,6 +533,29 @@ void from_control(const uint8_t *control, uint32_t len, struct ratev_dgram *dgra
         }
     }
 }
+
+int rights(const uint8_t *control, uint32_t len, int *fds) {
+    struct msghdr m = {.msg_control = (void *)control, .msg_controllen = len < CONTROL ? len : CONTROL};
+    const uint8_t *end = control + m.msg_controllen;
+    int got = 0;
+    /*@ loop invariant c == \null || (\base_addr(c) == \base_addr(control) && control <= (uint8_t *)c && (uint8_t *)(c + 1) <= end);
+        loop invariant 0 <= got <= RIGHTS;
+        loop assigns c, got, fds[0 .. RIGHTS - 1];
+        loop variant c == \null ? 0 : end - (uint8_t *)c + 1;
+    */
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        const uint8_t *data = CMSG_DATA(c);
+        size_t n = c->cmsg_len >= CMSG_LEN(0) ? c->cmsg_len - CMSG_LEN(0) : 0;
+        if (n > (size_t)(end - data)) n = (size_t)(end - data);
+        /*@ loop invariant 0 <= at <= n && 0 <= got <= RIGHTS;
+            loop assigns at, got, fds[0 .. RIGHTS - 1];
+            loop variant n - at;
+        */
+        for (size_t at = 0; n - at >= sizeof *fds && got < (int)RIGHTS; at += sizeof *fds) memcpy(&fds[got++], data + at, sizeof *fds);
+    }
+    return got;
+}
 #endif
 
 #ifdef __linux__

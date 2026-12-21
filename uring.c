@@ -63,7 +63,8 @@ static const struct {
     // A msghdr with control messages: UDP_SEGMENT, IP_TOS, IP_PKTINFO out; UDP_GRO, the TOS and
     // the packet info back in.
     [RATEV_SENDMSG] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
-    [RATEV_RECVMSG] = {IORING_OP_RECVMSG, 0, 0, 0},
+    // The fds a peer sends along are close-on-exec until reap closes them.
+    [RATEV_RECVMSG] = {IORING_OP_RECVMSG, MSG_CMSG_CLOEXEC, 0, 0},
     // Files (2.5): the kernel runs the blocking ones in its own workers. STATX of the fd itself:
     // an empty path, and the room as its buffer, which reap turns into a ratev_stat.
     [RATEV_OPENAT] = {IORING_OP_OPENAT, 0, 0, 0},
@@ -510,6 +511,8 @@ int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
             h->addr_len = (int32_t)m->hdr.msg_namelen;
             flags = m->hdr.msg_flags & MSG_TRUNC ? RATEV_MSG_TRUNC : 0;
             if (held->opcode == RATEV_RECVMSG) ((struct mhead *)held->bytes)->control_len = (uint32_t)m->hdr.msg_controllen;
+            // A failed one's control bytes are an earlier op's.
+            if (held->opcode == RATEV_RECVMSG && result >= 0) close_rights((struct mhead *)held->bytes);
         }
         // MSG_TRUNC made a RECV_DGRAM's result the datagram's whole length: cut to the buffer,
         // and flagged.
