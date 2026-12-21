@@ -1,12 +1,11 @@
-# libratev, alone: builds the C driver with sys/Makefile and runs its contract tests
-# (sys/CONTRACT.md) and a short fuzz run under ASan and UBSan. No Bazel, no Rattle.
-name: driver
+# libratev: builds the library and runs its contract tests (docs/CONTRACT.md), the examples and a
+# short fuzz run under ASan and UBSan on every backend; proves it (Frama-C/WP, GenMC); and checks the
+# packaging (make install with pkg-config, CMake, Bazel).
+name: ci
 
 on:
   push:
-    paths: ["sys/**", ".github/workflows/driver.yml"]
   pull_request:
-    paths: ["sys/**", ".github/workflows/driver.yml"]
   workflow_dispatch:
 
 jobs:
@@ -29,21 +28,21 @@ jobs:
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Build the libraries
-        run: make -C sys
+        run: make
       - name: driver_test (gcc)
         if: steps.kernel.outputs.ok == 'true'
-        run: make -C sys test
+        run: make test
       - name: driver_test (clang, ASan + UBSan)
         if: steps.kernel.outputs.ok == 'true'
-        run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+        run: make test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
       - name: driver_test (clang, TSan)
         if: steps.kernel.outputs.ok == 'true'
-        run: make -C sys test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
+        run: make test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
       - name: Fuzz for 60 s (ASan + UBSan)
         if: steps.kernel.outputs.ok == 'true'
-        run: make -C sys fuzz FUZZ_TIME=60
+        run: make fuzz FUZZ_TIME=60
 
-  # The epoll backend (sys/epoll.c), forced: the one a container without io_uring gets. Needs
+  # The epoll backend (epoll.c), forced: the one a container without io_uring gets. Needs
   # no particular kernel, so nothing is skipped.
   linux-epoll:
     runs-on: ubuntu-latest
@@ -52,18 +51,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Build the libraries
-        run: make -C sys
+        run: make
       - name: driver_test (gcc)
-        run: make -C sys test
+        run: make test
       - name: driver_test (clang, ASan + UBSan)
-        run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+        run: make test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
       - name: driver_test (clang, TSan)
-        run: make -C sys test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
+        run: make test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
       - name: Fuzz for 60 s (ASan + UBSan)
-        run: make -C sys fuzz FUZZ_TIME=60
+        run: make fuzz FUZZ_TIME=60
 
   # common.c's and socket.c's contracts, checked by Frama-C/WP with Alt-Ergo 2.6, both in the image
-  # (docs/DRIVER_PROOFS.md). No Z3: under Why3 1.8 it proves false goals (ISSUES.md).
+  # (docs/DRIVER_PROOFS.md). No Z3: under Why3 1.8 it proves false goals (docs/ISSUES.md).
   prove:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -81,27 +80,27 @@ jobs:
           echo /home/opam/.opam/4.14/bin >> "$GITHUB_PATH"
           /home/opam/.opam/4.14/bin/why3 config detect
       - name: make prove
-        run: make -C sys prove
+        run: make prove
       - name: make prove-vacuity
-        run: make -C sys prove-vacuity
+        run: make prove-vacuity
 
-  # The kqueue backend (sys/kqueue.c).
+  # The kqueue backend (kqueue.c).
   macos:
     runs-on: macos-latest
     timeout-minutes: 30 # a hung test fails the job, instead of after 6 hours
     steps:
       - uses: actions/checkout@v5
       - name: Build the libraries
-        run: make -C sys CC=clang
+        run: make CC=clang
       - name: driver_test
-        run: make -C sys test CC=clang
+        run: make test CC=clang
       - name: driver_test (ASan + UBSan)
-        run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+        run: make test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
       - name: driver_test (TSan)
-        run: make -C sys test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
+        run: make test OUT=build/tsan CC=clang CFLAGS='-O1 -g -fsanitize=thread'
       # Apple's clang has no libFuzzer; Homebrew's llvm does.
       - name: Fuzz for 60 s (ASan + UBSan)
-        run: brew install llvm && make -C sys fuzz FUZZ_CC="$(brew --prefix llvm)/bin/clang" FUZZ_TIME=60
+        run: brew install llvm && make fuzz FUZZ_CC="$(brew --prefix llvm)/bin/clang" FUZZ_TIME=60
 
   freebsd:
     runs-on: ubuntu-latest
@@ -113,12 +112,12 @@ jobs:
           prepare: pkg install -y gmake
           run: |
             set -e
-            gmake -C sys CC=clang
-            gmake -C sys test CC=clang
-            gmake -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
-            gmake -C sys fuzz FUZZ_CC=clang FUZZ_TIME=60
+            gmake CC=clang
+            gmake test CC=clang
+            gmake test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+            gmake fuzz FUZZ_CC=clang FUZZ_TIME=60
 
-  # The IOCP backend (sys/iocp.c), with MSYS2's clang and mingw-w64.
+  # The IOCP backend (iocp.c), with MSYS2's clang and mingw-w64.
   windows:
     runs-on: windows-latest
     defaults:
@@ -131,16 +130,16 @@ jobs:
           msystem: CLANG64
           install: make mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-compiler-rt
       - name: Build the libraries
-        run: make -C sys CC=clang
+        run: make CC=clang
       - name: driver_test
         timeout-minutes: 3
-        run: make -C sys test CC=clang
+        run: make test CC=clang
       - name: driver_test (ASan + UBSan)
         timeout-minutes: 3
-        run: make -C sys test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
+        run: make test OUT=build/san CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'
       - name: Fuzz for 60 s (ASan + UBSan)
         timeout-minutes: 5
-        run: make -C sys fuzz FUZZ_TIME=60
+        run: make fuzz FUZZ_TIME=60
 
   # GenMC (docs/DRIVER_PROOFS.md, "Concurrency"): the lock-free code under every RC11 execution of small
   # harnesses, then the mutants each must catch. GenMC is built once per tag and LLVM, then cached.
@@ -167,4 +166,29 @@ jobs:
           cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/lib/llvm-20 -B ~/genmc/Release -S ~/genmc
           cmake --build ~/genmc/Release -j4
       - name: make genmc
-        run: make -C sys genmc GENMC=$HOME/genmc/Release/bin/genmc
+        run: make genmc GENMC=$HOME/genmc/Release/bin/genmc
+
+  # The library as others take it: make install and pkg-config, an example built against the
+  # installed copy; CMake's build and install; Bazel's library and driver_test.
+  packaging:
+    runs-on: ubuntu-latest
+    env:
+      RATEV_BACKEND: epoll # the runner's kernel may lack io_uring 6.10
+    steps:
+      - uses: actions/checkout@v5
+      - name: make install, then an example through pkg-config
+        run: |
+          make install PREFIX="$RUNNER_TEMP/prefix"
+          make examples
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/prefix/lib/pkgconfig"
+          cc -std=c11 -O2 -Iexamples examples/state_machine.c $(pkg-config --cflags --libs libratev) \
+            -Wl,-rpath,"$RUNNER_TEMP/prefix/lib" -o "$RUNNER_TEMP/state_machine"
+          build/examples/smoke "$RUNNER_TEMP/state_machine"
+      - name: CMake
+        run: |
+          cmake -S . -B "$RUNNER_TEMP/cmake" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/cmake-prefix" -DBUILD_SHARED_LIBS=ON
+          cmake --build "$RUNNER_TEMP/cmake" -j4
+          cmake --install "$RUNNER_TEMP/cmake"
+      - uses: bazel-contrib/setup-bazel@0.15.0
+      - name: Bazel
+        run: bazel test //:driver_test && bazel build //:ratev
