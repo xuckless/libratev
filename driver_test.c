@@ -510,12 +510,13 @@ static void datagrams(int64_t d) {
         {"udp6", RATEV_AF_INET6, 0},
         {"unix datagram", RATEV_AF_UNIX, -RATEV_EAFNOSUPPORT},
     };
-    enum to { TO_B, CONNECTED, RECV_B, DGRAM_B, LENT_DGRAM_B };
+    enum to { TO_B, CONNECTED, RECV_B, DGRAM_B, LENT_DGRAM_B, PLAIN_B };
     static const struct {
         const char *name;
         enum to to;       // TO_B: SENDTO a→b; CONNECTED: SEND on a, connected to b; RECV_B: RECVFROM on b;
                           // DGRAM_B: RECV_DGRAM on b, which names no sender; LENT_DGRAM_B: the same
-                          // into a lent buffer, its flags from take_buf_msg
+                          // into a lent buffer, its flags from take_buf_msg; PLAIN_B: RECV on b,
+                          // which reports nothing
         const char *bytes; // what a sends
         size_t len;       // the bytes sent, or RECVFROM's len
         int32_t result;   // the op's result, and take's
@@ -543,6 +544,11 @@ static void datagrams(int64_t d) {
         {"lent recv_dgram: a whole datagram", LENT_DGRAM_B, "hello world", 16, 11, 0},
         {"send a long one to a lent buffer", CONNECTED, "0123456789", 10, 10, 0},
         {"lent recv_dgram: cut, and take_buf_msg flags it", LENT_DGRAM_B, "0123", 4, 4, RATEV_MSG_TRUNC},
+        // The datagram is there before the RECV starts: [iocp] one cut at once.
+        {"send a long one for recv", CONNECTED, "0123456789", 10, 10, 0},
+        {"recv: cut, silently", PLAIN_B, "0123", 4, 4, UINT32_MAX},
+        {"send another for recv", CONNECTED, "hello world", 11, 11, 0},
+        {"recv: a whole datagram", PLAIN_B, "hello world", 16, 11, UINT32_MAX},
     };
     for (size_t f = 0; f < sizeof families / sizeof *families; f++) {
         struct ratev_addr at[2] = {address(families[f].family, "dgram-a"), address(families[f].family, "dgram-b")};
@@ -556,14 +562,14 @@ static void datagrams(int64_t d) {
         CHECK(families[f].name, fds[0] >= 0 && fds[1] >= 0, 1);
         for (int k = 0; k < 2; k++) CHECK("bound address", ratev_local_addr(fds[k], &at[k], sizeof at[k]), 0);
         for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
-            int receives = rows[i].to == RECV_B || rows[i].to == DGRAM_B || rows[i].to == LENT_DGRAM_B;
+            int receives = rows[i].to != TO_B && rows[i].to != CONNECTED;
             if (receives && rows[i].result < 0) continue; // nothing was sent
             uint8_t in[256], out[32] = {0};
             struct ratev_msg msg;
             memset(&msg, 0xff, sizeof msg);
             struct call call = {.op = {.fd = fds[receives]}, .out = out, .out_len = sizeof out, .msg = &msg, .lent = rows[i].to == LENT_DGRAM_B};
             if (receives) {
-                call.op.opcode = rows[i].to == RECV_B ? RATEV_RECVFROM : RATEV_RECV_DGRAM;
+                call.op.opcode = rows[i].to == RECV_B ? RATEV_RECVFROM : rows[i].to == PLAIN_B ? RATEV_RECV : RATEV_RECV_DGRAM;
                 call.op.len = rows[i].len;
             } else if (rows[i].to == TO_B) {
                 call.op.opcode = RATEV_SENDTO;
@@ -588,7 +594,7 @@ static void datagrams(int64_t d) {
             CHECK(name, memcmp(out, rows[i].bytes, strlen(rows[i].bytes)), 0);
             CHECK(name, out[strlen(rows[i].bytes)], 0);
             if (rows[i].to == RECV_B) CHECK("the sender's address", same_addr(&msg.from, &at[0]), 1);
-            else CHECK("recv_dgram names no sender", msg.from.family, RATEV_AF_NONE);
+            else if (rows[i].to != PLAIN_B) CHECK("recv_dgram names no sender", msg.from.family, RATEV_AF_NONE);
         }
         // Nothing to receive: the RECVFROM waits until cancelled, then gives no sender.
         struct ratev_msg msg;

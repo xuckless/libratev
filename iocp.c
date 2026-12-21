@@ -625,12 +625,14 @@ static int32_t started(uint32_t opcode, NTSTATUS status) {
 }
 
 // A Winsock call's outcome: Winsock queues no packet for a call that fails at once, but
-// for WSAEMSGSIZE, a datagram truncated at once: that is NT's warning
-// STATUS_BUFFER_OVERFLOW, and its packet comes as any warning's does.
+// for a receive's WSAEMSGSIZE, a datagram truncated at once: that is NT's warning
+// STATUS_BUFFER_OVERFLOW, and its packet comes as any warning's does. Any receive's: a RECV may
+// be on a datagram socket too, and freeing its record would leave the packet a dead one.
 static int32_t wsa_started(uint32_t opcode, int ok) {
     int e = ok ? 0 : WSAGetLastError();
-    int datagram = opcode == RATEV_RECVFROM || opcode == RATEV_RECV_DGRAM || opcode == RATEV_RECVMSG;
-    return ok || e == WSA_IO_PENDING || (e == WSAEMSGSIZE && datagram) ? STARTED : failed(opcode, (DWORD)e);
+    enum data kind = OPCODES[opcode].data;
+    int receives = kind == OUT_LEN || kind == OUT_MSG || kind == OUT_META;
+    return ok || e == WSA_IO_PENDING || (e == WSAEMSGSIZE && receives) ? STARTED : failed(opcode, (DWORD)e);
 }
 
 // Polls socket `s` through AFD for `events` (and its local close), as READABLE and a Unix
