@@ -1,6 +1,6 @@
-# How the fast C I/O libraries behave, against ratio's driver
+# How the fast C I/O libraries behave, against libratev
 
-A survey of the fastest and most capable C (and C-ABI) I/O libraries, to compare with `sys/` and borrow from. Written 2026-12. Read with `sys/CONTRACT.md` and `THROUGHPUT_NERFS.md`.
+A survey of the fastest and most capable C (and C-ABI) I/O libraries, to compare with libratev and borrow from. Written 2026-12. Read with [CONTRACT.md](CONTRACT.md) and [NERFS.md](NERFS.md).
 
 Each claim carries a mark:
 
@@ -8,7 +8,7 @@ Each claim carries a mark:
 - **[R]** recalled from earlier reading of the source or docs; not re-read here.
 - **[I]** inferred: an argument, not a reading.
 
-What ratio costs today, so the ideas below can be weighed (from `THROUGHPUT_NERFS.md`, "The account", 64 × 16 KB, one worker): 74% of CPU is kernel work any io_uring server pays; the driver's two `memcpy`s and its pool are 5.9% (#3); locks 3.6% (#2, #24); the fairness cap leaves 11% of kernel time on cold sockets (#23). Already measured on the bare ring and **not** a win there: registered buffers, registered files, a registered ring fd, no SQ array (all within 1%), and multishot receive over a provided-buffer ring (15–27% slower).
+What the driver costs today, measured with [ratio](https://github.com/xuckless/ratio), a runtime on it, so the ideas below can be weighed (from ratio's [THROUGHPUT_NERFS.md](https://github.com/xuckless/ratio/blob/main/THROUGHPUT_NERFS.md), "The account", 64 × 16 KB, one worker): 74% of CPU is kernel work any io_uring server pays; the driver's two `memcpy`s and its pool are 5.9% ([NERFS.md](NERFS.md) #3); ratio's own locks 3.6% (its #2, #24); its fairness cap leaves 11% of kernel time on cold sockets (its #23). Already measured on the bare ring and **not** a win there: registered buffers, registered files, a registered ring fd, no SQ array (all within 1%), and multishot receive over a provided-buffer ring (15–27% slower).
 
 ## 1. The libraries, one by one
 
@@ -38,7 +38,7 @@ What ratio costs today, so the ideas below can be weighed (from `THROUGHPUT_NERF
 | Cancel / close | `uv_close(handle, cb)`: in-progress requests (`uv_write_t`, `uv_connect_t`) are cancelled and their callbacks run with `UV_ECANCELED`; `close_cb` runs asynchronously, afterwards; "the memory can only be released in close_cb or after it has returned" [V, [handle docs](https://docs.libuv.org/en/v1.x/handle.html)]. |
 | Partial writes | `uv_write` queues and completes whole; `uv_try_write` writes what it can now, possibly fewer bytes, or `UV_EAGAIN` [V]. `write_queue_size` exposes queued bytes, the caller's backpressure signal [V]. |
 | Timers | A binary min-heap (`heap-inl.h`) [R]. The loop runs due timers before and after polling; poll timeout is the nearest timer [V design]. |
-| Portability | Readiness on Unix, completion on Windows, unified at the callback level (`uv_read_cb`, `uv_write_cb`); the Windows TCP path uses AFD polling for some cases, as ratio's `iocp.c` does [R]. |
+| Portability | Readiness on Unix, completion on Windows, unified at the callback level (`uv_read_cb`, `uv_write_cb`); the Windows TCP path uses AFD polling for some cases, as libratev's `iocp.c` does [R]. |
 
 ### libxev (Zig, C ABI)
 
@@ -93,13 +93,13 @@ The top plaintext and JSON entries in C (h2o, libreactor) and C++ (lithium, drog
 
 ### DPDK and F-Stack (upper bound)
 
-Kernel bypass: user-space TCP (F-Stack ports FreeBSD's) with an epoll/kqueue-like API; F-Stack claims "10 million concurrent connections, 5 million RPS, 1 million CPS" on a 40 GbE XL710 [V, [README](https://github.com/F-Stack/f-stack)]; DPDK aims at under 80 cycles per packet [V, Seastar networking page]. It removes the 74% kernel share that bounds ratio, at the price of owning the NIC and the stack. Out of scope for ratio.
+Kernel bypass: user-space TCP (F-Stack ports FreeBSD's) with an epoll/kqueue-like API; F-Stack claims "10 million concurrent connections, 5 million RPS, 1 million CPS" on a 40 GbE XL710 [V, [README](https://github.com/F-Stack/f-stack)]; DPDK aims at under 80 cycles per packet [V, Seastar networking page]. It removes the kernel share (74% of ratio's CPU) that bounds any io_uring server, at the price of owning the NIC and the stack. Out of scope here.
 
 ## 2. Side by side
 
 | | Buffers | Enters per loop | Per-thread | Close safety | Timers | Unifies readiness and completion? |
 |---|---|---|---|---|---|---|
-| **ratio** | driver-owned, copy in/out, size-class pool | one `io_uring_enter` (submit + GETEVENTS) per `wait` | yes, owner-checked | generation handles; in-flight buffers leaked, never freed under the OS | a hierarchical wheel per worker in the runtime; its earliest deadline, plus 50 µs of slack, bounds the wait (`wait_min`'s `max_ns`). The driver's TIMEOUT op stays for other bindings | yes: completion contract, kqueue emulates it |
+| **libratev** | driver-owned, copy in/out, size-class pool | one `io_uring_enter` (submit + GETEVENTS) per `wait` | yes, owner-checked | generation handles; in-flight buffers leaked, never freed under the OS | the TIMEOUT op, or the runtime's own: ratio keeps a hierarchical wheel per worker, whose earliest deadline, plus 50 µs of slack, bounds the wait (`wait_min`'s `max_ns`) | yes: completion contract, kqueue emulates it |
 | liburing | caller; pbuf rings; fixed; zcrx | one, `submit_and_wait[_timeout]` | yes | caller's rule | kernel | no (Linux) |
 | libuv | caller (read via `alloc_cb`) | one poll per turn | yes | `uv_close` + `close_cb`, requests get `ECANCELED` | binary heap | yes, at the callback level |
 | libxev | caller, `Completion` | one when nothing queued, else two | yes | caller's rule | kernel / pairing heap | yes, proactor everywhere |
@@ -107,39 +107,39 @@ Kernel bypass: user-space TCP (F-Stack ports FreeBSD's) with an epoll/kqueue-lik
 | Seastar | library, refcounted | per turn, busy-polls | per core, shared-nothing | futures keep buffers alive | bucketed `timer_set` | yes |
 | h2o | library | one | yes | n/a | timer wheel | readiness only for sockets |
 
-## 3. What ratio already does as well or better
+## 3. What libratev already does as well or better
 
 1. **A written, tested contract across three OSes.** None of the others specifies completion semantics as tightly: exactly one completion per accepted push, cancel results (0, -ENOENT, -EALREADY), CLOSE cutting off the fd's ops on every backend, one errno table on every OS, a conformance test and a model-checked fuzzer (`CONTRACT.md` §10, §13). libuv is the nearest, and it is readiness on Linux; libxev has no Windows backend [V README]. [I, from the sources above]
-2. **Memory safety by construction.** liburing and libxev put the caller's pointer in `user_data` and the SQE; libuv requires write buffers to live until the callback [V]. ratio never keeps a caller pointer: generation-checked handles, owner-thread checks, tagged users, the fd bitmap. A dropped future or a bad handle cannot make the kernel write into freed memory.
+2. **Memory safety by construction.** liburing and libxev put the caller's pointer in `user_data` and the SQE; libuv requires write buffers to live until the callback [V]. The driver never keeps a caller pointer: generation-checked handles, owner-thread checks, tagged users, the fd bitmap. A dropped future or a bad handle cannot make the kernel write into freed memory.
 3. **Axboe's ring setup already.** `SUBMIT_ALL | SINGLE_ISSUER | DEFER_TASKRUN` with fallbacks (`uring.c` `SETUP_FLAGS`), submit and wait in one `io_uring_enter`, the CQ head advanced once per `reap` batch: what `proxy.c` does by hand [V, `uring.c`, `proxy.c`].
 4. **CLOSE as a hard-linked cancel-all-on-fd then close**, which `proxy.c` does as separate cancel and shutdown+close SQEs [V].
-5. **ACCEPT never waits**, around the cancelled-accept wakeup bug none of the others works around [V, `CONTRACT.md` §8; ISSUES.md].
+5. **ACCEPT never waits**, around the cancelled-accept wakeup bug none of the others works around [V, `CONTRACT.md` §8; [ISSUES.md](ISSUES.md)].
 6. **Truncation never silent** for datagrams on every OS, including Windows' `STATUS_BUFFER_OVERFLOW` [V, CONTRACT.md].
-7. **Datagram metadata in one portable struct** (driver 2.3): GSO and GRO, the TOS (ECN) and each datagram's local address and interface, through `RATEV_SENDMSG`/`RECVMSG` and `struct ratev_dgram`, and socket options through `ratev_set_option`; a binding never builds a `cmsg`. On epoll, neighbouring datagram ops go to the kernel in one `sendmmsg` or `recvmmsg`. [CONTRACT.md §8; bench/README.md, "QUIC-sized datagrams"].
+7. **Datagram metadata in one portable struct** (driver 2.3): GSO and GRO, the TOS (ECN) and each datagram's local address and interface, through `RATEV_SENDMSG`/`RECVMSG` and `struct ratev_dgram`, and socket options through `ratev_set_option`; a binding never builds a `cmsg`. On epoll, neighbouring datagram ops go to the kernel in one `sendmmsg` or `recvmmsg`. [CONTRACT.md §8; ratio's [bench/README.md](https://github.com/xuckless/ratio/blob/main/bench/README.md), "QUIC-sized datagrams"].
 8. **Opcode probing at open**: `IORING_REGISTER_PROBE` for every opcode used, falling back to epoll on a kernel short of one.
 
-## 4. What the fastest ones do that ratio doesn't
+## 4. What the fastest ones do that libratev doesn't
 
-Ranked by expected benefit to ratio. "Fits" means it keeps "the driver owns every byte the kernel touches" (`CONTRACT.md` §6).
+Ranked by expected benefit to the driver and a runtime on it, measured with ratio where it says. "Fits" means it keeps "the driver owns every byte the kernel touches" (`CONTRACT.md` §6).
 
-| # | Idea | Source | Expected benefit for ratio | Fits the safety rule? |
+| # | Idea | Source | Expected benefit | Fits the safety rule? |
 |---:|---|---|---|---|
-| 1 | **Lend driver buffers instead of copying** (`take` that returns a read-only pointer to the held buffer, valid until a release call; `push` from a buffer the caller filled in a lent slot) | libevent `evbuffer_reserve_space`/`commit_space`/`peek` [V]; Seastar `temporary_buffer` [R]; zcrx's refill ring [V] | Removes #3's two `memcpy`s: up to 5.9% of all CPU at 64 × 16 KB, plus 1.3% kernel cache (`THROUGHPUT_NERFS.md`) [I from those numbers] | Yes for the kernel: the driver still owns and frees. **New axiom for Rattle**: the caller touches driver memory between calls, so "touches only during the call" no longer covers it; the lent region must be refused to the kernel until released (the held slot stays busy) [I] |
-| 2 | **Wait for N completions or a minimum time** (`wait(min_complete, min_usec)`) | `proxy.c` `-w8 -t250` with `DEFER_TASKRUN` [V]; min-timeout waits, 6.12 [V] | Fewer context switches and larger reap batches under load; the gain is in the kernel's 74%, unmeasured for ratio [I]. **Taken (driver 2.2, `ratev_driver_wait_min`)**; ratio's own loop measured no gain from gathering and uses only its time bound, for timers (`bench/README.md`, "Gathering completions") | Yes: no buffer change |
+| 1 | **Lend driver buffers instead of copying** (`take` that returns a read-only pointer to the held buffer, valid until a release call; `push` from a buffer the caller filled in a lent slot) | libevent `evbuffer_reserve_space`/`commit_space`/`peek` [V]; Seastar `temporary_buffer` [R]; zcrx's refill ring [V] | Removes #3's two `memcpy`s: up to 5.9% of all CPU at 64 × 16 KB, plus 1.3% kernel cache ([NERFS.md](NERFS.md) #3) [I from those numbers] | Yes for the kernel: the driver still owns and frees. **New axiom for a proving binding**: the caller touches driver memory between calls, so "touches only during the call" no longer covers it; the lent region must be refused to the kernel until released (the held slot stays busy) [I] |
+| 2 | **Wait for N completions or a minimum time** (`wait(min_complete, min_usec)`) | `proxy.c` `-w8 -t250` with `DEFER_TASKRUN` [V]; min-timeout waits, 6.12 [V] | Fewer context switches and larger reap batches under load; the gain is in the kernel's 74%, unmeasured [I]. **Taken (driver 2.2, `ratev_driver_wait_min`)**; ratio's loop measured no gain from gathering and uses only its time bound, for timers (ratio's [bench/README.md](https://github.com/xuckless/ratio/blob/main/bench/README.md), "Gathering completions") | Yes: no buffer change |
 | 3 | **Send bundles from a per-socket provided send ring** | 6.10 bundles, 4.1× on 32-byte proxying [V, LWN] | Many small writes become one trip through the stack; also ordering without the runtime serialising sends. Biggest for small-message workloads (RPC, chat), little at 16 KB [I] | Yes: the send ring is driver memory. io_uring only; kqueue/IOCP fall back to one SEND per buffer [I] |
-| 4 | **Opt-in SEND_ZC with the buffer freed on the notification CQE** | `send-zerocopy.c` (`F_NOTIF`, `F_MORE`) [V]; faster above ~3 KB on 6.10 [V]; ratio's own bare-ring numbers, −35–53% CPU/MB at 64 KB sends (#26) | Server CPU per MB on large sends; useless under one MSS on loopback (#26) | Yes, if `take` stays -EBUSY until the notification. New opcode, plain SEND on kqueue/IOCP |
-| 5 | **Provided-buffer rings for idle receives** (kernel picks the buffer at arrival) | networking 2023 [V]; `io_uring-udp.c` [V]; incremental consumption, 6.12 [V] | **Memory**, not speed: 10 k idle connections need no 16 KB buffer each. Ratio measured it 15–27% slower on throughput (#3, "Checked and not a nerf"), so opt-in for many-idle-connection servers [I] | Yes: the ring is driver memory; `take` copies (or lends, #1) from the chosen buffer. `-ENOBUFS` becomes a new op result to specify |
+| 4 | **Opt-in SEND_ZC with the buffer freed on the notification CQE** | `send-zerocopy.c` (`F_NOTIF`, `F_MORE`) [V]; faster above ~3 KB on 6.10 [V]; bare-ring numbers measured for ratio, −35–53% CPU/MB at 64 KB sends ([NERFS.md](NERFS.md) #26) | Server CPU per MB on large sends; useless under one MSS on loopback (NERFS.md #26) | Yes, if `take` stays -EBUSY until the notification. New opcode, plain SEND on kqueue/IOCP |
+| 5 | **Provided-buffer rings for idle receives** (kernel picks the buffer at arrival) | networking 2023 [V]; `io_uring-udp.c` [V]; incremental consumption, 6.12 [V] | **Memory**, not speed: 10 k idle connections need no 16 KB buffer each. Measured with ratio 15–27% slower on throughput (ratio's [THROUGHPUT_NERFS.md](https://github.com/xuckless/ratio/blob/main/THROUGHPUT_NERFS.md), "Checked and not a nerf"), so opt-in for many-idle-connection servers [I] | Yes: the ring is driver memory; `take` copies (or lends, #1) from the chosen buffer. `-ENOBUFS` becomes a new op result to specify |
 | 6 | **Drain on close** (cancel all, reap until held is empty, then close), as a call or as the contract's default | libuv `uv_close`: requests end with `UV_ECANCELED`, memory free only after `close_cb` [V] | No leak for processes that open and close workers; no throughput change | Yes: strictly safer |
-| 7 | **A user-space timer structure with one kernel TIMEOUT for the earliest deadline** | libxev pairing heap "avoids a lot of syscalls ... a LOT of timers" [V]; h2o wheel [V]; Seastar `timer_set` [V]; picoev [V] | Per-connection idle timeouts cost an SQE and a cancel each today; mostly cancelled before firing (Seastar's premise). Matters with many timers; zero in the benchmarks [I] | Yes. Belongs in the runtime (`src/`), not the driver; IOCP already keeps a list. **Taken in ratio (`src/wheel.rt`)**, tokio's layout, with the wait's time bound (in ns) as the one kernel timer: CPU per timer op −27–86% (`bench/README.md`, "Timers") |
-| 8 | **Connected-datagram RECV with truncation**: `recvmsg` with no name (or RECV with `MSG_TRUNC` on Linux, which returns the real length) | `io_uring-udp.c` uses `MSG_TRUNC` and reads flags from `io_uring_recvmsg_out` [V] | Drops #20/#21's 256-byte head and address conversion per datagram for connected sockets [I] | Yes |
+| 7 | **A user-space timer structure with one kernel TIMEOUT for the earliest deadline** | libxev pairing heap "avoids a lot of syscalls ... a LOT of timers" [V]; h2o wheel [V]; Seastar `timer_set` [V]; picoev [V] | Per-connection idle timeouts cost an SQE and a cancel each today; mostly cancelled before firing (Seastar's premise). Matters with many timers; zero in the benchmarks [I] | Yes. Belongs in the runtime, not the driver; IOCP already keeps a list. **Taken in ratio** (a timing wheel, tokio's layout), with `wait_min`'s time bound (in ns) as the one kernel timer: CPU per timer op −27–86% (ratio's [bench/README.md](https://github.com/xuckless/ratio/blob/main/bench/README.md), "Timers") |
+| 8 | **Connected-datagram RECV with truncation**: `recvmsg` with no name (or RECV with `MSG_TRUNC` on Linux, which returns the real length) | `io_uring-udp.c` uses `MSG_TRUNC` and reads flags from `io_uring_recvmsg_out` [V] | Drops NERFS.md #20 and #21's 256-byte head and address conversion per datagram for connected sockets [I] | Yes |
 | 9 | **COOP_TASKRUN (+ TASKRUN_FLAG) in the fallback chain** | networking 2023 [V]; `io_uring-udp.c` setup [V] | Kernels 5.19–6.0 skip an IPI per task-work item; `uring.c` falls from DEFER_TASKRUN straight to plain SUBMIT_ALL | Yes: a row in `SETUP_FLAGS` |
-| 10 | **MSG_RING for worker-to-worker wakes** instead of the eventfd | networking 2023 [V] | Removes the armed eventfd read and its re-arm per wake; ratio measured notify's lock at ±0.5%, so small [I] | Yes if the target's ring fd is checked live under the table lock, as notify is now. Linux only; notify from a non-ring thread still needs the eventfd |
+| 10 | **MSG_RING for worker-to-worker wakes** instead of the eventfd | networking 2023 [V] | Removes the armed eventfd read and its re-arm per wake; notify's lock measured at ±0.5% (NERFS.md #13), so small [I] | Yes if the target's ring fd is checked live under the table lock, as notify is now. Linux only; notify from a non-ring thread still needs the eventfd |
 
-Not worth taking, per ratio's own measurements: registered buffers, registered files, a registered ring fd, `NO_SQARRAY` (all within 1%); multishot receive for throughput; SQPOLL (libuv disabled it by default as "all kinds of buggy" [V, `linux.c`]). Multishot ACCEPT conflicts with "ACCEPT never waits".
+Not worth taking, per measurements made with ratio: registered buffers, registered files, a registered ring fd, `NO_SQARRAY` (all within 1%); multishot receive for throughput; SQPOLL (libuv disabled it by default as "all kinds of buggy" [V, `linux.c`]). Multishot ACCEPT conflicts with "ACCEPT never waits".
 
 ## 5. Behaviour the contract should copy
 
-1. **libuv's close semantics** [V]: a close that ends every in-flight op with -ECANCELED and reports once all are done, after which memory is free. ratio has the parts (CLOSE cuts off the fd; `driver_fuzz`'s `drain`); a `ratev_driver_drain` or a drain step in `close` turns §11's leak into a guarantee.
+1. **libuv's close semantics** [V]: a close that ends every in-flight op with -ECANCELED and reports once all are done, after which memory is free. The driver has the parts (CLOSE cuts off the fd; `driver_fuzz`'s `drain`); a `ratev_driver_drain` or a drain step in `close` turns §11's leak into a guarantee.
 2. **liburing's wait shape** [V]: `wait(min_complete, timeout)` returning after N or after the time, so the runtime chooses its batch, as `proxy.c` does.
 3. **Backpressure made visible**: libuv's `write_queue_size` and libevent's watermarks [V/R]. The driver could report held bytes per driver (it already counts `spare_bytes`), letting the runtime stop pushing at a mark instead of at `-ENOMEM`.
 4. **Provided-buffer exhaustion as a defined result** if #5 is taken: `-ENOBUFS` is "not fatal ... re-arm after replenishing" [V].

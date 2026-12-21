@@ -1,10 +1,10 @@
 #!/bin/sh
-# Vacuity probe: a copy of sys/ with `//@ assert vacuity: \false;` first in the body of each
+# Vacuity probe: a copy of the sources with `//@ assert vacuity: \false;` first in the body of each
 # function named, in FILE or a proof header (proof/include); in each of its bodies, as socket.c has
 # one under _WIN32 too. WP must prove none: one proved would
 # mean that function's requires (with WP's memory model) are contradictory, so all its proofs
 # hold vacuously.
-# Usage, from sys/: proof/vacuity.sh OUT FILE FRAMA_C_COMMAND... -- FUNCTION...
+# Usage, from the repository root: proof/vacuity.sh OUT FILE FRAMA_C_COMMAND... -- FUNCTION...
 set -e
 out=$1; file=$2; shift 2
 cmd=""

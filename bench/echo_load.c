@@ -63,7 +63,7 @@ static unsigned char *pattern;
 static Conn *conns;
 static atomic_int ready;
 static int nthreads;
-static int quickack; // ECHO_QUICKACK=1: ACK every read at once (see README)
+static int quickack; // ECHO_QUICKACK=1: ACK every read at once (see ratio's bench/README.md)
 
 static double now(void) {
     struct timespec ts;

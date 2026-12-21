@@ -1,16 +1,16 @@
 #!/bin/sh
-# make -C sys genmc: model-checks the driver's lock-free code with GenMC (RC11), then
+# make genmc: model-checks the driver's lock-free code with GenMC (RC11), then
 # checks that each harness catches its mutants (docs/DRIVER_PROOFS.md, "Concurrency"). Fails if a
 # harness finds an error, a mutant survives or runs out of time, a mutant's edit matches
 # nothing, or routing.c's quoted iocp.c lines are gone from iocp.c.
 #
-#   GENMC=~/.local/src/genmc/Release/bin/genmc make -C sys genmc
+#   GENMC=~/.local/src/genmc/Release/bin/genmc make genmc
 #   GENMC_TIMEOUT=600 (seconds per run), GENMC_ONLY=ring (one harness and its mutants)
 set -u
 GENMC=${GENMC:-genmc}
 TIMEOUT=${GENMC_TIMEOUT:-600}
 here=$(cd "$(dirname "$0")" && pwd)
-sys=$(cd "$here/../.." && pwd)
+root=$(cd "$here/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
@@ -31,23 +31,23 @@ check() {
 
 # The model's quoted lines, each still in iocp.c.
 grep '// iocp.c: ' "$here/routing.c" | sed 's#^ *// iocp.c: ##' | while IFS= read -r line; do
-    grep -qF -- "$line" "$sys/iocp.c" || { echo "routing.c quotes a line iocp.c no longer has: $line"; exit 1; }
+    grep -qF -- "$line" "$root/iocp.c" || { echo "routing.c quotes a line iocp.c no longer has: $line"; exit 1; }
 done || failed=1
 
 only=${GENMC_ONLY:-}
 for h in returns notify ring wake routing; do
     [ -z "$only" ] || [ "$only" = "$h" ] || continue
-    result=$(check $h "$here" "$sys")
+    result=$(check $h "$here" "$root")
     printf '%-8s %-40s %s\n' "$h" "$([ $h = routing ] && echo '(the model)' || echo '(the real code)')" "$result"
     [ "$result" = ok ] || { failed=1; cat "$work/out" | tail -n 40; }
 done
 
-# mutant HARNESS FILE SED WHAT: FILE (under sys/, or the harness dir's) edited by SED must
+# mutant HARNESS FILE SED WHAT: FILE (at the repository root, or the harness dir's) edited by SED must
 # make HARNESS fail.
 mutant() {
     [ -z "$only" ] || [ "$only" = "$1" ] || return 0
     copy=$work/sys
-    rm -rf "$copy" && mkdir -p "$copy/proof" && cp "$sys"/*.c "$sys"/*.h "$copy" && cp -r "$here" "$copy/proof/genmc"
+    rm -rf "$copy" && mkdir -p "$copy/proof" && cp "$root"/*.c "$root"/*.h "$copy" && cp -r "$here" "$copy/proof/genmc"
     target=$copy/$2
     [ -f "$target" ] || target=$copy/proof/genmc/$2
     sed "$3" "$target" >"$work/edited" && mv "$work/edited" "$target.new"

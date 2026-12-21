@@ -1,4 +1,4 @@
-// Target 2: IOCP's router epoch (iocp.c, `routing`; THROUGHPUT_NERFS.md #19). A MODEL, not
+// Target 2: IOCP's router epoch (iocp.c, `routing`; docs/NERFS.md #19). A MODEL, not
 // the real code: iocp.c is Windows-only and its protocol is threaded through Win32 calls. Each
 // atomic step below is iocp.c's, with the same ordering, and quotes its line: check.sh fails
 // if any quoted line is no longer in iocp.c, so the model can't drift silently. The OS's

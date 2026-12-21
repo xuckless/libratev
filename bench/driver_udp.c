@@ -1,6 +1,6 @@
 // Datagrams on a connected UDP socket through libratev (ratev.h): RECVFROM, which
 // copies and converts a sender the socket already knows, against RECV_DGRAM, which asks for
-// none (THROUGHPUT_NERFS.md #20, #21). The receiver is one thread; the sender, another
+// none (docs/NERFS.md #20, #21). The receiver is one thread; the sender, another
 // process, sends from PORT+1 to PORT on 127.0.0.1 with plain send(2).
 //
 //   make && cc -O2 -I. -o driver_udp bench/driver_udp.c build/libratev.a -lpthread

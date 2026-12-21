@@ -1,11 +1,11 @@
 // A one-thread echo server on libratev (ratev.h), to measure the driver's own
-// choices apart from ratio's runtime: copies against lent buffers (THROUGHPUT_NERFS.md #3),
+// choices apart from any runtime: copies against lent buffers (docs/NERFS.md #3),
 // SEND against SEND_ZC (#26). Not a server to use: it handles only what echo_load does.
 //
 //   make && cc -O2 -I. -o driver_echo bench/driver_echo.c build/libratev.a
 //   taskset -c 2 ./driver_echo PORT MODE
 //
-// Like uring_proto.c, it reads at most SZ bytes per connection (16 KB, or -DSZ=65536) and
+// Like ratio's bench/uring_proto.c, it reads at most SZ bytes per connection (16 KB, or -DSZ=65536) and
 // sends them all back before reading again. MODE, any of:
 //   c  copy: push RECV and take its bytes into the connection's buffer, push SEND from it
 //      (two memcpys per op pair, what ratio's runtime does)
@@ -16,15 +16,15 @@
 //      the head of the queue, ahead of the batch, so a connection whose ops complete
 //      inline is served again at once; but once a connection has had N completions in a
 //      row put at the head, its next goes to the tail and its count restarts. An echo is
-//      two completions per message, so e8 is the io_uring twin of epoll_echo's READS 4,
-//      and e4 of ratio's cap of 4 task runs. e alone: no bound, and a few connections starve the rest
-//      (bench/PROFILE.md, "At 4e71b99")
+//      two completions per message, so e8 is the io_uring twin of ratio's bench/epoll_echo.c's
+//      READS 4, and e4 of ratio's cap of 4 task runs. e alone: no bound, and a few connections starve the rest
+//      (ratio's bench/PROFILE.md, "At 4e71b99")
 //   m  multishot: one RECV_MULTI per connection into the driver's buffer ring (RING buffers
 //      of SZ, 4096 by default), each completion's buffer lent out (take_buf), sent straight
 //      from it with push_buf, then freed back to the ring. A connection keeps receiving while
 //      it sends, one send at a time, in order; the ring is the only bound on what it holds.
 //      A ring run dry ends a connection's RECV_MULTI with -ENOBUFS: re-armed once buffers come
-//      back. Implies l. Needs the multishot2 branch's driver (below)
+//      back. Implies l. Needs the driver of ratio's multishot2 branch (below)
 // Otherwise one wait per batch submits everything pushed and blocks for one completion,
 // and the batch is handled oldest first (FIFO).
 #include "ratev.h"
@@ -36,8 +36,8 @@
 #ifndef SZ
 #define SZ 16384
 #endif
-// m needs the driver of the local `multishot2` branch (ABI 2.3, not landed: bench/PROFILE.md,
-// "Multishot recv"). Against main's driver, m is refused at start.
+// m needs the driver of ratio's local `multishot2` branch (ABI 2.3, not landed: ratio's
+// bench/PROFILE.md, "Multishot recv"). Against main's driver, m is refused at start.
 #ifndef RATEV_DONE_MORE
 #define RATEV_DONE_MORE 0
 #define RATEV_RECV_MULTI RATEV_OPCODES

@@ -2,11 +2,11 @@
 # Mutation check of the WP proofs (docs/DRIVER_PROOFS.md, "Mutants"). Each row of TABLE
 # (name, function, expected verdict, old, new; tab-separated, \n a newline in old and new) is
 # one change to common.c, socket.c or a proof header (the one file the old text is in): OUT/name
-# gets a copy of sys/ with it, and `make prove` of that one function, in the Bytes model if it is
+# gets a copy of the sources with it, and `make prove` of that one function, in the Bytes model if it is
 # written bytes:function, split if split:function, socket.c's run if socket:function. killed: some goal failed, as it
 # must. survived: every goal still proved, so the contract misses the change. Fails if any
 # verdict differs from the table's, or a pattern isn't found exactly once in all those files.
-# Usage, from sys/: proof/mutants.sh OUT TABLE PARALLEL MAKE_ARGS...
+# Usage, from the repository root: proof/mutants.sh OUT TABLE PARALLEL MAKE_ARGS...
 set -e
 out=$1; table=$2; par=$3; shift 3
 rm -rf "$out"; mkdir -p "$out"

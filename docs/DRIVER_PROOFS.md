@@ -1,42 +1,42 @@
 # Proving the C driver with Frama-C
 
-The Rattle side of ratio rests on axioms about the C driver (`src/sys.rt`, [VERIFICATION.md](VERIFICATION.md) stages 3
-and 6). This page says what Frama-C/WP proves of `sys/common.c`, the bookkeeping every backend shares, and of
-`sys/socket.c`'s address and control-message moves, what the proof
+A binding may take [CONTRACT.md](CONTRACT.md) as axioms about the driver; [ratio](https://github.com/xuckless/ratio)'s
+Rattle proofs do. This page says what Frama-C/WP proves of `common.c`, the bookkeeping every backend shares, and of
+`socket.c`'s address and control-message moves, what the proof
 assumes, how each proof was checked to mean something, and what is left. It states only results that were run.
 
 ```sh
-make -C sys prove           # every goal of the proved functions; fails on any timeout or unknown
-make -C sys prove-vacuity   # each proved function's requires must be satisfiable
-make -C sys mutants         # each mutant of sys/proof/mutants.tsv must fail its proof
+make prove           # every goal of the proved functions; fails on any timeout or unknown
+make prove-vacuity   # each proved function's requires must be satisfiable
+make mutants         # each mutant of proof/mutants.tsv must fail its proof
 ```
 
 All three run Frama-C 33.0 with Alt-Ergo 2.6.2, as in the `framac/frama-c:33.0` image; the `prove` job of
-`.github/workflows/driver.yml` runs the first two in that image on each push to `sys/`. WP checks every contract and,
+`.github/workflows/ci.yml` runs the first two in that image on each push. WP checks every contract and,
 with `-wp-rte`, every memory access, signed overflow, shift and cast: 60 s a goal, six goals at once, 1.5 GB a prover,
-no cache, so every run proves every goal again. Locally, `sys/proof/box.sh` runs a command in the same image, with
-`sys/` mounted and the container capped at `BOX_MEM` (10G) in a systemd scope, so a prover that runs away is killed,
+no cache, so every run proves every goal again. Locally, `proof/box.sh` runs a command in the same image, with
+the repository mounted and the container capped at `BOX_MEM` (10G) in a systemd scope, so a prover that runs away is killed,
 not the machine:
 
 ```sh
-cd sys && proof/box.sh make prove prove-vacuity mutants
+proof/box.sh make prove prove-vacuity mutants
 ```
 
 `make prove` runs WP five times, four over `common.c`, each but the last on its own list of functions in
-`sys/Makefile`:
+the `Makefile`:
 `PROVE_FCT` in WP's Typed model, `PROVE_BYTES_FCT` in its Bytes model (the functions that move structs in and out of
 bytes, which the Typed model refuses), and `PROVE_SPLIT_FCT` in the Typed model with `-wp-split`, one goal per path
 and conjunct, for a function whose whole goals are too large for Alt-Ergo. The fourth proves the file's lemmas, which
 a run limited to some functions leaves out. The fifth, `PROVE_SOCKET_FCT`, is `socket.c`'s, in the Bytes model
-([stage 4](#stage-4-socketcs-bounds)). `make mutants` (`sys/proof/mutants.sh`)
-copies `sys/` once per row of `sys/proof/mutants.tsv`, applies that row's change to `common.c`, `socket.c` or a proof
+([stage 4](#stage-4-socketcs-bounds)). `make mutants` (`proof/mutants.sh`)
+copies the sources once per row of `proof/mutants.tsv`, applies that row's change to `common.c`, `socket.c` or a proof
 header, and proves that one function, `MUTANTS_PAR` mutants at once; a row's function written `bytes:f`, `split:f` or
 `socket:f` is proved in that run. It
 fails if a verdict differs from the row's expected one, or a row's pattern isn't found exactly once.
 
 **No Z3, and only sound provers count.** Z3 4.16 under Why3 1.8.2 proves false goals: an earlier "276 of 276" for
-this file leaned on it and was withdrawn. The repro is [sys/proof/z3_unsound_repro.c](../sys/proof/z3_unsound_repro.c),
-the account is in [ISSUES.md](../ISSUES.md), "Proof tool issues (not Rattle)". Alt-Ergo 2.6.2 rejects every false
+this file leaned on it and was withdrawn. The repro is [proof/z3_unsound_repro.c](../proof/z3_unsound_repro.c),
+the account is in [ISSUES.md](ISSUES.md), "Proof tool issues". Alt-Ergo 2.6.2 rejects every false
 goal of that repro.
 
 ## Status
@@ -72,7 +72,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 |---|---|---|
 | `to_sockaddr`, `from_sockaddr`, `add_control`, `to_control`, `from_control` | proved (Bytes) | Stage 4, the Linux build with glibc. |
 | `to_control`, `from_control` under `_WIN32` | none | Windows' two stubs: no control messages. |
-| `__cmsg_nxthdr` (glibc's, in `sys/proof/include`) | proved (Bytes) | Stage 4, with two trusted facts of arithmetic. |
+| `__cmsg_nxthdr` (glibc's, in `proof/include`) | proved (Bytes) | Stage 4, with two trusted facts of arithmetic. |
 | `sockets_ready`, `open_socket`, `addr_in`, `kept`, `listen_on`, `ratev_listen`, `ratev_listen_shared`, `ratev_socket`, `ratev_bind_datagram`, `ratev_connect_datagram`, `ratev_local_addr`, `ratev_tcp_listen`, `ratev_tcp_socket`, `ratev_local_port`, `ratev_set_option`, `ratev_pin_thread` | Eva | Blocking calls to the OS, which hand it what the proved functions build; Frama-C's libc specifies the calls. |
 | `ratev_pin_thread` on other OSes, `sockets_ready` under `_WIN32` | none | Not the Linux build. |
 
@@ -107,7 +107,7 @@ and none proves `\false` at its entry (below).
 | `release` | Frees a held slot: its lent buffer goes back to LENT, or the driver's own buffer back to the pool (since stage 3, back to its caller). Nothing else changes, and the invariant holds after. |
 | `reaped` | Marks the op FREED with its result and flags, touching only those three fields of its own slot. |
 | `arrived` | The bytes an op's call wrote: at most its buffer, 0 for an input op or an error. |
-| `ratev_buf_bytes` | The pointer is never NULL; a lease with a pointer gives that pointer and its size, anything else length 0. This is the C half of the `lent_bytes` axiom in `src/sys.rt`. |
+| `ratev_buf_bytes` | The pointer is never NULL; a lease with a pointer gives that pointer and its size, anything else length 0. This is the C half of a binding's axiom on lease bytes (ratio's `lent_bytes`). |
 | `class_of` | The pool class of `len` is below `CLASSES` and its buffers hold `len` bytes. |
 | `any_driver_fd`, `keep_driver_fd`, `mark_driver_fds`, `driver_fd`, `self` | The bitmap of the drivers' own fds and the thread id, as their contracts say. |
 
@@ -124,7 +124,7 @@ Each keeps the invariant, so each is proved for any state the others leave:
   - **links**: a lent buffer is HELD exactly while the held slot of its op names it, and that slot names it back.
     So no two ops share a lent buffer, and `release` can make one LENT again knowing no other op has it.
 
-So, of the axioms Rattle assumes, stage 0 proves: a stale handle or lease id is refused, never reaching another
+So, of the axioms a binding takes from CONTRACT.md, stage 0 proves: a stale handle or lease id is refused, never reaching another
 driver's or another serial's buffer; a lent buffer belongs to at most one op; and a lease's bytes are its own.
 
 ## Stage 1: push's checks
@@ -359,7 +359,7 @@ functions' results to the OS.
 than glibc: it has no `netinet/udp.h`, no `struct in_pktinfo` and no CPU affinity in `sched.h`; its `in6_pktinfo`'s
 index is signed; and its `struct cmsghdr` is 12 bytes, a 4-byte length with the data at +12, where glibc's is 16, a
 `size_t` length with the data at +16. A bound proved over the first would not hold for the second. So
-`sys/proof/include` holds headers for Frama-C only, which `sys/Makefile` puts ahead of Frama-C's libc (`CPP`): each
+`proof/include` holds headers for Frama-C only, which the `Makefile` puts ahead of Frama-C's libc (`CPP`): each
 includes Frama-C's own and adds or replaces only those names, copied from glibc 2.43: the control message's layout,
 `CMSG_FIRSTHDR` and `__cmsg_nxthdr`'s body, the two packet-info structs, and the affinity names. `CMSG_ALIGN`,
 `CMSG_SPACE` and `CMSG_LEN` are Frama-C's, the same as glibc's.
@@ -372,12 +372,12 @@ message's data is now cut at the end of the filled bytes (`uncontrol_clamp` belo
 **Trusted.** Two facts of arithmetic, as axioms beside `__cmsg_nxthdr`: `x & 7 == x % 8`, and glibc's two roundings
 agree, `CMSG_ALIGN(x) == x + __CMSG_PADDING(x)`, each for `x` below 2^32. WP has no law linking `&` to `%`, so
 Alt-Ergo can't prove either, alone or with WP's bitwise tactics, and the image has no other sound prover.
-`sys/proof/cmsg_align.c` checks both for every such `x` with the libc it is compiled with, and `make prove` runs it
+`proof/cmsg_align.c` checks both for every such `x` with the libc it is compiled with, and `make prove` runs it
 first. They are used only in `__cmsg_nxthdr`; the vacuity probes, which would prove `\false` from contradictory
 axioms, fail there as everywhere.
 
-**Contracts.** `to_sockaddr`'s two "exactly" clauses now read `ratio`'s fields at entry (`\old`). As written they read
-them after the call, and nothing said `ratio` and `addr` are apart, so as far as the proof knew the call's own writes
+**Contracts.** `to_sockaddr`'s two "exactly" clauses now read `ratev`'s fields at entry (`\old`). As written they read
+them after the call, and nothing said `ratev` and `addr` are apart, so as far as the proof knew the call's own writes
 could change the family they named. Every caller passes memory apart (`check_addr`'s peer and head), where the two
 readings agree. `add_control` and `__cmsg_nxthdr` are new contracts; `add_control` requires `n > 0` (each call passes a
 `sizeof`; memcpy's contract has an empty case Alt-Ergo couldn't use) and `__cmsg_nxthdr` a buffer below 4 GiB
@@ -386,7 +386,7 @@ readings agree. `add_control` and `__cmsg_nxthdr` are new contracts; `add_contro
 ## Stage 5: Eva
 
 `make eva` runs Frama-C's Eva over the driver's files that need no kernel ring, `common.c`, `socket.c`, `posix.c` and
-`version.c`, as one closed program, `sys/proof/eva.c`. Its backend is a model of the OS: room for every op or
+`version.c`, as one closed program, `proof/eva.c`. Its backend is a model of the OS: room for every op or
 -EBUSY, and at reap any op the OS has completes with any result, an output's bytes, sender and control messages all
 unknown within their room, as a backend writes them. Its `main` opens a driver, and one whose fds are past the
 bitmap, which open destroys; then calls every entry point in any order, any number of times, with any arguments:
@@ -437,13 +437,13 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
    must fail, and do (0 of 50 proved). A proved probe would mean that function's requires are contradictory under
    WP's memory model, and its proofs empty. One was: kept as a plain value, as WP keeps a global whose address C
    never takes, the handle table made every live driver contradictory, and `owned` without its generation check
-   still "proved". `-wp-alias-vars=table` fixed it (ISSUES.md, "Proof tool issues", 2).
+   still "proved". `-wp-alias-vars=table` fixed it ([ISSUES.md](ISSUES.md), "Proof tool issues", 2).
 2. **Mutants.** Each row below is one change to `common.c`, proved with the same flags. Every one must fail some
    goal; a mutant that still proves is a hole in the contract.
-3. **Behaviour.** No refactor below changes what the driver does: `make -C sys test`, the fuzzer (150 s each on
-   io_uring and on epoll, ASan and UBSan) and `bazel test //:driver_test //:ratev_test` pass.
+3. **Behaviour.** No refactor below changes what the driver does: `make test`, the fuzzer (150 s each on
+   io_uring and on epoll, ASan and UBSan), `bazel test //:driver_test` and ratio's runtime tests over the driver pass.
 
-115 mutants, the rows of `sys/proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
+115 mutants, the rows of `proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
 stage 4's 14). All are
 killed; one is equivalent, explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
@@ -579,26 +579,26 @@ Each assumption is written in the code next to what it covers.
 
 | Assumption | Where | Why |
 |---|---|---|
-| Threads don't race: atomics are plain reads and writes | `sys/proof/proof.h` | WP has no concurrency model. The table lock, cross-thread notify, the returned-lease stack and IOCP's epochs are checked by TSan and `driver_test`, and model-checked with GenMC ([below](#concurrency-the-lock-free-code-under-genmc)). |
+| Threads don't race: atomics are plain reads and writes | `proof/proof.h` | WP has no concurrency model. The table lock, cross-thread notify, the returned-lease stack and IOCP's epochs are checked by TSan and `driver_test`, and model-checked with GenMC ([below](#concurrency-the-lock-free-code-under-genmc)). |
 | `take_returns` keeps `table_ok`; and what its assigns leave (`SHARED_OK`, the slot's driver, generation and owner, the driver's tables in place, every held slot that still holds), and the stack it leaves, `then` (since row 10: close needs `owned`'s drain to leave NULL) | contract in `common.c` | Its work is `free_returns`', proved ([row 9](#row-9-the-return-stack)); what is trusted is that writing the slot's stack and one driver's tables keeps every other driver's invariant, a frame Alt-Ergo couldn't follow in time. Before stage 3 the whole drain was trusted: the exchange and the loop over the stack. |
 | A live handle's return stack is a list of good nodes (`returns_live`) | `requires` of `owned` and its proved callers | Other threads push on it (`ratev_buf_return`), which WP's sequential model can't follow; GenMC checks the pushes (`returns.c`). |
-| The atomic exchange is a read then a write | `sys/proof/proof.h` | As for the other atomics: threads are the model checker's. |
+| The atomic exchange is a read then a write | `proof/proof.h` | As for the other atomics: threads are the model checker's. |
 | `memcpy` copies `n` bytes of `uint8_t` | `copy_bytes` in `common.c`, under `__FRAMAC__` | libc's contract is over `char`, which the Typed model keeps apart from `uint8_t`. Only take's copy goes through it. |
 | `malloc` gives NULL or a new block of the length asked, at offset 0 and none of the driver's struct or tables; `free` takes a whole block of a pool class (`free_block`), a held or lent table at offset 0 (`free_held`, `free_lents`), and a return stack's node that is not CLOSED (`free_node`) | `new_block`, `free_block`, `free_held`, `free_lents` and `free_node` in `common.c`, under `__FRAMAC__` | WP doesn't model allocation (`\fresh`, `\freeable`), so a freed block stays valid in the proof: what is proved of a free is what it is given, not what happens after. The pool's calls, `destroy`'s frees and the nodes' frees go through them. |
 | `held_slot` keeps `SHARED_OK` and gives the slot of the user's low 32 bits, or NULL | contract in `common.c` | It grows the held table with `realloc`, which WP doesn't follow. |
 | A live driver's held and lent tables start their blocks (`\offset` 0), and its fds are below `DRIVER_FDS` (`slot_ok`, row 10) | `requires table_ok` of each owner call | `realloc` in `held_slot` and `lent_room` gives a whole block, and open refuses a driver with larger fds; neither is in a proved contract. No proved function writes a driver's fds or its tables' addresses, and, as with the rest of `table_ok` ([row 9](#row-9-the-return-stack)), no owner call proves it again for the next. |
 | `lent_room` keeps `SHARED_OK` and gives 0 exactly when the free list has an entry, else -ENOMEM; the cap only grows, the old entries stay as they were, and memory apart from the old table is apart from the new one | contract in `common.c` | It grows the lent table with `realloc`, which WP doesn't follow. The last clauses say the new table is new memory: a caller's pointers (`id`, `ptr`, `size`) and bytes (take_buf's `msg`, added in stage 3) stay apart from it. |
 | `backend_room` changes nothing and gives 0, -EBUSY or -ENOMEM; `backend_queue` keeps `SHARED_OK`, writing only the op's `op` field and its held bytes | `common.c`, under `__FRAMAC__` | Each backend's own queue, which common.c doesn't model. |
-| glibc 2.43's control-message layout, `CMSG_FIRSTHDR`, `__cmsg_nxthdr` and packet-info structs, and its CPU affinity names, x86-64 | `sys/proof/include`, copied | Frama-C's libc lacks them or lays them out otherwise ([stage 4](#stage-4-socketcs-bounds)). The proof of `socket.c` is of the Linux build with glibc. |
-| `x & 7 == x % 8` and `CMSG_ALIGN(x) == x + __CMSG_PADDING(x)`, for `x` below 2^32 | axioms in `sys/proof/include/sys/socket.h` | WP has no law linking `&` to `%`. `sys/proof/cmsg_align.c` checks both for every such `x`, and `make prove` runs it. |
+| glibc 2.43's control-message layout, `CMSG_FIRSTHDR`, `__cmsg_nxthdr` and packet-info structs, and its CPU affinity names, x86-64 | `proof/include`, copied | Frama-C's libc lacks them or lays them out otherwise ([stage 4](#stage-4-socketcs-bounds)). The proof of `socket.c` is of the Linux build with glibc. |
+| `x & 7 == x % 8` and `CMSG_ALIGN(x) == x + __CMSG_PADDING(x)`, for `x` below 2^32 | axioms in `proof/include/sys/socket.h` | WP has no law linking `&` to `%`. `proof/cmsg_align.c` checks both for every such `x`, and `make prove` runs it. |
 | `memcpy` copies bytes into a struct | Frama-C's libc | Which struct a run of bytes is lies outside both models: `push`'s address checks are proved over the copy. |
 | The Bytes model is sound | `-wp-model Bytes` | Frama-C 33 calls it experimental. It proves only the functions that move structs in and out of bytes: `check_addr`, `fill`, `write_msg` and `socket.c`'s six; each is checked by mutants like the rest. |
 | WP's memory-model hypotheses: a pointer argument points into none of `common.c`'s globals (the handle table, `OPCODES`, `KINDS`, the fd bitmap) or `socket.c`'s (`FAMILIES`, `CONTROLS`) | stated by WP for each function (`Memory model hypotheses` in the log) | Callers pass the caller's or the driver's heap memory. |
 | `backend_notify` keeps the driver and gives at most 0 | `common.c` | A write to the backend's own fd or port. |
 | `backend_close` writes nothing common.c reads | `common.c`, under `__FRAMAC__` | It closes the backend's fds and frees its records and the driver's struct, which common.c doesn't model. |
-| `__builtin_clzll(x)` counts leading zeros | `sys/proof/proof.h` | A compiler builtin. Two of its ensures are special cases of the first (`x < 2^26 ⇒ ≥ 38`, `x ≥ 64 ⇒ ≤ 57`), stated because no prover relates powers of two across a variable shift. |
+| `__builtin_clzll(x)` counts leading zeros | `proof/proof.h` | A compiler builtin. Two of its ensures are special cases of the first (`x < 2^26 ⇒ ≥ 38`, `x ≥ 64 ⇒ ≤ 57`), stated because no prover relates powers of two across a variable shift. |
 | `ids_left`: the thread-id counter is below 2^64 - 1 | `common.c` | Each new thread takes the next id; 2^64 threads don't happen. |
-| Unsigned `char`, LP64 | `sys/proof/machdep.yaml` | WP's typed model would treat `char *` and `uint8_t *` as distinct types; the driver handles bytes only as `uint8_t`. |
+| Unsigned `char`, LP64 | `proof/machdep.yaml` | WP's typed model would treat `char *` and `uint8_t *` as distinct types; the driver handles bytes only as `uint8_t`. |
 
 ## Refactors made for the proof
 
@@ -713,18 +713,18 @@ modelling first, and the concurrent parts are a model checker's (GenMC, [below](
 
 WP proves sequential code; the driver also has code that other threads, or the kernel, run at the same time. [GenMC](https://github.com/MPI-SWS/genmc) checks that part: a stateless model checker for C11 that runs a small program in every execution its memory model allows, and reports failed asserts, races on plain memory, use after free and double free. It checks small bounded harnesses, not the unbounded driver, so what it shows is: no bug in any interleaving at these bounds.
 
-`make -C sys genmc` (`GENMC=` the binary) runs every harness, then every mutant, and fails if a harness finds an error or a mutant survives. About two minutes on one core.
+`make genmc` (`GENMC=` the binary) runs every harness, then every mutant, and fails if a harness finds an error or a mutant survives. About two minutes on one core.
 
 ### Setup
 
 - GenMC **v0.20.0** (commit fab5bba), the latest release, built from source with LLVM 20.1.8 (`cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/lib64/llvm20/lib64/cmake`).
 - Memory model **RC11** (`--rc11`, GenMC's default), which is C11's with no out-of-thin-air values.
-- Flags pinned in `sys/proof/genmc/check.sh`: `--disable-estimation --disable-function-inliner -- -std=c11 -DRATEV_TEST_HOOKS -include cas.h`. GenMC's inliner never finishes on `uring.c` with `common.c`, so it is off for every harness.
+- Flags pinned in `proof/genmc/check.sh`: `--disable-estimation --disable-function-inliner -- -std=c11 -DRATEV_TEST_HOOKS -include cas.h`. GenMC's inliner never finishes on `uring.c` with `common.c`, so it is off for every harness.
 - `cas.h` makes the driver's weak CASes strong. GenMC explores a weak CAS's spurious failures, so a loop around one has endless executions. Making them strong is sound for these loops: each one retries with the value its CAS read, so a spurious failure only means a slower thread, an interleaving GenMC already explores.
 
 ### What is checked
 
-The harnesses are in `sys/proof/genmc/`. Four of them `#include` the real `common.c` (and `uring.c`), so GenMC checks the code that ships, not a copy. `harness.h` swaps in an allocator: blocks of 64 bytes or less come from a pool that hands back the last freed block first, so a freed address is reused at once and an ABA would show, and freeing a block that isn't live fails. Larger blocks use GenMC's own malloc, where GenMC catches use after free.
+The harnesses are in `proof/genmc/`. Four of them `#include` the real `common.c` (and `uring.c`), so GenMC checks the code that ships, not a copy. `harness.h` swaps in an allocator: blocks of 64 bytes or less come from a pool that hands back the last freed block first, so a freed address is reused at once and an ABA would show, and freeing a block that isn't live fails. Larger blocks use GenMC's own malloc, where GenMC catches use after free.
 
 | Harness | Code | Threads and bounds | Checked in every execution | Executions |
 |---|---|---|---|---|
@@ -783,4 +783,4 @@ No bug was found: all five harnesses pass under RC11. Run once by hand under IMM
 
 ### CI
 
-The `genmc` job in `.github/workflows/driver.yml` builds GenMC v0.20.0 against Ubuntu 26.04's LLVM 20 (26.04 for kernel headers that know io_uring's 6.10 names), caches the build keyed by tag and LLVM, and runs `make -C sys genmc`. GenMC's `CMakeLists.txt` unsets `LLVM_DIR`, so `CMAKE_PREFIX_PATH` is what picks the LLVM; without it the build finds the runner's default LLVM.
+The `genmc` job in `.github/workflows/ci.yml` builds GenMC v0.20.0 against Ubuntu 26.04's LLVM 20 (26.04 for kernel headers that know io_uring's 6.10 names), caches the build keyed by tag and LLVM, and runs `make genmc`. GenMC's `CMakeLists.txt` unsets `LLVM_DIR`, so `CMAKE_PREFIX_PATH` is what picks the LLVM; without it the build finds the runner's default LLVM.
