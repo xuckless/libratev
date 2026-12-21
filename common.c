@@ -1006,30 +1006,31 @@ static int check_addr(enum data kind, const uint8_t *data, size_t len, struct ra
 // RECVMSG's room for the OS's), then an input's payload unless it is in a lent buffer (data
 // NULL). Apart from push for the proof: WP checks it in its Bytes model, as it writes structs
 // into bytes (docs/DRIVER_PROOFS.md). memmove, as nothing tells the proof that the caller's data
-// is no spare buffer of the driver's.
+// or push's m is no spare buffer of the driver's. m by pointer: by value it is 512 bytes copied
+// for every op with data, which most need none of.
 /*@ requires kind <= KEY && (msg == 0 || msg == sizeof(struct head) || msg == sizeof(struct mhead));
-    requires 0 <= m.head.addr_len <= 128 && m.control_len <= CONTROL;
-    requires kind == IN_PEER ==> msg == 0 && 0 < len == m.head.addr_len;
+    requires \valid_read(m) && 0 <= m->head.addr_len <= 128 && m->control_len <= CONTROL;
+    requires kind == IN_PEER ==> msg == 0 && 0 < len == m->head.addr_len;
     requires (msg != 0 ==> kind == IN_MSG || kind == OUT_MSG || kind == IN_META || kind == OUT_META);
     requires \valid(bytes + (0 .. msg + len - 1));
     requires data != \null && kind != IN_PEER ==> \valid_read(data + (0 .. len - 1));
     assigns bytes[0 .. msg + len - 1];
 */
-static void fill(uint8_t *bytes, enum data kind, uint32_t msg, struct mhead m, const uint8_t *data, size_t len) {
+static void fill(uint8_t *bytes, enum data kind, uint32_t msg, const struct mhead *m, const uint8_t *data, size_t len) {
     int input = kind == IN_MSG || kind == IN_META;
-    int32_t addr_len = m.head.addr_len;
-    uint32_t control_len = m.control_len;
-    if (kind == IN_PEER) memcpy(bytes, m.head.addr, len);
+    int32_t addr_len = m->head.addr_len;
+    uint32_t control_len = m->control_len;
+    if (kind == IN_PEER) memmove(bytes, m->head.addr, len);
     if (msg) {
         struct head *h = (struct head *)bytes;
-        if (input) memcpy(h->addr, m.head.addr, (size_t)addr_len);
+        if (input) memmove(h->addr, m->head.addr, (size_t)addr_len);
         else memset(h->addr, 0, 2);
         h->addr_len = addr_len;
     }
-    if (msg == sizeof m) {
+    if (msg == sizeof *m) {
         struct mhead *mh = (struct mhead *)bytes;
         mh->control_len = control_len;
-        if (input) memcpy(mh->control, m.control, control_len);
+        if (input) memmove(mh->control, m->control, control_len);
     }
     if (data && kind != IN_PEER && len) memmove(bytes + msg, data, len);
 }
@@ -1092,25 +1093,26 @@ static void hold(struct shared *d, struct held *held, struct held h) {
 */
 // The op push checked, of held length `len` and head m, queued: its held slot, its lent buffer,
 // the backend's room, then its held bytes. Apart from push for the proof, so that its goals and
-// push's stay small. It takes the op by value, so the proof knows the bytes it writes aren't it.
+// push's stay small. It reads the op in place: a copy would reload the fd and opcode, which the
+// caller has just stored apart, as one word, and wait for both stores (docs/IO_URING.md).
 // Its assigns is left out: it writes a block pooled gives it, which the caller can't name.
-/*@ requires SHARED_OK(d) && \valid_read(m) && \separated(m, d);
-    requires op.opcode < RATEV_OPCODES && len <= RATEV_MAX_DATA - OPCODES[op.opcode].head;
-    requires KINDS[OPCODES[op.opcode].data].way != NOWHERE ==> !no_slot(op.user);
-    requires id != 0 ==> KINDS[OPCODES[op.opcode].data].plain != 0 && data == \null;
+/*@ requires SHARED_OK(d) && \valid_read(op) && \valid_read(m) && \separated(m, d);
+    requires op->opcode < RATEV_OPCODES && len <= RATEV_MAX_DATA - OPCODES[op->opcode].head;
+    requires KINDS[OPCODES[op->opcode].data].way != NOWHERE ==> !no_slot(op->user);
+    requires id != 0 ==> KINDS[OPCODES[op->opcode].data].plain != 0 && data == \null;
     requires 0 <= m->head.addr_len <= 128 && m->control_len <= CONTROL;
-    requires OPCODES[op.opcode].data == IN_PEER ==> m->head.addr_len > 0;
-    requires data != \null && KINDS[OPCODES[op.opcode].data].way == INWARD && OPCODES[op.opcode].data != IN_PEER ==>
+    requires OPCODES[op->opcode].data == IN_PEER ==> m->head.addr_len > 0;
+    requires data != \null && KINDS[OPCODES[op->opcode].data].way == INWARD && OPCODES[op->opcode].data != IN_PEER ==>
         \valid_read(data + (0 .. len - 1));
     ensures SHARED_OK(d);
     ensures \result == 0 || \result == -RATEV_EINVAL || \result == -RATEV_ENOMEM || \result == -RATEV_EEXIST ||
         \result == -RATEV_ENOENT || \result == -RATEV_EBUSY;
-    ensures \result == 0 && \old(KINDS[OPCODES[op.opcode].data].way != NOWHERE) ==>
-        holds(d, op.user) && d->held[(uint32_t)op.user].phase == IN_OS;
+    ensures \result == 0 && \old(KINDS[OPCODES[op->opcode].data].way != NOWHERE) ==>
+        holds(d, \old(op->user)) && d->held[(uint32_t)\old(op->user)].phase == IN_OS;
 */
-static int enqueue(struct shared *d, struct ratev_op op, const uint8_t *data, size_t len, uint64_t id, const struct mhead *m) {
-    enum data kind = OPCODES[op.opcode].data;
-    struct held *held = KINDS[kind].way != NOWHERE ? held_slot(d, op.user) : NULL;
+static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t len, uint64_t id, const struct mhead *m) {
+    enum data kind = OPCODES[op->opcode].data;
+    struct held *held = KINDS[kind].way != NOWHERE ? held_slot(d, op->user) : NULL;
     //@ assert SHARED_OK(d);
     if (KINDS[kind].way != NOWHERE && !held) return -RATEV_ENOMEM;
     if (held && held->bytes) return -RATEV_EEXIST;
@@ -1118,11 +1120,11 @@ static int enqueue(struct shared *d, struct ratev_op op, const uint8_t *data, si
     if (id && !lent) return -RATEV_ENOENT;
     if (lent && lent->phase == HELD) return -RATEV_EBUSY;
     if (lent && len > lent->size) return -RATEV_EINVAL;
-    int room = backend_room(d, &op);
+    int room = backend_room(d, op);
     if (room) return room;
     if (held) {
         // CONNECT holds its sockaddr alone; a datagram op its head, then its payload.
-        uint32_t msg = OPCODES[op.opcode].head;
+        uint32_t msg = OPCODES[op->opcode].head;
         size_t size = kind == IN_PEER ? (size_t)m->head.addr_len : len;
         //@ assert KINDS[kind].plain != 0 ==> msg == 0 && KINDS[kind].room == 0 && kind != IN_PEER;
         unsigned k = class_of(size + msg);
@@ -1132,12 +1134,12 @@ static int enqueue(struct shared *d, struct ratev_op op, const uint8_t *data, si
         if (!bytes) return -RATEV_ENOMEM;
         //@ assert lent == \null ==> buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size + msg <= 1 << (MIN_SHIFT + k);
         //@ assert buf_ok(d, bytes, size + msg);
-        fill(bytes, kind, msg, *m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
-        hold(d, held, (struct held){.user = op.user, .bytes = bytes, .len = size, .output = KINDS[kind].way == OUTWARD, .msg = msg,
-                                    .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .class = k, .opcode = op.opcode});
-        //@ assert holds(d, op.user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
+        fill(bytes, kind, msg, m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
+        hold(d, held, (struct held){.user = op->user, .bytes = bytes, .len = size, .output = KINDS[kind].way == OUTWARD, .msg = msg,
+                                    .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .class = k, .opcode = op->opcode});
+        //@ assert holds(d, op->user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
     }
-    backend_queue(d, &op, held);
+    backend_queue(d, op, held);
     return 0;
 }
 
@@ -1180,7 +1182,7 @@ static int push(struct shared *d, const struct ratev_op *op, const uint8_t *data
     if (!bad) bad = check_user(op->user, KINDS[kind].way);
     if (bad) return bad;
     //@ assert KINDS[kind].way == INWARD && kind != IN_PEER && id == 0 ==> KINDS[kind].room == 0 && len <= data_len;
-    return enqueue(d, *op, data, (size_t)len, id, &m);
+    return enqueue(d, op, data, (size_t)len, id, &m);
 }
 
 int ratev_driver_push(int64_t handle, const struct ratev_op *op, const uint8_t *data, size_t data_len) {
