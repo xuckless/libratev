@@ -409,7 +409,7 @@ Eva reaches all but one of the 103 functions `main` can call, and 2016 of their 
 rest by function; the one is `forked`, a fork handler, which it sees registered and never run), in about 3 minutes at its default precision. Eva's alarms are every place it can't rule out undefined
 behaviour: an access out of bounds, a read of an uninitialized or freed value, an overflow, a misaligned pointer.
 
-**662 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
+**666 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
 is. The first run had two such statuses, and each was looked at:
 
 - **A fault, fixed.** `ratev_driver_open` called `destroy`, whose requires is the driver invariant, on a new driver
@@ -422,19 +422,21 @@ What Eva can't follow is the driver's heap. The held and lent tables grow by `re
 `malloc`; Eva keeps one summary per allocation site, so once a table has been grown or freed more than once it no
 longer knows which of its bytes are written, or whether a pointer into it is to the live table or a freed one. Most
 alarms are about that summary, not the code. More precision doesn't help: at `-eva-precision 3` the run hadn't ended
-after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations a site, still left 622 of the 625 there were then.
+after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations a site, still left 622 of the 625 there were then. 2.7 added four: `enqueue`'s bound on a lent
+buffer's bytes reads its size twice, so that no sum wraps (three, in a proved function), and the harness's call of
+`ratev_driver_push_buf_at` passes the lease id it kept (one).
 
 | Where | Alarms | Why none is a fault |
 |---|---|---|
 | The functions WP proves | the rest | WP proves these same accesses, with `-wp-rte`, for any state the function's requires allow. Eva can't carry those requires (`SHARED_OK`, a quantified invariant) through its summary of the heap. |
 | `ratev_driver_drain` (35), `ratev_buf_return` (20), `take_returns` (12), `lent_room` (3), `held_slot` (2) | 72 | The heap summary: a held slot, lent entry, driver field or handle slot read as uninitialized, out of bounds or freed. `held_slot` zeroes the slots it grows and `lent_room` links the entries it grows, so each slot below `held_cap` and entry below `lent_cap` is written; a driver's tables are freed only by `destroy`, after which no handle names it. `ratev_buf_return`'s slot is `id / 2^20 % 1024`, always in the table. |
 | `close_rights` (6) | 6 | The same summary: the control messages it reads are a held slot's, which the reap that calls it has just written; `rights`, proved, writes the fds it counts. |
-| `proof/eva.c`: the model's reap (61), `main` (5) | 66 | The same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
+| `proof/eva.c`: the model's reap (61), `main` (6) | 67 | The same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
 | `listen_on` (3), `ratev_bind_datagram` (3), `ratev_connect_datagram` (1) | 7 | A relation Eva doesn't keep: the address and its length are written when `addr_in` gives 0, and read only then. |
 | `ratev_set_option` (1), `plain_op` (1), `ratev_pin_thread` (1) | 3 | The libc specs: Frama-C's `getsockname` and `fstat`, and the proof header's `sched_getaffinity`, don't say they fill the struct they are given on success. |
 | `error_of` (1), `ratev_local_port` (1) | 2 | `errno` is any `int` in Frama-C's libc, where POSIX's are positive: `-e` could overflow at INT_MIN, and a failed `ratev_local_addr` give 0 or more, so its address looks read unwritten. |
 
-That is 156 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
+That is 157 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
 functions. `make eva` fails when the count changes, so each new alarm is looked at before it is let in.
 
 **Not covered.** `uring.c` talks to the kernel through rings the kernel writes into shared memory (`mmap` of
