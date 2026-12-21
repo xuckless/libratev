@@ -109,6 +109,9 @@ static const uint8_t NEXT_WAKE[] = {[WAKE_NONE] = WAKE_POSTED, [WAKE_POSTED] = W
 
 const int ZC_COPIES = 0;
 
+// held.op of an op that a CANCEL was pushed for: a SEND_ZC isn't sent again.
+#define NO_FD UINT32_MAX
+
 // The driver's own fds, in shared.fds: the ring and the notify eventfd.
 enum { RING, EVENT };
 
@@ -309,6 +312,10 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
         sqe->user_data = CUT_USER;
         d->sq_local_tail++;
         sqe = next_sqe(d);
+        // The cancel can't reach a SEND_ZC whose -ENOMEM waits to be reaped: resend sees this.
+        lock_table();
+        ++*closes_of(op->fd);
+        unlock_table();
     }
     sqe->opcode = OPS[op->opcode].op;
     sqe->rw_flags = (__kernel_rwf_t)OPS[op->opcode].op_flags;
@@ -319,6 +326,11 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
     if (held) sqe->addr = (uint64_t)(uintptr_t)held->bytes;
     // The fd, for a SEND_ZC that reap may send again as a SEND.
     if (held) held->op = (uint32_t)op->fd;
+    if (op->opcode == RATEV_SEND_ZC) {
+        lock_table();
+        held->result = (int32_t)*closes_of(op->fd);
+        unlock_table();
+    }
     uint32_t len = held ? (uint32_t)held->len : 0, target = (uint32_t)op->addr;
     switch (OPCODES[op->opcode].data) {
     case NO_DATA:
@@ -353,7 +365,10 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
     // A target that holds data is known to the kernel by its tagged user.
     case KEY:
         sqe->addr = op->addr;
-        if (target < shared->held_cap && shared->held[target].bytes && shared->held[target].user == op->addr) sqe->addr |= DATA_TAG;
+        if (target < shared->held_cap && shared->held[target].bytes && shared->held[target].user == op->addr) {
+            sqe->addr |= DATA_TAG;
+            shared->held[target].op = NO_FD;
+        }
         break;
     }
     d->sq_local_tail++;
@@ -409,21 +424,34 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
     return rest < 0 ? rest : first + rest;
 }
 
-// Queues SEND_ZC `held` of `user` again as a plain SEND, making room by submitting if the
-// queue is full. Whether it went: if not, its -ENOMEM is the completion.
-static int resend(struct ratev_driver *d, uint64_t user, struct held *held) {
+// Submits SEND_ZC `held` of `user` again as a plain SEND: 0 if it went, else the op's result.
+// -ECANCELED if its fd was closed, or it was cancelled, while no op of it was in the kernel for
+// that to find: the number may name another file by now. -ENOMEM, its own, if the kernel didn't
+// take it. Submitted under `table_lock`, so no close comes between the check and the kernel's hold
+// on the file.
+static int32_t resend(struct ratev_driver *d, uint64_t user, struct held *held) {
+    if (held->op == NO_FD) return -RATEV_ECANCELED;
     if (!free_sqes(d)) submit(d, 0, 0, -1);
     struct io_uring_sqe *sqe = next_sqe(d);
-    if (!sqe) return 0;
+    if (!sqe) return -RATEV_ENOMEM;
     sqe->opcode = IORING_OP_SEND;
     sqe->rw_flags = MSG_NOSIGNAL;
     sqe->fd = (int32_t)held->op;
     sqe->addr = (uint64_t)(uintptr_t)held->bytes;
     sqe->len = (uint32_t)held->len;
     sqe->user_data = user | DATA_TAG;
-    d->sq_local_tail++;
-    held->flags |= RATEV_MSG_COPIED;
-    return 1;
+    int32_t result = -RATEV_ECANCELED;
+    lock_table();
+    if (*closes_of((int)held->op) == (uint32_t)held->result) {
+        d->sq_local_tail++;
+        submit(d, 0, 0, -1);
+        // The queue goes in order, so anything left has this SEND last: it is taken back.
+        result = d->sq_local_tail == __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE) ? 0 : -RATEV_ENOMEM;
+        if (result) d->sq_local_tail--;
+        else held->flags |= RATEV_MSG_COPIED;
+    }
+    unlock_table();
+    return result;
 }
 
 int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
@@ -459,7 +487,7 @@ int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
         if (held && (cqe->flags & IORING_CQE_F_MORE)) held->notifs++;
         // A SEND_ZC that couldn't pin its pages (RLIMIT_MEMLOCK) goes again as a SEND from the
         // same bytes, once: its completion is that SEND's, flagged as copied.
-        if (held && held->opcode == RATEV_SEND_ZC && result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED) && resend(d, user, held)) continue;
+        if (held && held->opcode == RATEV_SEND_ZC && result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED) && !(result = resend(d, user, held))) continue;
         if (held && held->opcode == RATEV_SEND_ZC) flags = held->flags & RATEV_MSG_COPIED;
         // A RECVFROM's or RECVMSG's sender and truncation, and a RECVMSG's control messages, from
         // the msghdr the kernel wrote back.

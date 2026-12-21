@@ -89,7 +89,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 
 | Function | State | Why |
 |---|---|---|
-| `error_of` (Linux), `ratev_close`, `ratev_clock_ns`, `open_flags`, `file_op`, `ratev_driver_version` | Eva | Thin calls to libc, or arithmetic. |
+| `error_of` (Linux), `closes_of`, `ratev_close`, `ratev_clock_ns`, `open_flags`, `file_op`, `ratev_driver_version` | Eva | Thin calls to libc, or arithmetic. |
 | `error_of` (the BSDs' table) | none | Not the Linux build. |
 
 ### The backends

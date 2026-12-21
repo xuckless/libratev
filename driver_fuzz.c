@@ -12,7 +12,8 @@
 // a completion names only an op in flight, never the driver's own; take frees only a
 // reaped op with data and never refuses one whose every op has completed; and every op
 // in flight completes once the input ends and the rest are cancelled; a wait_min with a
-// max_ns ends by it; push refuses the
+// max_ns ends by it; a socket nobody sends to gets nothing and wakes no READABLE, whatever ops
+// its number's last socket had (renew); push refuses the
 // driver's own fds, and CLOSE pushed on it and ratev_close refuse a second driver's too,
 // whose notify still wakes it at the end.
 
@@ -50,6 +51,9 @@ static const struct {
 #define NUSERS (sizeof USERS / sizeof *USERS)
 // The user of the fuzzer's own cancels at the end of an input.
 #define CANCEL_USER (5ull << 32 | 77)
+// The users of the READABLEs on the mute socket, and of the SEND_ZC on its predecessor (renew).
+#define MUTE_USER (5ull << 32 | 78)
+#define ZC_USER (5ull << 32 | 79)
 
 static const uint64_t LENS[] = {0, 1, 7, 16, 4096, 65536, RATEV_MAX_DATA, RATEV_MAX_DATA + 1, UINT64_MAX};
 
@@ -184,7 +188,10 @@ static uint64_t next(struct input *in, size_t bytes) {
     return v;
 }
 
-static int cancels_in_flight;
+static int cancels_in_flight, mutes_in_flight, zc_in_flight;
+// A UDP socket connected to itself, that nobody sends to: its READABLEs end only by a cancel. And
+// a dup of the last socket on its number, which has bytes to read.
+static int mute = -1, old_mute = -1;
 
 // Reaps everything ready, checking each completion against the model, and frees the data
 // of each reaped op with data when `take_all`.
@@ -197,6 +204,16 @@ static int reap(int64_t d, size_t cap, int take_all) {
         if (done[i].user == CANCEL_USER) {
             EXPECT(cancels_in_flight > 0);
             cancels_in_flight--;
+            continue;
+        }
+        if (done[i].user == MUTE_USER) {
+            EXPECT(mutes_in_flight > 0 && done[i].result == -RATEV_ECANCELED);
+            mutes_in_flight--;
+            continue;
+        }
+        if (done[i].user == ZC_USER) {
+            EXPECT(zc_in_flight > 0);
+            zc_in_flight--;
             continue;
         }
         int u = user_index(done[i].user);
@@ -215,6 +232,12 @@ static int reap(int64_t d, size_t cap, int take_all) {
     return got;
 }
 
+// Pushes a cancel of `user`, if there is room for it.
+static void push_cancel(int64_t d, uint64_t user) {
+    struct ratev_op cancel = {.user = CANCEL_USER, .opcode = RATEV_CANCEL, .addr = user};
+    if (ratev_driver_push(d, &cancel, NULL, 0) == 0) cancels_in_flight++;
+}
+
 // Unblocks what the fds can, cancels the rest, and waits until every op has completed.
 static void drain(int64_t d, const int *fds) {
     for (int i = 1; i < 4; i++) t_write(fds[i], "x", 1);
@@ -222,13 +245,11 @@ static void drain(int64_t d, const int *fds) {
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (int round = 0;; round++) {
-        int left = cancels_in_flight;
+        int left = cancels_in_flight + mutes_in_flight + zc_in_flight;
+        for (int k = 0; k < mutes_in_flight && round % 4 == 0; k++) push_cancel(d, MUTE_USER);
         for (size_t u = 0; u < NUSERS; u++) {
             left += model[u].in_flight;
-            for (int k = 0; k < model[u].in_flight && round % 4 == 0; k++) {
-                struct ratev_op cancel = {.user = CANCEL_USER, .opcode = RATEV_CANCEL, .addr = USERS[u].user};
-                if (ratev_driver_push(d, &cancel, NULL, 0) == 0) cancels_in_flight++;
-            }
+            for (int k = 0; k < model[u].in_flight && round % 4 == 0; k++) push_cancel(d, USERS[u].user);
         }
         // A cancel by user finds a held op's other ops only once take has freed it, and
         // the model can't tell which op of a user completed first: so try every one.
@@ -252,6 +273,40 @@ static void drain(int64_t d, const int *fds) {
     }
 }
 
+// Gives the mute socket's number to a new one, once every op has completed: `how` says whether a
+// SEND_ZC on the old one is still to be reaped (bit 0), and whether ratev_close or a CLOSE closes it
+// (bit 1). A dup keeps the old one, now readable, and a READABLE waits on the new one.
+static void renew(int64_t d, const int *fds, unsigned how) {
+    drain(d, fds);
+    struct ratev_op zc = {.user = ZC_USER, .opcode = RATEV_SEND_ZC, .fd = mute};
+    // Not while the last one's bytes are held: the OS may still send from them.
+    if (how & 1 && ratev_driver_take(d, ZC_USER, NULL, 0) != -RATEV_EBUSY) {
+        EXPECT(ratev_driver_push(d, &zc, big, 64) == 0);
+        zc_in_flight++;
+        ratev_driver_wait(d, 0);
+    }
+    if (old_mute >= 0) t_close(old_mute);
+    old_mute = t_dup(mute);
+    struct ratev_op close = {.user = CANCEL_USER, .opcode = RATEV_CLOSE, .fd = mute};
+    if (how & 2) {
+        while (ratev_driver_push(d, &close, NULL, 0) == -RATEV_EBUSY) ratev_driver_wait(d, 0);
+        cancels_in_flight++;
+        ratev_driver_wait(d, 0);
+    } else {
+        EXPECT(ratev_close(mute) == 0);
+    }
+    int fresh = t_udp_self();
+    // Unless another thread's fd took the number meanwhile.
+    mute = t_open(mute) ? fresh : t_renumber(fresh, mute);
+    struct ratev_op readable = {.user = MUTE_USER, .opcode = RATEV_READABLE, .fd = mute};
+    while (ratev_driver_push(d, &readable, NULL, 0) == -RATEV_EBUSY) ratev_driver_wait(d, 0);
+    mutes_in_flight++;
+    ratev_driver_wait(d, 0);
+    t_write(old_mute, "x", 1);
+    ratev_driver_wait(d, 0);
+    reap(d, 16, 1);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     static pthread_t thread;
     if (!thread) {
@@ -272,7 +327,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     static char open_before[T_FD_END / T_FD_STEP];
     for (int fd = 0; fd < T_FD_END; fd += T_FD_STEP) open_before[fd / T_FD_STEP] = t_open(fd);
 #endif
-    cancels_in_flight = 0;
+    cancels_in_flight = mutes_in_flight = zc_in_flight = 0;
 
     // fds: pipe read, pipe write, socket pair ends, /dev/null, all non-blocking; then bad
     // numbers; then the driver's own, which push must refuse for any op; then the other
@@ -284,6 +339,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     for (int i = 0; i < 5; i++) EXPECT(t_nonblock(fds[i]) == 0);
     fds[12] = t_udp_self();
     EXPECT(fds[12] >= 0);
+    mute = t_udp_self();
+    EXPECT(mute >= 0);
+    // Half the inputs can't pin a SEND_ZC's pages.
+    int limited = next(&in, 1) % 2 && t_memlock_zero(1);
     EXPECT(ratev_local_addr(fds[12], &ADDRS[UDP_SELF].addr, sizeof ADDRS[UDP_SELF].addr) == 0);
     int64_t d = open_driver((uint32_t)next(&in, 1) % 64 + 1, fds, 8);
     __atomic_store_n(&current, d, __ATOMIC_RELAXED);
@@ -294,7 +353,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     EXPECT(ratev_buf_alloc(other, 16, &foreign, &foreign_ptr) == 0);
 
     while (in.left) {
-        switch (next(&in, 1) % 12) {
+        switch (next(&in, 1) % 13) {
         case 0:
         case 1: { // push
             uint32_t opcode = (uint32_t)next(&in, 1) % (RATEV_OPCODES + 1);
@@ -517,6 +576,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             break;
         }
+        case 12:
+            renew(d, fds, (unsigned)next(&in, 1));
+            break;
         case 11: { // take_buf: lends an op's bytes back, or out under a new id
             int u = (int)(next(&in, 1) % NUSERS);
             uint64_t id;
@@ -572,7 +634,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             // The driver's lent buffers went with it: their ids are dead.
             dead = bufs[0].id ? bufs[0].id : dead;
             memset(bufs, 0, sizeof bufs);
-            cancels_in_flight = 0;
+            cancels_in_flight = mutes_in_flight = zc_in_flight = 0;
             d = open_driver((uint32_t)next(&in, 1) % 64 + 1, fds, 8);
             EXPECT(d != stale);
             __atomic_store_n(&current, d, __ATOMIC_RELAXED);
@@ -589,6 +651,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     EXPECT(ratev_driver_close(other) == 0);
     for (int i = 0; i < 5; i++) t_close(fds[i]);
     t_close(fds[12]);
+    char byte;
+    EXPECT(t_read(mute, &byte, 1) == -1);
+    t_close(mute);
+    if (old_mute >= 0) t_close(old_mute);
+    mute = old_mute = -1;
+    if (limited) t_memlock_zero(0);
 #ifndef _WIN32
     for (int fd = 0; fd < T_FD_END; fd += T_FD_STEP) {
         if (!open_before[fd / T_FD_STEP] && t_open(fd)) t_close(fd);

@@ -49,8 +49,17 @@ int error_of(int e) {
 }
 #endif
 
+// By fd modulo the table: past Linux's default nr_open two numbers share a count, which only
+// refuses a resend too many.
+#define CLOSE_COUNTS (1u << 20)
+uint32_t *closes_of(int fd) {
+    static uint32_t closes[CLOSE_COUNTS];
+    return &closes[(uint32_t)fd % CLOSE_COUNTS];
+}
+
 int ratev_close(int32_t fd) {
     lock_table();
+    ++*closes_of(fd);
     // Under the lock, so no driver opens or closes the number between check and close.
     int result = any_driver_fd(fd) ? -RATEV_EBADF : close(fd) < 0 ? error_of(errno) : 0;
     unlock_table();

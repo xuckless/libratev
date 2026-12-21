@@ -1391,6 +1391,74 @@ static void send_zc(int64_t d) {
     for (int k = 0; k < 3; k++) CHECK("send_zc's sockets", ratev_close(fds[k]), 0);
 }
 
+// A SEND_ZC that couldn't pin its pages (RLIMIT_MEMLOCK at 0) and is cut off before it is reaped:
+// [uring] its failure waits to be reaped, where no cancel finds it, and it must not be sent again.
+// Its number names another socket by then, which gets none of its bytes; and on a full socket it
+// would wait past its CANCEL, or a drain, for good. Elsewhere it is a SEND, done at the wait or, on
+// the full socket, cancelled.
+static void send_zc_cut(int64_t d) {
+    enum cut { CLOSED, RATEV_CLOSED, CANCELLED, DRAINED };
+    static const struct {
+        const char *name;
+        enum cut cut;
+        int full; // the socket has no room
+    } rows[] = {
+        {"send_zc, then CLOSE", CLOSED, 0},
+        {"send_zc, then ratev_close", RATEV_CLOSED, 0},
+        {"send_zc, then CANCEL", CANCELLED, 1},
+        {"send_zc, then drain", DRAINED, 1},
+    };
+    static uint8_t bytes[4096];
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        struct ratev_addr at;
+        int listener = ratev_tcp_listen(0x7f000001, 0, 4), client = ratev_tcp_socket(), fresh[2];
+        CHECK(name, ratev_local_addr(listener, &at, sizeof at), 0);
+        struct call connect = {.op = {.opcode = RATEV_CONNECT, .fd = client}, .in = &at, .in_len = sizeof at};
+        int32_t result, taken;
+        run(d, &connect, 1, &result, &taken);
+        int server = accepted(d, listener);
+        if (rows[i].full) t_fill(client);
+        int limited = t_memlock_zero(1);
+        struct ratev_op send = {.user = 1, .opcode = RATEV_SEND_ZC, .fd = client};
+        struct ratev_op cut = {.user = 2, .opcode = rows[i].cut == CLOSED ? RATEV_CLOSE : RATEV_CANCEL, .fd = client, .addr = 1};
+        int32_t results[3] = {0, NOT_YET, NOT_YET};
+        CHECK(name, ratev_driver_push(d, &send, bytes, sizeof bytes), 0);
+        ratev_driver_wait(d, 0);
+        if (rows[i].cut == CLOSED || rows[i].cut == CANCELLED) CHECK(name, ratev_driver_push(d, &cut, NULL, 0), 0);
+        else results[2] = 0;
+        if (rows[i].cut == RATEV_CLOSED) CHECK(name, ratev_close(client), 0);
+        ratev_driver_wait(d, 0);
+        int gone = rows[i].cut == CLOSED || rows[i].cut == RATEV_CLOSED;
+        if (gone) {
+            CHECK(name, t_socketpair(fresh), 0);
+            fresh[0] = t_renumber(fresh[0], client);
+        }
+        if (rows[i].cut == DRAINED) CHECK(name, ratev_driver_drain(d, 2000), 0);
+        else until(d, results, 2, 0, NULL, 0);
+#ifdef __linux__
+        int32_t sent = on_uring() && limited ? -RATEV_ECANCELED : (int32_t)sizeof bytes;
+#else
+        int32_t sent = sizeof bytes;
+#endif
+        if (rows[i].cut != DRAINED) CHECK(name, results[1], rows[i].full ? -RATEV_ECANCELED : sent);
+        // Pinned after all, its notification frees it.
+        CHECK(name, ratev_driver_drain(d, 2000), 0);
+        if (limited) t_memlock_zero(0);
+        if (gone) {
+            char got;
+            CHECK(name, t_nonblock(fresh[1]), 0);
+            CHECK(name, t_read(fresh[1], &got, 1), -1);
+            t_close(fresh[0]);
+            t_close(fresh[1]);
+        } else {
+            CHECK(name, ratev_close(client), 0);
+        }
+        CHECK(name, ratev_close(server), 0);
+        CHECK(name, ratev_close(listener), 0);
+    }
+}
+
 // drain and close (CONTRACT.md §11), each row on a driver of its own, closed after: with ops
 // of every kind pending, a read of the empty pipe copied and lent, a write reaped and not taken
 // and a one-second TIMEOUT, it cancels and takes them all (0), the lent buffer is the caller's

@@ -130,6 +130,11 @@ void from_sockaddr(const void *addr, int32_t len, struct ratev_addr *ratev);
 int32_t file_op(uint32_t opcode, int fd, uint8_t *bytes, uint64_t flags, uint64_t offset);
 int open_flags(uint64_t flags);
 
+// How often the library closed fd, by ratev_close or any driver's CLOSE: under `table_lock`,
+// counted before the close, so an unchanged count there means the number names the same file still
+// (unless the caller closed it another way). posix.c.
+uint32_t *closes_of(int fd);
+
 // Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
 // RATEV_MAX_DATA. take keeps up to SPARE_BYTES of them per driver, and up to SPARES of each
 // class, for push to reuse, which saves a malloc and a free per op. Only ops already reaped
@@ -154,7 +159,8 @@ struct held {
     uint32_t msg;   // the bytes begin with a head of this many bytes: struct head (SENDTO, RECVFROM),
                     // struct mhead (SENDMSG, RECVMSG), or 0
     enum hold phase; // axiom: take frees only once the OS is done (FREED)
-    int32_t result; // the op's result, once reaped: an output op's count of arrived bytes
+    int32_t result; // the op's result, once reaped: an output op's count of arrived bytes. [uring]
+                    // until then a SEND_ZC's closes_of its fd (`op`) at push, for a resend
     uint32_t op;    // the backend's own name for the op holding the bytes, if it needs one
     uint32_t lent;  // the bytes are lent buffer `lent - 1` (push_buf), or 0: the driver's own
     uint32_t class; // the driver's own: their pool class

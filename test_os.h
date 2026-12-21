@@ -97,6 +97,15 @@ static inline void t_close(int fd) {
     if (closesocket((SOCKET)fd) != 0) CloseHandle(t_handle(fd));
 }
 
+// Fills a socket's send buffer, so a send on it waits; the socket ends blocking.
+static inline void t_fill(int fd) {
+    static char junk[65536];
+    u_long on = 1, off = 0;
+    ioctlsocket((SOCKET)fd, FIONBIO, &on);
+    while (send((SOCKET)fd, junk, sizeof junk, 0) > 0) {}
+    ioctlsocket((SOCKET)fd, FIONBIO, &off);
+}
+
 // Windows picks handle values itself: the fd keeps its own.
 static inline int t_renumber(int fd, int want) {
     (void)want;
@@ -189,6 +198,11 @@ static inline int t_dup(int fd) {
 
 static inline void t_close(int fd) {
     close(fd);
+}
+
+static inline void t_fill(int fd) {
+    static char junk[65536];
+    while (send(fd, junk, sizeof junk, MSG_DONTWAIT) > 0) {}
 }
 
 // Moves fd to the number `want` and gives the fd's number: `want`, or -1.
