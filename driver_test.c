@@ -520,6 +520,13 @@ static void close_cuts_off(int64_t d) {
 
 // A CLOSE cuts off the ops of its fd number, not those of a dup of it: they go on, to their own bytes or
 // to a CANCEL (CONTRACT.md §10).
+// But on Windows, closesocket itself cancels what is pending on the socket under any handle, all but the
+// polls, which AFD has (CONTRACT.md §10): those rows end there with the close.
+#ifdef _WIN32
+#define OS_CUTS(opcode) ((opcode) == RATEV_RECV)
+#else
+#define OS_CUTS(opcode) 0
+#endif
 static void close_spares_dup(int64_t d) {
     static const struct {
         const char *name;
@@ -542,15 +549,21 @@ static void close_spares_dup(int64_t d) {
         kept.user = 1, kept.fd = dup;
         cut.user = 2, cut.fd = pair[0];
         struct ratev_op close = {.user = 3, .opcode = RATEV_CLOSE, .fd = pair[0]}, cancel = {.user = 4, .opcode = RATEV_CANCEL, .addr = 1};
-        int32_t results[5] = {0, 0, NOT_YET, NOT_YET, 0};
+        int os_cuts = OS_CUTS(rows[i].op.opcode);
+        int32_t results[5] = {0, os_cuts ? NOT_YET : 0, NOT_YET, NOT_YET, 0};
         CHECK(rows[i].name, ratev_driver_push(d, &kept, NULL, 0), 0);
         CHECK(rows[i].name, ratev_driver_push(d, &cut, NULL, 0), 0);
         ratev_driver_wait(d, 0);
         CHECK(rows[i].name, ratev_driver_push(d, &close, NULL, 0), 0);
         until(d, results, 3, 0, NULL, 0);
-        CHECK(rows[i].name, results[1], 0); // not completed: `until` would have stored it
+        CHECK(rows[i].name, results[1], os_cuts ? -RATEV_ECANCELED : 0); // 0: not completed: `until` would have stored it
         CHECK(rows[i].name, results[2], -RATEV_ECANCELED);
         CHECK(rows[i].name, results[3], 0);
+        if (os_cuts) {
+            t_close(dup);
+            t_close(pair[1]);
+            continue;
+        }
         ratev_driver_wait_min(d, 1, 0, 20000000);
         if (rows[i].cancelled) CHECK(rows[i].name, ratev_driver_push(d, &cancel, NULL, 0), 0);
         else CHECK(rows[i].name, t_write(pair[1], "h", 1), 1);
