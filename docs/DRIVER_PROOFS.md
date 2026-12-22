@@ -99,7 +99,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 
 | File | Functions | State | Why |
 |---|---|---|---|
-| `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_uring_features` | none; the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first. Its hooks' contracts in `common.c` are trusted. |
+| `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_uring_features` | explored to a bound, not proved ([The simulated kernel](#the-simulated-kernel)); the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first; `proof/sim` has one, for running, not proving. Its hooks' contracts in `common.c` are trusted. |
 | `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait_min`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
 | `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `receive`, `read_stream`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
 | `iocp.c` | every function | none; the router's protocol GenMC's model (`routing.c`) | Windows. |
@@ -744,7 +744,120 @@ In the order it will be done:
    ghost owner per block, written by the few functions that move one, so each goal reads one owner, not every pair.
 
 Not planned for WP: `uring.c`, `epoll.c`, `kqueue.c` and `iocp.c` talk to the kernel through structs that would need
-modelling first, and the concurrent parts are a model checker's (GenMC, [below](#concurrency-the-lock-free-code-under-genmc)), not WP's.
+modelling first (`uring.c` is explored instead, [below](#the-simulated-kernel)), and the concurrent parts are a model checker's (GenMC, [below](#concurrency-the-lock-free-code-under-genmc)), not WP's.
+
+## The simulated kernel
+
+`make sim` runs the real `uring.c`, `common.c` and `posix.c` over an io_uring written for it (`proof/sim`), and goes
+through **every** sequence of a scenario's calls and of the kernel's choices, up to the scenario's bounds. After each step it
+checks what [CONTRACT.md](CONTRACT.md) promises. It is an exhaustive check to a bound, **not a proof**: a bug that
+needs one more op, or something the simulated kernel never does, is out of its sight.
+
+```sh
+make sim                                   # every scenario, then every mutant: about 3 minutes on 4 cores
+make sim-names                             # every scenario, checking the state names too: about 11 minutes on 6 cores
+make sim-real                              # the kernel's table against this machine's kernel
+build/sim/sim zc_close -r '1 0 1.0.1 5'    # replay a trace that a failure printed
+```
+
+### How it works
+
+- **The driver is unchanged.** `sim.c` includes its three files with the system calls, `malloc` and the mutex as macros
+  of `kernel.h`'s. The simulated kernel has the rings, a file table where a closed number may name another file, and
+  the memory the driver allocates.
+- **The kernel's behaviour is a table**, `outcomes.h`: how each opcode may end and in which state of the request, what a
+  cancel may find, what an enter may refuse, each row with its source. The explorer takes every row that fits, at
+  every point: a completion before or after any call and in any order, short counts, errors, a cancel that comes too
+  late, a request that a worker already runs, a SEND_ZC's notification before or after its result, an enter that takes part of
+  the queue or none, a signal, a full CQ, a refused MSG_RING. There are no peers and no socket buffers: a
+  peer may be anything, so a receive may give any count at any time, which allows more than two
+  finite sockets would, in fewer states.
+- **The table is checked against Linux.** `make sim-real` (`real.c`) runs random requests, with cancels, closes and
+  peers that hang up, and fails on a completion no row allows. Over 100,000 rounds there was none. While it was written it showed eight behaviours that the table lacked or had wrong, and
+  one was a bug (below). On Linux 7.3.9 it has seen every row but four: a SEND's -ENOMEM, a SEND_ZC's -ENOMEM with no
+  notification, a notification before its result, and a TIMEOUT cancelled as it fires. Those rest on their source. It isn't
+  in CI, whose kernels are older.
+- **Depth first, over states.** A step is one call or one completion. From a saved state it runs again once for each list of
+  choices, so a state is reached once, not once per path. States are known by a 64-bit hash of what the driver, the
+  kernel and the caller can still tell apart (`canon`): at 5 million states two different ones share a hash with a chance
+  of about 1 in 1.5 million. `make sim-names` checks that states with one name have the same successors.
+- **What is left out as equal.** The kernel completes requests only right before a call that looks (a wait, a reap, a
+  close, a notify): a push or a take in between doesn't look at the CQ, so the other orders give the same states.
+- A failure is searched for again, one step deeper at a time, and printed as a shortest trace to replay.
+
+### What it checks
+
+Between any two calls, and inside them where the kernel sees it: no SQE nobody pushed, none twice, each with the bytes, length and offset
+pushed; no op on another file than the one its fd named at push; no memory freed, lent or given to another op while the
+kernel has it; `take` gives -EBUSY until then and the arrived bytes, and no others, after; each op completes once, under its
+user, with the kernel's result as the contract translates it, and -ECANCELED only if something cut it; a CANCEL reaches its target and no
+other op; no op waits on after its CANCEL ran, or after a CLOSE of its fd; every notify ends the next wait that may block; a wait never holds
+what is ready past its bounds; an fd that came with a message is closed, and none of the caller's; no SIGPIPE; drain
+ends whenever the ops left can be cancelled, and leaves nothing; close frees every buffer but those the kernel has and the lent ones.
+
+### Bounds
+
+Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, refusals and signals of the kernel's;
+*reuse* is another file taking a closed number. Waits and reaps have no bound: a sequence of them ends when it makes no new state.
+
+| Scenario | Calls | Pushes | Notifies | Faults | Reuse | CQ | States | Steps | Depth |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `zc` | SEND_ZC, CANCEL, `ratev_close`, close | 3 | 0 | 1 | 1 | 4 | 1,606,783 | 41,224,421 | 25 |
+| `zc_refused` | the same | 2 | 0 | 3 | 1 | 4 | 259,791 | 6,135,268 | 22 |
+| `zc_close` | SEND_ZC, CLOSE, close | 3 | 0 | 1 | 1 | 4 | 4,681,430 | 133,661,757 | 26 |
+| `zc_close_refused` | SEND_ZC, CLOSE | 2 | 0 | 3 | 1 | 4 | 196,393 | 3,494,673 | 22 |
+| `zc_drain` | SEND_ZC, RECV, drain | 2 | 0 | 1 | 0 | 4 | 2,227 | 2,847,885 | 16 |
+| `wake` | NOP, notify, polls; the indices wrap past 2^32 | 2 | 3 | 1 | 0 | 4 | 7,919 | 495,614 | 20 |
+| `wake_eventfd` | the same with `RATEV_URING_OFF=msg_ring`, close | 2 | 3 | 1 | 0 | 4 | 5,693 | 537,619 | 21 |
+| `timed`, `timed_old` | NOP, RECV, `wait_min`'s bounds; the second with no `min_wait_usec` | 2 | 1 | 1 | 0 | 4 | 7,524 each | 355,769 | 12 |
+| `overflow` | NOP, SEND_ZC, reaps of one; the indices wrap | 3 | 1 | 1 | 0 | 2 | 2,803,126 | 72,119,566 | 29 |
+| `streams` | READ, WRITE, RECV, SEND, CONNECT, READABLE, SHUTDOWN, CANCEL, close; short counts | 2 | 0 | 1 | 0 | 4 | 10,622 | 124,480 | 11 |
+| `cuts` | RECV, a Unix CONNECT, READABLE, CLOSE, CANCEL, two files | 3 | 0 | 0 | 1 | 4 | 3,181,334 | 71,930,757 | 24 |
+| `datagrams` | SENDTO, RECVFROM, RECV_DGRAM, SENDMSG, RECVMSG, CANCEL; short counts | 2 | 0 | 1 | 0 | 4 | 23,117 | 231,431 | 13 |
+| `unix` | CONNECT, SENDTO, SENDMSG to Unix addresses, RECVFROM, CANCEL, drain | 2 | 0 | 0 | 0 | 4 | 1,173 | 646,556 | 12 |
+| `recvmsg` | RECVMSG with fds sent along | 2 | 0 | 1 | 1 | 4 | 19,534 | 221,234 | 14 |
+| `files` | OPENAT, FSYNC, STATX, FTRUNCATE, ACCEPT, CLOSE, CANCEL | 2 | 0 | 1 | 0 | 4 | 26,091 | 339,447 | 16 |
+| `lent` | SEND_ZC, RECV, SEND, plain and lent, at two offsets, CANCEL, close | 2 | 0 | 1 | 0 | 4 | 292,274 | 7,001,400 | 26 |
+| `twins` | RECV, TIMEOUT, ops sharing a user, CANCELs of the driver's users | 3 | 1 | 0 | 0 | 4 | 280,028 | 5,488,930 | 22 |
+| `drains` | RECV, SEND, TIMEOUT, CONNECT, READABLE, drain | 2 | 0 | 1 | 0 | 4 | 2,360 | 4,083,025 | 11 |
+
+13.4 million states and 351 million steps in all. A CLOSE may also name an fd with no file. The kernel's CQ is twice its SQ; it is smaller here (4 and 2), so that it overflows sooner.
+
+### What it found
+
+- **An op to a Unix socket with no room was never cut off.** A CONNECT to a full backlog, or a SENDTO or SENDMSG to a
+  full datagram socket, outlived the CANCEL or the CLOSE pushed right after it, and a drain never ended. `sim-real` met it (a cancel gave -ENOENT and the
+  request stayed), and it reproduced through the driver every time. Fixed in `uring.c`; [ISSUES.md](ISSUES.md), kernel 2;
+  driver_test's `cut_full_peer`.
+- **The notify eventfd's READ wrote into the driver's struct**, which close frees while the kernel still has the request. By the
+  kernel's source no write can come that late, so it is a hole in the rule and not a seen failure; it writes to
+  static memory now.
+
+### Mutants
+
+Each of the 65 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
+undo the fixes made to `uring.c` in 28cf55a, 421b9ce, f186468, 012f10f and 65f1623, all found by hand or by the fuzzer before the simulator existed: a SEND_ZC sent again
+to a reused number ("SEND #0, pushed on file 0, reaches file 1", 5 steps), escaping its CANCEL (4 steps) or a drain ("drain waits for good", 2 steps),
+a lone notify lost over a poll and a reap (3 steps). Three undo the fixes above, and 47 are seeded.
+
+### Adding an op
+
+`sim` refuses to run while an opcode of `ratev.h` is in no scenario. A new one is a row of `KOPS` and its results in `OUTCOMES`
+(`outcomes.h`), a function in `kernel.h`'s `EFFECTS` if it moves bytes or files, its bit in a scenario's `ops`, and a row of `ASKS` in `real.c`.
+
+### What the model leaves out
+
+- **Everything past the bounds**: four or more ops, two drivers, several reused numbers, queues longer than four.
+- **Memory orders and threads.** The steps are sequential. Another thread notifies, or closes and reopens the fd of a
+  SEND_ZC being sent again, only where the owner is in a system call; the ring's atomics are GenMC's, below.
+- **Out of memory and out of fds** in the driver itself, open's fallbacks, fork, `ratev_buf_return` from another thread, and the socket
+  helpers: driver_test's, Eva's and the proofs'.
+- **Requests the kernel drops**: a CQE lost when the kernel has no memory for an overflowed one (-EBADR).
+- **Links but CLOSE's**, SQPOLL, IOPOLL and every feature `uring.c` doesn't use.
+- **Which errors.** One error stands for every other the driver treats alike.
+- **Mistakes of the caller's**: closing an fd that a queued op names, and an op pushed after a CLOSE on its number.
+- **Time.** A bound may pass at any moment, so how long a wait takes isn't checked, only that it may end.
+- **epoll.c**, which this simulator doesn't run.
 
 ## Concurrency: the lock-free code under GenMC
 

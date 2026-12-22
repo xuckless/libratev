@@ -1,0 +1,76 @@
+# Bugs put into the driver, each of which the simulator must find by itself (check.sh): name, the
+# scenario, then the text it replaces and the new text, in pairs, tab-separated, \n a newline. Each
+# old text is in one place of uring.c, common.c and posix.c.
+# Fixed bugs, undone: ba3f3f7..661b43b's in uring.c, by the commit that fixed each.
+28cf55a_reused_fd	zc	if (*closes_of((int)held->op) == (uint32_t)held->result) {	if (1) {
+28cf55a_reused_fd_close	zc_close	if (*closes_of((int)held->op) == (uint32_t)held->result) {	if (1) {
+28cf55a_escapes_cancel	zc	            shared->held[target].op = NO_FD;\n	
+28cf55a_escapes_drain	zc_drain	            shared->held[target].op = NO_FD;\n	
+28cf55a_resend_unlocked	zc	    lock_table();\n    if (*closes_of((int)held->op)	    if (*closes_of((int)held->op)	        else held->flags |= RATEV_MSG_COPIED;\n    }\n    unlock_table();	        else held->flags |= RATEV_MSG_COPIED;\n    }
+28cf55a_resend_queued	zc	        submit(d, 0, 0, -1);\n        // The queue goes in order, so	        // The queue goes in order, so	result = d->sq_local_tail == __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE) ? 0 : -RATEV_ENOMEM;	result = 0;
+f186468_lone_notify	wake	            int owed = (int32_t)(head - d->waited) >= 0;	            int owed = 0;	    if (min_complete && max_ns) {	    if (1) {
+f186468_lone_notify_eventfd	wake_eventfd	            int owed = (int32_t)(head - d->waited) >= 0;	            int owed = 0;	    if (min_complete && max_ns) {	    if (1) {
+f186468_two_notifies	wake	    if (min_complete && max_ns) {	    if (1) {
+421b9ce_kept_users	twins	sqe->addr = op->addr == NOTIFY_USER || TAGGED(op->addr) ? CUT_USER : op->addr;	sqe->addr = op->addr;
+421b9ce_statx_cwd	files	        if (op->fd < 0) sqe->fd = -1;\n	
+421b9ce_eintr	cuts	cqe->res == -RATEV_EINTR ? -RATEV_ECANCELED : cqe->res	cqe->res
+012f10f_passed_fds	datagrams	            if (held->opcode == RATEV_RECVMSG && result >= 0) close_rights((struct mhead *)held->bytes);\n	
+012f10f_not_cloexec	datagrams	{IORING_OP_RECVMSG, MSG_CMSG_CLOEXEC, 0, 0}	{IORING_OP_RECVMSG, 0, 0, 0}
+65f1623_sigpipe	streams	(op->opcode == RATEV_WRITE ? write_flags : 0)	0
+# Found by the simulator.
+notify_read_in_driver	wake_eventfd	    int notify_armed;\n	    int notify_armed;\n    uint64_t count;\n	(uint64_t)(uintptr_t)&notify_count	(uint64_t)(uintptr_t)&d->count
+unix_connect_retried	cuts	        sqe->flags = flags_to(held->bytes);\n	
+unix_send_retried	unix	        if (m->hdr.msg_name) sqe->flags = flags_to(head->addr);\n	
+# Seeded: SEND_ZC.
+zc_close_uncounted	zc_close	        ++*closes_of(op->fd);\n        unlock_table();	        unlock_table();
+zc_ratev_close_uncounted	zc	    ++*closes_of(fd);\n	
+zc_not_sent_again	zc	&& !(result = resend(d, user, held))) continue;	&& 0) continue;
+zc_sent_again_twice	zc_refused	&& result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED) &&	&& result == -RATEV_ENOMEM &&
+zc_left_in_queue	zc_refused	        if (result) d->sq_local_tail--;\n        else held	        if (!result) held
+zc_not_copied	zc	        else held->flags |= RATEV_MSG_COPIED;	        else held->flags |= 0;
+zc_freed_early	zc	        if (held && held->notifs > 0) held->phase = NOTIFYING;\n	
+zc_never_freed	zc	--zc->notifs == 0 && zc->phase == NOTIFYING	--zc->notifs == 0 && zc->phase == IN_OS
+zc_notified_first	zc	        if (held && held->notifs > 0) held->phase = NOTIFYING;	        if (held && held->notifs) held->phase = NOTIFYING;	            if (zc && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;	            if (zc && zc->notifs && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;
+zc_lent_freed_early	lent	        if (held && held->notifs > 0) held->phase = NOTIFYING;\n	
+zc_leaks_from_close	zc	        if (h->bytes && h->phase == FREED) {	        if (h->bytes) {
+# Seeded: wakes and waits.
+wake_owed_lost	wake	            else owed |= __atomic_exchange_n(&d->wake, WAKE_NONE, __ATOMIC_ACQ_REL) == WAKE_OWED;	            else owed = __atomic_exchange_n(&d->wake, WAKE_NONE, __ATOMIC_ACQ_REL) == WAKE_OWED;
+wake_refused_lost	wake	        d->features &= ~(1u << MSG_RING);	        return 0;
+wake_never_none	wake	            else owed |= __atomic_exchange_n(&d->wake, WAKE_NONE, __ATOMIC_ACQ_REL) == WAKE_OWED;	            else owed |= __atomic_load_n(&d->wake, __ATOMIC_ACQUIRE) == WAKE_OWED;
+eventfd_not_rearmed	wake_eventfd	            if (cqe->res) d->notify_armed = 0;	            if (cqe->res) owed |= 0;
+eventfd_armed_twice	wake_eventfd	        d->notify_armed = 1;\n	
+rewake_dropped_by_error	wake	    if (rest < 0) return rest;\n	    if (rest < 0) return d->rewake = 0, rest;\n
+wait_etime	timed	    return n == -ETIME ? 0 : n;	    return n;
+wait_unbounded	timed	    int ext = min_complete && (arg.min_wait_usec || arg.ts);	    int ext = min_complete && arg.min_wait_usec;
+wait_max_after_min	timed	    if (max_ns >= 0 && min_usec > (uint64_t)max_ns / 1000) min_usec = (uint32_t)(max_ns / 1000);\n	
+wait_old_kernel	timed_old	    if (min_usec && !d->min_wait && min_complete > 1) min_complete = 1;\n	
+wait_submits_one_less	wake	    uint32_t pending = d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE);	    uint32_t pending = d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE); pending -= pending > 1;
+# Seeded: completions.
+reap_cut_completes	cuts	        if (cqe->user_data == CUT_USER) continue;\n	
+reap_past_cap	overflow	head != tail && n < cap &&	head != tail &&
+reap_skips_one	streams	    __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);	    __atomic_store_n(d->cq_head, head + (n > 1), __ATOMIC_RELEASE);
+untagged	twins	held ? op->user | DATA_TAG : op->user;	op->user;
+taken_after_twin	twins	        struct held *held = TAGGED(cqe->user_data) ? held_of(&d->shared, user) : NULL;	        struct held *held = held_of(&d->shared, user);
+cancel_untagged	streams	            sqe->addr |= DATA_TAG;\n	
+statx_raw	files	            result = sizeof(struct ratev_stat);\n	
+dgram_uncut	datagrams	            result = (int32_t)held->len;\n	
+dgram_silent	datagrams	            flags = RATEV_MSG_TRUNC;\n            result	            result
+recvmsg_silent	datagrams	            flags = m->hdr.msg_flags & MSG_TRUNC ? RATEV_MSG_TRUNC : 0;	            flags = 0;
+recvfrom_stale_sender	datagrams	            h->addr_len = (int32_t)m->hdr.msg_namelen;	            h->addr_len = 0;
+failed_recvmsg_closes	recvmsg	 && result >= 0) close_rights	) close_rights
+# Seeded: submission.
+close_uncut	cuts	        d->sq_local_tail++;\n        sqe = next_sqe(d);	        memset(sqe, 0, sizeof *sqe);
+close_soft_link	files	IOSQE_IO_HARDLINK	IOSQE_IO_LINK
+close_room	cuts	> (uint32_t)OPCODES[op->opcode].closes ? 0	> 0 ? 0
+send_sigpipe	streams	{IORING_OP_SEND, MSG_NOSIGNAL, 0, 0}	{IORING_OP_SEND, 0, 0, 0}
+accept_waits	files	IORING_ACCEPT_DONTWAIT, 0}	0, 0}
+offset_dropped	streams	OPS[op->opcode].position ? op->offset : 0;	0;
+# Seeded: drain and close.
+drain_uncancelled	drains	push_now(handle, d, &cancel, NULL, 0) : 0;	0 : 0;
+drain_skips_kept	zc_drain	        if (!left && !ticking) return 0;	        if (left <= 1 && !ticking) return 0;
+close_leaks_reaped	zc	        if (h->bytes && h->phase == FREED) {	        if (0) {
+close_leaks_spares	streams	            free_block(d->spare[k * SPARES + j]);	            if (j) free_block(d->spare[k * SPARES + j]);
+# Seeded: 2.7.
+shutdown_halves	streams	sqe->len = (uint32_t)SHUT_NATIVE(op->len);	sqe->len = (uint32_t)op->len;
+push_at_ignored	lent	uint8_t *bytes = lent ? lent->bytes + at : pooled(d, k);	uint8_t *bytes = lent ? lent->bytes : pooled(d, k);
+zc_sent_again_from_start	lent	    sqe->addr = (uint64_t)(uintptr_t)held->bytes;\n    sqe->len = (uint32_t)held->len;	    sqe->addr = (uint64_t)(uintptr_t)(held->lent ? d->shared.lent[held->lent - 1].bytes : held->bytes);\n    sqe->len = (uint32_t)held->len;

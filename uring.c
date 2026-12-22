@@ -340,7 +340,7 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
     struct io_uring_sqe *sqe = next_sqe(d);
     // A CLOSE first cancels every op of this ring on its fd's file, as kqueue and IOCP cut
     // them off (CONTRACT.md §10). Hard-linked, so the close runs after it whatever it finds
-    // (-ENOENT: nothing; -EBADF: no such fd, and the close gives -EBADF too); reap drops its
+    // (0: nothing; -EBADF: no such fd, and the close gives -EBADF too); reap drops its
     // completion. CUT_USER holds no data, so no held slot is touched.
     if (OPCODES[op->opcode].closes) {
         sqe->opcode = IORING_OP_ASYNC_CANCEL;
