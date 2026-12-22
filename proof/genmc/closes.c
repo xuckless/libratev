@@ -3,7 +3,7 @@
 // a driver, which may get the number, and closes it.
 //
 // Checked under RC11: no close, not the mistaken one either, ever hits the fd of a driver that open gave,
-// from then until its own close. (One that open made and gave up, as a close under way named its number,
+// from then until its own close; and open gives one, though a close hit it halfway. (One that open made and gave up, as a close under way named its number,
 // may be hit: a number closed twice may close any file, CONTRACT.md §12.) The file table is the kernel's:
 // seq_cst, the lowest free number first.
 
@@ -14,6 +14,7 @@ static int take_fd(void);
 static void drop_fd(int fd);
 #define FD_OPEN() take_fd()
 #define FD_CLOSE(fd) drop_fd(fd)
+#define FD_IS_OURS(fd) (__atomic_load_n(&files[fd], __ATOMIC_SEQ_CST) == DRIVERS_FD)
 static int model_close(int fd);
 #include <unistd.h>
 #define close(fd) model_close(fd)

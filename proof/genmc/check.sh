@@ -74,6 +74,7 @@ mutant closes closes.h 's/if (!__atomic_load_n(&stopped, __ATOMIC_SEQ_CST)) retu
 mutant closes closes.h 's/if (!__atomic_load_n(&stopped, __ATOMIC_SEQ_CST)) return/if (!__atomic_load_n(\&stopped, __ATOMIC_ACQUIRE)) return/' "a close looks for it with acquire only"
 mutant closes closes.h 's/__atomic_store_n(&stopped, 1, __ATOMIC_SEQ_CST)/__atomic_store_n(\&stopped, 1, __ATOMIC_RELEASE)/' "stop_closes stores with release only"
 mutant closes closes.h 's/any_driver_fd(fd) ? -RATEV_EBADF : close/0 ? -RATEV_EBADF : close/' "ratev_close doesn't ask whose fd it is"
+mutant closes common.c 's/while (!d \&\& \*closes)/while (0)/' "an open that a close hit fails"
 mutant closes common.c 's/^    await_closes(d->fds);//' "a driver's close doesn't wait"
 mutant ring uring.c 's/__atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELEASE)/__atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELAXED)/' "sq_tail store relaxed"
 mutant ring uring.c 's/(d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE))/(d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_RELAXED))/' "sq_head load relaxed"

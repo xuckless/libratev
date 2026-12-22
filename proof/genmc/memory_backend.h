@@ -17,14 +17,20 @@ const int ZC_COPIES = 0;
 #ifndef FD_OPEN
 #define FD_OPEN() 10
 #define FD_CLOSE(fd) ((void)(fd))
+#define FD_IS_OURS(fd) 1
 #endif
 
 struct shared *backend_open(uint32_t entries, int *err) {
     (void)entries;
-    (void)err;
     struct ratev_driver *d = malloc(sizeof *d);
     int fd = FD_OPEN();
     *d = (struct ratev_driver){.shared.fds = {fd, fd}};
+    // As a real one's next call on it would find.
+    if (!FD_IS_OURS(fd)) {
+        *err = -RATEV_EBADF;
+        backend_close(&d->shared);
+        return NULL;
+    }
     return &d->shared;
 }
 

@@ -188,12 +188,12 @@ static inline uint32_t *closes_of(int fd) {
 uint32_t *begin_close(int fd);
 void end_close(uint32_t *closer);
 
-// The other side, under `table_lock`: from stop_closes to let_closes no close begins. One that had begun
-// goes on, however long it lingers, and is_closing(fd) says whether any such named fd, then or since
-// finished; await_closes waits for those of a live driver's fds, which only a caller's mistake
+// The other side, under `table_lock`: from stop_closes to let_closes no close begins. Those that had begun,
+// stop_closes gives how many, go on, however long they linger, and is_closing(fd) says whether any such
+// named fd, then or since finished; await_closes waits for those of a live driver's fds, which only a caller's mistake
 // closes, and which are refused, so it never waits long. forget_closes: a forked child's, which has none
 // of the threads that were closing.
-void stop_closes(void);
+uint32_t stop_closes(void);
 int is_closing(int fd);
 void await_closes(const int fds[2]);
 void let_closes(void);

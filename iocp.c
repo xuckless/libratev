@@ -1062,7 +1062,9 @@ int backend_reap(struct shared *s, struct ratev_done *out, size_t cap) {
 }
 
 // A close holds `table_lock` here, so none is ever under way beside an open.
-void stop_closes(void) {}
+uint32_t stop_closes(void) {
+    return 0;
+}
 int is_closing(int fd) {
     (void)fd;
     return 0;

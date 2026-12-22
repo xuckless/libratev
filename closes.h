@@ -54,7 +54,7 @@ void end_close(uint32_t *closer) {
     __atomic_store_n(closer, 0, __ATOMIC_RELEASE);
 }
 
-void stop_closes(void) {
+uint32_t stop_closes(void) {
     __atomic_store_n(&stopped, 1, __ATOMIC_SEQ_CST);
     ways = 0;
     uint32_t used = __atomic_load_n(&closers_used, __ATOMIC_SEQ_CST);
@@ -62,6 +62,7 @@ void stop_closes(void) {
         uint32_t fd = __atomic_load_n(&closers[k].fd, __ATOMIC_SEQ_CST);
         if (fd) under_way[ways++] = fd;
     }
+    return ways;
 }
 
 int is_closing(int fd) {

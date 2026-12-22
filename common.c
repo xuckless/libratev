@@ -505,13 +505,15 @@ static void watch_forks(void) {}
 
 // A driver whose fds no close under way names: one that lingers has freed its number already, and one of a
 // number closed twice would close the driver's. So such a driver is opened again, with the numbers kept until then.
-static struct shared *open_clear(uint32_t entries, int *err) {
+// And an open that fails is tried again, as one of the `closes` under way may have hit it halfway: each does once.
+static struct shared *open_clear(uint32_t entries, int *err, uint32_t *closes) {
     struct shared *d = backend_open(entries, err);
+    while (!d && *closes) --*closes, d = backend_open(entries, err);
     if (!d) return NULL;
     // Before destroy, which wants a sound driver: no free lent entry yet.
     d->lent_free = LENT_NONE;
     if (!is_closing(d->fds[0]) && !is_closing(d->fds[1])) return d;
-    struct shared *clear = open_clear(entries, err);
+    struct shared *clear = open_clear(entries, err, closes);
     destroy(d);
     return clear;
 }
@@ -522,8 +524,8 @@ int64_t ratev_driver_open(uint32_t entries) {
     int err = 0;
     lock_table();
     watch_forks();
-    stop_closes();
-    struct shared *d = open_clear(entries, &err);
+    uint32_t closes = stop_closes();
+    struct shared *d = open_clear(entries, &err, &closes);
     if (d && (d->fds[0] >= (int)DRIVER_FDS || d->fds[1] >= (int)DRIVER_FDS)) {
         destroy(d);
         d = NULL;
