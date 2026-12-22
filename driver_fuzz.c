@@ -125,6 +125,14 @@ static int64_t open_driver(uint32_t entries, int *fds, int at) {
         EXPECT(n < 2);
         fds[at + n++] = fd;
     }
+#ifdef _WIN32
+    // A closed driver's poll gives its handle back only when the router frees it, maybe while this one
+    // opened, on whose number it then is: open before, it seems. So again.
+    if (n == 0) {
+        EXPECT(ratev_driver_close(d) == 0);
+        return open_driver(entries, fds, at);
+    }
+#endif
     EXPECT(n > 0);
     if (n == 1) fds[at + 1] = fds[at];
     return d;
