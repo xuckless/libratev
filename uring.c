@@ -3,16 +3,14 @@
 
 #define _GNU_SOURCE
 // Linux has two backends behind one ABI: epoll.c picks one at the first open, and calls
-// this file's hooks, its wait and its reap by these names (common.h's and ratev.h's
-// declarations of them included).
+// this file's hooks by these names (common.h's declarations of them included).
 #define backend_open uring_open
 #define backend_close uring_close
 #define backend_notify uring_notify
 #define backend_room uring_room
 #define backend_queue uring_queue
-#define ratev_driver_wait uring_wait
-#define ratev_driver_wait_min uring_wait_min
-#define ratev_driver_reap uring_reap
+#define backend_wait uring_wait
+#define backend_reap uring_reap
 #include "common.h"
 
 #include <errno.h>
@@ -78,7 +76,12 @@ static const struct {
     [RATEV_STATX] = {IORING_OP_STATX, AT_EMPTY_PATH, 0, 0},
     [RATEV_FTRUNCATE] = {IORING_OP_FTRUNCATE, 0, 0, 1}, // 6.9
     [RATEV_SHUTDOWN] = {IORING_OP_SHUTDOWN, 0, 0, 0},
+    // READABLE, with op->len's events.
+    [RATEV_POLL] = {IORING_OP_POLL_ADD, 0, 0, 0},
 };
+_Static_assert(RATEV_POLL_READ == POLLIN && RATEV_POLL_WRITE == POLLOUT && RATEV_POLL_PEER_HUP == POLLRDHUP &&
+                   RATEV_POLL_ERROR == POLLERR && RATEV_POLL_HUP == POLLHUP,
+               "a POLL's result passes unchanged: its CQE doesn't say what op it was");
 _Static_assert(sizeof(struct statx) <= STAT_ROOM, "STATX's room holds a statx");
 
 // WRITE's further flag: RWF_NOSIGNAL where the kernel has it, else 0, and a WRITE to a pipe or
@@ -407,6 +410,7 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
     }
     case IN_TIME: sqe->len = 1; sqe->off = 0; break;
     case HOW: sqe->len = (uint32_t)SHUT_NATIVE(op->len); break;
+    case EVENTS: sqe->poll32_events = POLL_EVENTS(op); break;
     // A target that holds data is known to the kernel by its tagged user. The users the driver
     // keeps name its own ops, and others' tagged: those find nothing, as CUT_USER does.
     case KEY:
@@ -441,13 +445,8 @@ static int submit(struct ratev_driver *d, uint32_t min_complete, uint32_t min_us
     return n == -ETIME ? 0 : n;
 }
 
-int ratev_driver_wait(int64_t handle, uint32_t min_complete) {
-    return ratev_driver_wait_min(handle, min_complete, 0, -1);
-}
-
-int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
-    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
-    if (!d) return -RATEV_EBADF;
+int backend_wait(struct shared *shared, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+    struct ratev_driver *d = (struct ratev_driver *)shared;
     // A wait without the notify read armed can't be woken: a full queue goes in first
     // to make room for it.
     int first = !d->notify_armed && !next_sqe(d) ? submit(d, 0, 0, -1) : 0;
@@ -465,7 +464,18 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
         d->notify_armed = 1;
     }
     // A notify a reap owes ends this wait at once.
-    int rest = submit(d, d->rewake ? 0 : min_complete, min_usec, max_ns);
+    uint32_t want = d->rewake ? 0 : min_complete;
+    // A timed driver submits first, so that the time is what it blocked, not its ops' work.
+    int block = 1, timed = d->shared.timed && want && max_ns;
+    if (timed) {
+        int sent = submit(d, 0, 0, -1);
+        if (sent < 0) return sent;
+        first += sent;
+        block = free_sqes(d) < d->sq_entries || __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head < want;
+    }
+    uint64_t since = timed && block ? ratev_clock_ns() : 0;
+    int rest = block ? submit(d, want, min_usec, max_ns) : 0;
+    if (since) d->shared.idle_ns += ratev_clock_ns() - since;
     if (rest < 0) return rest;
     // Every notify up to now ended this wait, or came with what did; one that couldn't block
     // leaves them to the next.
@@ -506,9 +516,8 @@ static int32_t resend(struct ratev_driver *d, uint64_t user, struct held *held) 
     return result;
 }
 
-int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
-    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
-    if (!d) return -RATEV_EBADF;
+int backend_reap(struct shared *shared, struct ratev_done *out, size_t cap) {
+    struct ratev_driver *d = (struct ratev_driver *)shared;
     uint32_t head = *d->cq_head;
     uint32_t tail = __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE);
     size_t n = 0;

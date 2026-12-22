@@ -36,7 +36,7 @@
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATEV_DRIVER_VERSION_MAJOR 2
-#define RATEV_DRIVER_VERSION_MINOR 7
+#define RATEV_DRIVER_VERSION_MINOR 8
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -133,7 +133,9 @@ enum ratev_opcode {
     RATEV_FTRUNCATE = 20, // fd, offset (the new length)
     RATEV_SHUTDOWN = 21,  // fd, len (RATEV_SHUT_*): ends one half of a connected stream socket, or both,
                           // leaving the fd open (2.7)
-    RATEV_OPCODES = 22,
+    RATEV_POLL = 22,      // fd, len (RATEV_POLL_*, or'ed): completes once, when any of these holds, now or
+                          // later; result is those that hold. For code that makes its own calls (2.8)
+    RATEV_OPCODES = 23,
 };
 
 // The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the
@@ -159,6 +161,15 @@ enum ratev_opcode {
 // already sent, then its end, and later sends fail with -EPIPE. READ: nothing more is received.
 #define RATEV_SHUT_READ 1u
 #define RATEV_SHUT_WRITE 2u
+// POLL's events; the values are Linux's poll(2)'s. op->len is at least one of the first three, and push
+// refuses any other. The result has at least one that holds, or ERROR or HUP, which end every POLL: then
+// make the call you were waiting for, and it gives the error or the end. A ready fd is a hint, as for
+// poll(2): the call may still find nothing (another op took it), so make it non-blocking.
+#define RATEV_POLL_READ 0x1u        // bytes, a datagram or a connection waits, or the stream has ended
+#define RATEV_POLL_WRITE 0x4u       // a write has room, or a connect has ended
+#define RATEV_POLL_PEER_HUP 0x2000u // the peer ended its sending; bytes it sent may still wait
+#define RATEV_POLL_ERROR 0x8u       // result only: the fd failed
+#define RATEV_POLL_HUP 0x10u        // result only: hung up
 // What STATX gives of a file, the same on every OS: what a newer minor adds goes after.
 struct ratev_stat {
     uint64_t size; // in bytes
@@ -287,6 +298,14 @@ int ratev_driver_take_msg(int64_t driver, uint64_t user, uint8_t *out, size_t ou
 // Copies up to `cap` completions into `out` and returns how many, or -EBADF.
 int ratev_driver_reap(int64_t driver, struct ratev_done *out, size_t cap);
 
+// wait_min, then reap, in one call (2.8): how many completions it wrote to `out`, at most `cap`. The
+// rest stay ready, so the next call finds them and doesn't block for them. Only with none written does it
+// give the wait's error (-EINTR is harmless). 0 means the time passed or a notify came: a call that
+// may block uses a pending notify up whatever it returns, so look at what notify was for after each.
+// max_ns 0, or min_complete 0, asks if anything is ready, and leaves a notify to the next that may block.
+int ratev_driver_poll(int64_t driver, struct ratev_done *out, size_t cap, uint32_t min_complete, uint32_t min_usec,
+                      int64_t max_ns);
+
 // Frees the data of op `user`, whose completion was reaped, copying the bytes
 // that arrived into `out` first: for an output op (READ, RECV, RECVFROM), the first
 // min(out_len, max(result, 0)) of its buffer; for any other, none. Never a byte
@@ -297,6 +316,25 @@ int ratev_driver_take(int64_t driver, uint64_t user, uint8_t *out, size_t out_le
 
 // Wakes the owning thread out of ratev_driver_wait. Returns 0 or -EBADF.
 int ratev_driver_notify(int64_t driver);
+
+// Which backend a driver runs on, and how idle its owner is (2.8).
+enum ratev_backend {
+    RATEV_BACKEND_URING = 1,
+    RATEV_BACKEND_EPOLL = 2,
+    RATEV_BACKEND_KQUEUE = 3,
+    RATEV_BACKEND_IOCP = 4,
+};
+struct ratev_info {
+    uint32_t backend; // RATEV_BACKEND_*
+    int32_t fallback; // Linux: why the driver runs on epoll and not io_uring, -RATEV_E* (-EPERM: a seccomp
+                      // filter or a sysctl refused it; -ENOSYS: the kernel is too old), or 0: it didn't fall back
+    uint64_t idle_ns; // how long waits have blocked since the driver's first ratev_driver_info, which
+                      // starts the count. Two calls' difference over the time between is the idle share
+};
+// Fills `info`, of `size` bytes, and returns how many it filled. A later minor adds fields at the end: a
+// binding passes its own struct's size, and trusts the fields that lie in what was filled.
+// -EBADF, or -EINVAL for a size below 2.8's 16 bytes or a NULL `info`. The owner only.
+int ratev_driver_info(int64_t driver, struct ratev_info *info, size_t size);
 
 // Cancels every op with data still in flight, then waits, reaps and takes until no data is
 // held, so a following close leaks nothing (2.1). Reaps and drops every completion that comes

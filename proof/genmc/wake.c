@@ -2,7 +2,7 @@
 // wait's rewake), the real uring.c and common.c over fake_ring.h, whose SEND_MSG_RING posts a CQE
 // from the notifier's thread. One thread notifies three times or, as a race goes, once; the owner,
 // meanwhile, waits as one that may block and reaps, then polls: waits that can't block
-// (min_complete 0, max_ns 0) and reaps.
+// (min_complete 0, max_ns 0) and reaps; the second of those, and the last wait, by ratev_driver_poll.
 //
 // Checked under RC11: no wake is lost. If a notify began after the owner's first wait returned, its
 // next wait that may block finds a CQE to end it, or is made not to block: a notify whose CQE a
@@ -40,16 +40,16 @@ int main(void) {
     pthread_t thread;
     pthread_create(&thread, NULL, notifier, NULL);
     __atomic_store_n(&once, 1, __ATOMIC_RELAXED);
-    assert(uring_wait_min(h, 1, 0, -1) >= 0);
+    assert(ratev_driver_wait_min(h, 1, 0, -1) >= 0);
     __atomic_store_n(&waited, 1, __ATOMIC_RELEASE);
     struct ratev_done done[CQES];
     assert(ratev_driver_reap(h, done, CQES) == 0);
     pthread_join(thread, NULL);
-    assert(uring_wait_min(h, 0, 0, -1) >= 0);
+    assert(ratev_driver_wait_min(h, 0, 0, -1) >= 0);
     assert(ratev_driver_reap(h, done, CQES) == 0);
-    assert(uring_wait_min(h, 1, 0, 0) >= 0);
+    assert(ratev_driver_poll(h, done, CQES, 1, 0, 0) == 0);
     ending = late;
-    assert(uring_wait_min(h, 1, 0, -1) >= 0);
+    assert(ratev_driver_poll(h, done, CQES, 1, 0, -1) == 0);
     assert(ratev_driver_close(h) == 0);
     return 0;
 }

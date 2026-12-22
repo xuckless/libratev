@@ -4,9 +4,9 @@
 // §14, "epoll"):
 //
 // - wait starts each queued op in push order by trying its syscall at once, into or from the
-//   driver's own buffer. One that would block joins its fd's list of readers or writers, and
-//   is tried again when the fd fires. The fd is armed EPOLLONESHOT for what its lists wait
-//   for, and armed again after it fires while they are not empty.
+//   driver's own buffer. One that would block joins its fd's list of readers or writers, and a
+//   READABLE or POLL its list of polls; each is tried again when the fd fires. The fd is armed
+//   EPOLLONESHOT for what its lists wait for, and armed again after it fires while they are not empty.
 // - TIMEOUT is a deadline in a list; the earliest bounds epoll_pwait2. notify is an eventfd
 //   in the epoll set: the epoll fd and the eventfd are the driver's own fds.
 // - A completed op queues its completion here, which reap hands out.
@@ -37,23 +37,24 @@
 #define SYS_epoll_pwait2 441
 #endif
 
-// What an op waits for when its first try would block: its fd readable or writable. A
-// TIMEOUT, and a Unix CONNECT to a full backlog, wait for a deadline instead. Ops without a
-// row never wait.
-enum waits { NEVER, READING, WRITING };
+// What an op waits for when its first try would block: its fd readable or writable, or, a
+// READABLE or a POLL, events of its own. A TIMEOUT, and a Unix CONNECT to a full backlog, wait for
+// a deadline instead. Ops without a row never wait.
+enum waits { NEVER, READING, WRITING, POLLING };
 static const enum waits WAITS[RATEV_OPCODES] = {
     [RATEV_READ] = READING,
     [RATEV_WRITE] = WRITING,
     [RATEV_CONNECT] = WRITING,
     [RATEV_RECV] = READING,
     [RATEV_SEND] = WRITING,
-    [RATEV_READABLE] = READING,
+    [RATEV_READABLE] = POLLING,
     [RATEV_SENDTO] = WRITING,
     [RATEV_RECVFROM] = READING,
     [RATEV_SEND_ZC] = WRITING,
     [RATEV_RECV_DGRAM] = READING,
     [RATEV_SENDMSG] = WRITING,
     [RATEV_RECVMSG] = READING,
+    [RATEV_POLL] = POLLING,
 };
 // Datagram ops, whose neighbours on one fd and side go to the kernel together: consecutive
 // sends in one sendmmsg, receives in one recvmmsg, up to BATCH (CONTRACT.md §14, "epoll").
@@ -61,9 +62,14 @@ static const int MMSG[RATEV_OPCODES] = {
     [RATEV_SENDTO] = 1, [RATEV_RECVFROM] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_SENDMSG] = 1, [RATEV_RECVMSG] = 1,
 };
 #define BATCH 64
-// The events that wake each list of an fd, readers [0] and writers [1]: an error or a
-// hang-up wakes both, so their ops see it.
-static const uint32_t WAKES[2] = {EPOLLIN | EPOLLERR | EPOLLHUP, EPOLLOUT | EPOLLERR | EPOLLHUP};
+// Each fd has a list of waiting ops per enum waits but NEVER, and these events wake it: an error or
+// a hang-up wakes every one, so its ops see it. Any event may be one a poll waits for.
+#define SIDES 3
+#define SIDE(opcode) (WAITS[opcode] - READING)
+static const uint32_t WAKES[SIDES] = {EPOLLIN | EPOLLERR | EPOLLHUP, EPOLLOUT | EPOLLERR | EPOLLHUP, UINT32_MAX};
+_Static_assert(RATEV_POLL_READ == EPOLLIN && RATEV_POLL_WRITE == EPOLLOUT && RATEV_POLL_PEER_HUP == EPOLLRDHUP &&
+                   RATEV_POLL_ERROR == EPOLLERR && RATEV_POLL_HUP == EPOLLHUP,
+               "a poll's events are epoll's");
 
 // The most entries open takes, as io_uring's.
 #define MAX_ENTRIES 32768
@@ -91,7 +97,8 @@ struct op {
     uint64_t user;
     uint64_t arg;      // READ, WRITE: the file position; CANCEL: the target's user; OPENAT: the mode;
                        // FTRUNCATE: the length
-    uint64_t flags;    // OPENAT: RATEV_O_*; FSYNC: RATEV_FSYNC_DATA; SHUTDOWN: RATEV_SHUT_* (op->len)
+    uint64_t flags;    // OPENAT: RATEV_O_*; FSYNC: RATEV_FSYNC_DATA; SHUTDOWN: RATEV_SHUT_* (op->len);
+                       // READABLE, POLL: POLL_EVENTS
     uint64_t deadline; // TIMING: when it is due, on ratev_clock_ns; a CONNECT: 0 unless retrying
     uint8_t *bytes;    // the op's held data, or NULL
     size_t len;
@@ -103,7 +110,7 @@ struct op {
     enum phase phase;
 };
 
-// The ops waiting on one side of an fd, oldest first.
+// One list of ops waiting on an fd, oldest first.
 struct watch {
     uint32_t head, tail;
 };
@@ -114,7 +121,7 @@ struct watch {
 enum reg { UNSEEN, IDLE, ARMED };
 
 struct fd_watch {
-    struct watch side[2]; // readers, writers
+    struct watch side[SIDES]; // readers, writers, polls
     uint32_t armed;
     // Moves on at each arm. epoll keeps a closed file's registration while a dup or a fork has
     // the file, and it may fire once more, after the number names another: its key is older.
@@ -195,6 +202,7 @@ static void untime(struct ratev_driver *d, uint32_t i) {
 static void arm(struct ratev_driver *d, uint32_t fd) {
     struct fd_watch *f = &d->watches[fd];
     uint32_t want = (f->side[0].head != NONE ? EPOLLIN : 0) | (f->side[1].head != NONE ? EPOLLOUT : 0);
+    for (uint32_t i = f->side[2].head; i != NONE; i = d->ops[i].next) want |= (uint32_t)d->ops[i].flags;
     if (!want || (f->reg == ARMED && (f->armed & want) == want)) return;
     struct epoll_event ev = {.events = want | EPOLLONESHOT, .data.u64 = (uint64_t)++f->generation << 32 | fd};
     int add = f->reg == UNSEEN;
@@ -230,15 +238,15 @@ static void watch(struct ratev_driver *d, uint32_t i) {
             finish(d, i, -RATEV_ENOMEM);
             return;
         }
-        for (uint32_t fd = d->watches_cap; fd < cap; fd++) grown[fd] = (struct fd_watch){.side = {{NONE, NONE}, {NONE, NONE}}};
+        for (uint32_t fd = d->watches_cap; fd < cap; fd++) grown[fd] = (struct fd_watch){.side = {{NONE, NONE}, {NONE, NONE}, {NONE, NONE}}};
         d->watches = grown;
         d->watches_cap = cap;
     }
     struct fd_watch *f = &d->watches[o->fd];
-    struct watch *w = &f->side[WAITS[o->opcode] == WRITING];
+    struct watch *w = &f->side[SIDE(o->opcode)];
     // An fd nobody waits on may have been closed since it was armed, and its number reused:
     // the registration went with the file, so it registers again (driver_test's reused_fd).
-    if (f->side[0].head == NONE && f->side[1].head == NONE && f->reg == ARMED) f->reg = IDLE;
+    if (f->side[0].head == NONE && f->side[1].head == NONE && f->side[2].head == NONE && f->reg == ARMED) f->reg = IDLE;
     o->phase = WATCHING;
     o->next = NONE;
     if (w->tail == NONE) w->head = i;
@@ -364,7 +372,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
         // and a CONNECT retrying on a deadline too.
         if ((uint32_t)o->fd < d->watches_cap) {
             struct fd_watch *f = &d->watches[o->fd];
-            for (int side = 0; side < 2; side++) {
+            for (int side = 0; side < SIDES; side++) {
                 for (uint32_t k = f->side[side].head; k != NONE; k = f->side[side].head) {
                     drop(d, &f->side[side], k);
                     finish(d, k, -RATEV_ECANCELED);
@@ -402,10 +410,10 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
     case RATEV_FTRUNCATE:
     case RATEV_SHUTDOWN:
         return plain_op(o->opcode, o->fd, o->bytes, o->flags, o->arg);
-    // Ready to read, or hung up or failed, as io_uring's poll reports it: POLLIN, POLLHUP,
-    // POLLERR are EPOLLIN, EPOLLHUP, EPOLLERR.
+    // What it waits for, or a hang-up or an error, as io_uring's poll reports it.
     case RATEV_READABLE:
-        return events & WAKES[0] ? (int32_t)(events & WAKES[0]) : WAIT;
+    case RATEV_POLL:
+        return POLL_ENDS(o->flags, events) ? (int32_t)POLL_ENDS(o->flags, events) : WAIT;
     }
     return -RATEV_EINVAL;
 }
@@ -454,7 +462,7 @@ static int32_t cancel(struct ratev_driver *d, uint64_t user) {
     if (found == NONE) return -RATEV_ENOENT;
     struct op *o = &d->ops[found];
     if (o->phase == TIMING) untime(d, found);
-    else drop(d, &d->watches[o->fd].side[WAITS[o->opcode] == WRITING], found);
+    else drop(d, &d->watches[o->fd].side[SIDE(o->opcode)], found);
     finish(d, found, -RATEV_ECANCELED);
     return 0;
 }
@@ -465,7 +473,7 @@ static int32_t cancel(struct ratev_driver *d, uint64_t user) {
 static void ready(struct ratev_driver *d, uint32_t fd, uint32_t events, int32_t failed) {
     struct fd_watch *f = &d->watches[fd];
     f->reg = IDLE;
-    for (int side = 0; side < 2; side++) {
+    for (int side = 0; side < SIDES; side++) {
         if (!failed && !(events & WAKES[side])) continue;
         struct watch *w = &f->side[side];
         // Each round, one op, or a run of datagram ops that go to the kernel together.
@@ -476,7 +484,8 @@ static void ready(struct ratev_driver *d, uint32_t fd, uint32_t events, int32_t 
             if (events) attempt_run(d, run, n, events, results);
             for (uint32_t k = 0; k < n; k++) {
                 int32_t r = events ? results[k] : WAIT;
-                if (r == WAIT && failed) r = failed;
+                // A POLL still waiting on an always-ready fd is for a hang-up it can't have: io_uring's error.
+                if (r == WAIT && failed) r = failed == -RATEV_EPERM && d->ops[run[k]].opcode == RATEV_POLL ? -RATEV_EINVAL : failed;
                 if (r == WAIT) continue;
                 drop(d, w, run[k]);
                 finish(d, run[k], r);
@@ -575,7 +584,7 @@ static void ep_queue(struct shared *s, const struct ratev_op *op, struct held *h
     *o = (struct op){
         .user = op->user,
         .arg = op->opcode == RATEV_CANCEL ? op->addr : op->offset,
-        .flags = op->len,
+        .flags = WAITS[op->opcode] == POLLING ? POLL_EVENTS(op) : op->len,
         .bytes = held ? held->bytes : NULL,
         .len = held ? held->len : 0,
         .fd = op->fd,
@@ -588,9 +597,8 @@ static void ep_queue(struct shared *s, const struct ratev_op *op, struct held *h
     d->live++;
 }
 
-static int ep_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
-    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
-    if (!d) return -RATEV_EBADF;
+static int ep_wait(struct shared *s, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+    struct ratev_driver *d = (struct ratev_driver *)s;
     uint32_t started = d->queued;
     // In push order: each op, or a run of datagram ops of one fd and side, together.
     for (uint32_t k = 0, n; k < started; k += n) {
@@ -640,7 +648,9 @@ static int ep_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec,
         uint64_t ms = (left + 999999) / 1000000;
         int n = d->pwait2 ? (int)syscall(SYS_epoll_pwait2, ep(d), d->events, EVENTS, forever ? NULL : &span, NULL, 0)
                           : epoll_wait(ep(d), d->events, EVENTS, forever ? -1 : ms > INT_MAX ? INT_MAX : (int)ms);
-        if (n < 0) return error_of(errno);
+        int err = errno;
+        if (block && d->shared.timed) d->shared.idle_ns += ratev_clock_ns() - now;
+        if (n < 0) return error_of(err);
         for (int k = 0; k < n; k++) {
             uint64_t key = d->events[k].data.u64, count;
             // A wake's read resets the eventfd, which would fire again at once (level-triggered);
@@ -655,9 +665,8 @@ static int ep_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec,
     return (int)started;
 }
 
-static int ep_reap(int64_t handle, struct ratev_done *out, size_t cap) {
-    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
-    if (!d) return -RATEV_EBADF;
+static int ep_reap(struct shared *s, struct ratev_done *out, size_t cap) {
+    struct ratev_driver *d = (struct ratev_driver *)s;
     size_t n = 0;
     for (; d->done_head < d->done_len && n < cap && n < INT32_MAX; d->done_head++) {
         struct ratev_done done = d->done[d->done_head];
@@ -679,11 +688,11 @@ void uring_close(struct shared *d);
 int uring_notify(struct shared *d);
 int uring_room(struct shared *d, const struct ratev_op *op);
 void uring_queue(struct shared *d, const struct ratev_op *op, struct held *held);
-int uring_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
-int uring_reap(int64_t handle, struct ratev_done *out, size_t cap);
+int uring_wait(struct shared *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
+int uring_reap(struct shared *d, struct ratev_done *out, size_t cap);
 
 // The process's backend: none yet, io_uring, or epoll.
-enum backend { UNCHOSEN, URING, EPOLL };
+enum backend { UNCHOSEN, URING = RATEV_BACKEND_URING, EPOLL = RATEV_BACKEND_EPOLL };
 
 static const struct {
     const char *name; // RATEV_BACKEND's value that forces it
@@ -692,16 +701,17 @@ static const struct {
     int (*notify)(struct shared *d);
     int (*room)(struct shared *d, const struct ratev_op *op);
     void (*queue)(struct shared *d, const struct ratev_op *op, struct held *held);
-    int (*wait_min)(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
-    int (*reap)(int64_t handle, struct ratev_done *out, size_t cap);
+    int (*wait)(struct shared *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
+    int (*reap)(struct shared *d, struct ratev_done *out, size_t cap);
 } BACKENDS[] = {
-    [URING] = {"uring", uring_open, uring_close, uring_notify, uring_room, uring_queue, uring_wait_min, uring_reap},
-    [EPOLL] = {"epoll", ep_open, ep_close, ep_notify, ep_room, ep_queue, ep_wait_min, ep_reap},
+    [URING] = {"uring", uring_open, uring_close, uring_notify, uring_room, uring_queue, uring_wait, uring_reap},
+    [EPOLL] = {"epoll", ep_open, ep_close, ep_notify, ep_room, ep_queue, ep_wait, ep_reap},
 };
 
-// Written under `table_lock`, once; read by owners after their own open, and by any thread
-// that calls wait or reap (owned() then refuses a handle that isn't its own).
+// Written under `table_lock`, once; read by owners after their own open.
 static enum backend chosen;
+// Under `table_lock`: io_uring's error that made the choice epoll, or 0.
+static int refused;
 
 #ifdef RATEV_TEST_HOOKS
 // Test builds only (sys/Makefile's driver_test): forgets the choice, so the next open makes it
@@ -726,14 +736,17 @@ struct shared *backend_open(uint32_t entries, int *err) {
     struct shared *d = BACKENDS[b == UNCHOSEN ? URING : b].open(entries, err);
     switch (b) {
     case UNCHOSEN:
+        refused = !d && (*err == -RATEV_ENOSYS || *err == -RATEV_EPERM) ? *err : 0;
         if (d) b = URING;
-        else if (*err == -RATEV_ENOSYS || *err == -RATEV_EPERM) d = BACKENDS[b = EPOLL].open(entries, err);
+        else if (refused) d = BACKENDS[b = EPOLL].open(entries, err);
         break;
     case URING:
     case EPOLL:
         break;
     }
     __atomic_store_n(&chosen, b, __ATOMIC_RELEASE);
+    if (d) d->backend = b;
+    if (d) d->fallback = refused;
     return d;
 }
 
@@ -753,15 +766,10 @@ void backend_queue(struct shared *d, const struct ratev_op *op, struct held *hel
     BACKENDS[backend()].queue(d, op, held);
 }
 
-int ratev_driver_wait(int64_t handle, uint32_t min_complete) {
-    return ratev_driver_wait_min(handle, min_complete, 0, -1);
+int backend_wait(struct shared *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+    return BACKENDS[backend()].wait(d, min_complete, min_usec, max_ns);
 }
 
-// No backend yet means no driver yet: any handle is stale or made up.
-int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
-    return backend() ? BACKENDS[backend()].wait_min(handle, min_complete, min_usec, max_ns) : -RATEV_EBADF;
-}
-
-int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
-    return backend() ? BACKENDS[backend()].reap(handle, out, cap) : -RATEV_EBADF;
+int backend_reap(struct shared *d, struct ratev_done *out, size_t cap) {
+    return BACKENDS[backend()].reap(d, out, cap);
 }

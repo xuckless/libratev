@@ -4,8 +4,8 @@
 //
 // - wait starts each queued op in push order by trying its syscall at once, into or from
 //   the driver's own buffer. One that would block joins its fd's list for EVFILT_READ or
-//   EVFILT_WRITE, and is tried again each time that filter fires. Several ops share one
-//   fd's filter, which is armed one-shot whenever its list is not empty.
+//   EVFILT_WRITE, a READABLE or POLL its list of polls, and is tried again each time its filter
+//   fires. Several ops share one fd's filter, which is armed one-shot whenever one waits for it.
 // - TIMEOUT is an EVFILT_TIMER, notify an EVFILT_USER: the kqueue is the driver's only fd.
 // - A completed op queues its completion here, which reap hands out.
 
@@ -19,30 +19,39 @@
 #include <sys/types.h>
 #include <sys/event.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
-// What an op waits for when its first try would block: its fd's filter, or a timer. Ops
-// without a row never wait.
 // SEND_ZC is SEND here: every one is sent from a copy (common.h).
 const int ZC_COPIES = 1;
 
-static const short FILTER[RATEV_OPCODES] = {
-    [RATEV_READ] = EVFILT_READ,
-    [RATEV_WRITE] = EVFILT_WRITE,
-    [RATEV_CONNECT] = EVFILT_WRITE,
-    [RATEV_RECV] = EVFILT_READ,
-    [RATEV_SEND] = EVFILT_WRITE,
-    [RATEV_TIMEOUT] = EVFILT_TIMER,
-    [RATEV_READABLE] = EVFILT_READ,
-    [RATEV_SENDTO] = EVFILT_WRITE,
-    [RATEV_RECVFROM] = EVFILT_READ,
-    [RATEV_SEND_ZC] = EVFILT_WRITE,
-    [RATEV_RECV_DGRAM] = EVFILT_READ,
-    [RATEV_SENDMSG] = EVFILT_WRITE,
-    [RATEV_RECVMSG] = EVFILT_READ,
+// What an op waits for when its first try would block: its fd's EVFILT_READ or EVFILT_WRITE, or, a
+// READABLE or a POLL, either or both, as its events say; or a timer. Ops without a row never wait.
+enum waits { NEVER, READING, WRITING, POLLING, TIMER };
+static const enum waits WAITS[RATEV_OPCODES] = {
+    [RATEV_READ] = READING,
+    [RATEV_WRITE] = WRITING,
+    [RATEV_CONNECT] = WRITING,
+    [RATEV_RECV] = READING,
+    [RATEV_SEND] = WRITING,
+    [RATEV_TIMEOUT] = TIMER,
+    [RATEV_READABLE] = POLLING,
+    [RATEV_SENDTO] = WRITING,
+    [RATEV_RECVFROM] = READING,
+    [RATEV_SEND_ZC] = WRITING,
+    [RATEV_RECV_DGRAM] = READING,
+    [RATEV_SENDMSG] = WRITING,
+    [RATEV_RECVMSG] = READING,
+    [RATEV_POLL] = POLLING,
 };
+// Each fd has a list of waiting ops per enum waits but NEVER and TIMER.
+#define SIDES 3
+#define SIDE(opcode) (WAITS[opcode] - READING)
+// The poll events that a filter tells of.
+#define READ_FILTER (RATEV_POLL_READ | RATEV_POLL_PEER_HUP)
+#define WRITE_FILTER RATEV_POLL_WRITE
 
 // SEND never raises SIGPIPE: FreeBSD has MSG_NOSIGNAL; macOS sets SO_NOSIGPIPE first.
 #if defined(MSG_NOSIGNAL) && !defined(__APPLE__)
@@ -70,7 +79,8 @@ struct op {
     uint64_t user;
     uint64_t arg;   // READ, WRITE: the file position; CANCEL: the target's user; OPENAT: the mode;
                     // FTRUNCATE: the length
-    uint64_t flags; // OPENAT: RATEV_O_*; FSYNC: RATEV_FSYNC_DATA; SHUTDOWN: RATEV_SHUT_* (op->len)
+    uint64_t flags; // OPENAT: RATEV_O_*; FSYNC: RATEV_FSYNC_DATA; SHUTDOWN: RATEV_SHUT_* (op->len);
+                    // READABLE, POLL: POLL_EVENTS
     uint8_t *bytes; // the op's held data, or NULL
     size_t len;
     int32_t fd;
@@ -81,10 +91,16 @@ struct op {
     enum phase phase;
 };
 
-// The ops waiting on one fd's filter, oldest first, and whether the filter is armed.
+// One list of ops waiting on an fd, oldest first.
 struct watch {
     uint32_t head, tail;
-    int armed;
+};
+
+struct fd_watch {
+    struct watch side[SIDES]; // readers, writers, polls
+    // What its filters are armed for: WRITE; READ, or PEER_HUP alone, for which EVFILT_READ has a
+    // low-water mark that no waiting bytes reach.
+    uint32_t armed;
 };
 
 struct ratev_driver {
@@ -96,8 +112,8 @@ struct ratev_driver {
     // Op records, and the free ones' list. `live`: those not FREE.
     struct op *ops;
     uint32_t ops_cap, free, live;
-    // By fd: [0] the ops waiting for EVFILT_READ, [1] for EVFILT_WRITE.
-    struct watch (*watches)[2];
+    // By fd: the ops waiting on it and its filters.
+    struct fd_watch *watches;
     uint32_t watches_cap;
     // Completions ready to reap, from done[done_head]; flags bit 0 marks an op with data's own,
     // the bits above its RATEV_MSG_* flags.
@@ -170,15 +186,24 @@ static void change(struct ratev_driver *d, uintptr_t ident, short filter, unsign
     d->nchanges++;
 }
 
-// Arms the filter of fd's list `side` if it has ops and isn't armed.
-static void arm(struct ratev_driver *d, uint32_t fd, int side) {
-    struct watch *w = &d->watches[fd][side];
-    if (w->armed || w->head == NONE) return;
-    change(d, fd, side ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, 0);
-    w->armed = 1;
+// Arms fd's filters for what its lists wait for, unless they are armed for that already.
+static void arm(struct ratev_driver *d, uint32_t fd) {
+    struct fd_watch *f = &d->watches[fd];
+    uint32_t want = (f->side[0].head != NONE ? RATEV_POLL_READ : 0) | (f->side[1].head != NONE ? RATEV_POLL_WRITE : 0);
+    for (uint32_t i = f->side[2].head; i != NONE; i = d->ops[i].next) want |= (uint32_t)d->ops[i].flags;
+    uint32_t reads = want & RATEV_POLL_READ ? RATEV_POLL_READ : want & RATEV_POLL_PEER_HUP;
+    if (reads && !(f->armed & (RATEV_POLL_READ | reads))) {
+        int hup = reads == RATEV_POLL_PEER_HUP;
+        change(d, fd, EVFILT_READ, EV_ADD | EV_ONESHOT, hup ? NOTE_LOWAT : 0, hup ? INT32_MAX : 0, 0);
+        f->armed = (f->armed & WRITE_FILTER) | reads;
+    }
+    if ((want & WRITE_FILTER) && !(f->armed & WRITE_FILTER)) {
+        change(d, fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, 0);
+        f->armed |= WRITE_FILTER;
+    }
 }
 
-// Makes op i, whose try would block, wait on its fd's filter.
+// Makes op i, whose try would block, wait on its fd's list.
 static void watch(struct ratev_driver *d, uint32_t i) {
     struct op *o = &d->ops[i];
     if (o->fd < 0 || (uint32_t)o->fd >= WATCH_FDS) {
@@ -188,32 +213,27 @@ static void watch(struct ratev_driver *d, uint32_t i) {
     if ((uint32_t)o->fd >= d->watches_cap) {
         uint32_t cap = d->watches_cap ? d->watches_cap : 64;
         while (cap <= (uint32_t)o->fd) cap *= 2;
-        struct watch(*grown)[2] = realloc(d->watches, cap * sizeof *grown);
+        struct fd_watch *grown = realloc(d->watches, cap * sizeof *grown);
         if (!grown) {
             finish(d, i, -RATEV_ENOMEM);
             return;
         }
-        for (uint32_t fd = d->watches_cap; fd < cap; fd++) {
-            grown[fd][0] = grown[fd][1] = (struct watch){NONE, NONE, 0};
-        }
+        for (uint32_t fd = d->watches_cap; fd < cap; fd++) grown[fd] = (struct fd_watch){.side = {{NONE, NONE}, {NONE, NONE}, {NONE, NONE}}};
         d->watches = grown;
         d->watches_cap = cap;
     }
-    int side = FILTER[o->opcode] == EVFILT_WRITE;
-    struct watch *w = &d->watches[o->fd][side];
+    struct fd_watch *f = &d->watches[o->fd];
+    struct watch *w = &f->side[SIDE(o->opcode)];
+    // An fd nobody waits on registers again: its filters may be armed in name only, left by a
+    // cancel that emptied its lists, after which the fd was closed (and the knotes with it) and the
+    // number reused. EV_ADD on a live knote just re-arms it.
+    if (f->side[0].head == NONE && f->side[1].head == NONE && f->side[2].head == NONE) f->armed = 0;
     o->phase = WATCHING;
     o->next = NONE;
-    // An empty list registers again: its filter may be armed in name only, left by a cancel
-    // that emptied it, after which the fd was closed (and the knote with it) and the number
-    // reused. EV_ADD on a live knote just re-arms it.
-    if (w->tail == NONE) {
-        w->head = i;
-        w->armed = 0;
-    } else {
-        d->ops[w->tail].next = i;
-    }
+    if (w->tail == NONE) w->head = i;
+    else d->ops[w->tail].next = i;
     w->tail = i;
-    arm(d, (uint32_t)o->fd, side);
+    arm(d, (uint32_t)o->fd);
 }
 
 // Sets O_NONBLOCK on fd, which pipes, files and macOS's sends need, having no per-call flag. It changes
@@ -369,13 +389,12 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         if (closed == -RATEV_EBADF) return closed;
         // kqueue dropped the fd's filters with it: its ops would wait forever, or run on
         // whatever file reuses the number. They are cut off, as io_uring cancels (CONTRACT.md §10).
-        for (int side = 0; side < 2 && (uint32_t)o->fd < d->watches_cap; side++) {
-            struct watch *w = &d->watches[o->fd][side];
+        for (int side = 0; side < SIDES && (uint32_t)o->fd < d->watches_cap; side++) {
+            struct watch *w = &d->watches[o->fd].side[side];
             for (uint32_t k = w->head; k != NONE; k = w->head) {
                 drop(d, w, k);
                 finish(d, k, -RATEV_ECANCELED);
             }
-            w->armed = 0;
         }
         return closed;
     }
@@ -399,7 +418,20 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
     case RATEV_SHUTDOWN:
         return plain_op(o->opcode, o->fd, o->bytes, o->flags, o->arg);
     case RATEV_READABLE:
-        return ev ? POLLIN | (ev->flags & EV_EOF ? POLLHUP : 0) : WAIT;
+    case RATEV_POLL: {
+        uint32_t asks = (uint32_t)o->flags, hold = 0;
+        if (!ev) {
+            // A file is always ready, but at its end kqueue never says so. And only a socket has a
+            // low-water mark for a PEER_HUP alone: elsewhere waiting bytes would fire it for ever.
+            struct stat st;
+            if (fstat(o->fd, &st) < 0) return error_of(errno);
+            if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) hold = asks & (RATEV_POLL_READ | RATEV_POLL_WRITE);
+            return hold ? (int32_t)hold : asks == RATEV_POLL_PEER_HUP && !S_ISSOCK(st.st_mode) ? -RATEV_EINVAL : WAIT;
+        }
+        hold = ev->filter == EVFILT_WRITE ? RATEV_POLL_WRITE : RATEV_POLL_READ;
+        if (ev->flags & EV_EOF) hold |= RATEV_POLL_HUP | (ev->filter == EVFILT_READ ? RATEV_POLL_PEER_HUP : 0) | (ev->fflags ? RATEV_POLL_ERROR : 0);
+        return POLL_ENDS(asks, hold) ? (int32_t)POLL_ENDS(asks, hold) : WAIT;
+    }
     }
     return -RATEV_EINVAL;
 }
@@ -423,7 +455,7 @@ static int32_t cancel(struct ratev_driver *d, uint64_t user) {
     if (found == NONE) return -RATEV_ENOENT;
     struct op *o = &d->ops[found];
     if (o->phase == TIMING) change(d, found, EVFILT_TIMER, EV_DELETE, 0, 0, o->seq);
-    else drop(d, &d->watches[o->fd][FILTER[o->opcode] == EVFILT_WRITE], found);
+    else drop(d, &d->watches[o->fd].side[SIDE(o->opcode)], found);
     finish(d, found, -RATEV_ECANCELED);
     return 0;
 }
@@ -448,17 +480,23 @@ static void dispatch(struct ratev_driver *d, const struct kevent *ev) {
     case EVFILT_READ:
     case EVFILT_WRITE: {
         if (ev->ident >= d->watches_cap) return;
-        int side = ev->filter == EVFILT_WRITE;
-        struct watch *w = &d->watches[ev->ident][side];
-        w->armed = 0;
-        for (uint32_t i = w->head, next; i != NONE; i = next) {
-            next = d->ops[i].next;
-            int32_t r = failed ? error_of((int)ev->data) : attempt(d, i, ev);
-            if (r == WAIT) continue;
-            drop(d, w, i);
-            finish(d, i, r);
+        int writes = ev->filter == EVFILT_WRITE;
+        uint32_t tells = writes ? WRITE_FILTER : READ_FILTER;
+        struct fd_watch *f = &d->watches[ev->ident];
+        f->armed &= ~tells;
+        // The filter's list, then the polls that wait for what it tells of.
+        for (int side = writes; side < SIDES; side += 2 - writes) {
+            struct watch *w = &f->side[side];
+            for (uint32_t i = w->head, next; i != NONE; i = next) {
+                next = d->ops[i].next;
+                if (WAITS[d->ops[i].opcode] == POLLING && !(d->ops[i].flags & tells)) continue;
+                int32_t r = failed ? error_of((int)ev->data) : attempt(d, i, ev);
+                if (r == WAIT) continue;
+                drop(d, w, i);
+                finish(d, i, r);
+            }
         }
-        arm(d, (uint32_t)ev->ident, side);
+        arm(d, (uint32_t)ev->ident);
         return;
     }
     }
@@ -498,6 +536,7 @@ struct shared *backend_open(uint32_t entries, int *err) {
         backend_close(&d->shared);
         return NULL;
     }
+    d->shared.backend = RATEV_BACKEND_KQUEUE;
     return &d->shared;
 }
 
@@ -543,7 +582,7 @@ void backend_queue(struct shared *s, const struct ratev_op *op, struct held *hel
     *o = (struct op){
         .user = op->user,
         .arg = op->opcode == RATEV_CANCEL ? op->addr : op->offset,
-        .flags = op->len,
+        .flags = WAITS[op->opcode] == POLLING ? POLL_EVENTS(op) : op->len,
         .bytes = held ? held->bytes : NULL,
         .len = held ? held->len : 0,
         .fd = op->fd,
@@ -557,19 +596,14 @@ void backend_queue(struct shared *s, const struct ratev_op *op, struct held *hel
     d->live++;
 }
 
-int ratev_driver_wait(int64_t handle, uint32_t min_complete) {
-    return ratev_driver_wait_min(handle, min_complete, 0, -1);
-}
-
-int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
-    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
-    if (!d) return -RATEV_EBADF;
+int backend_wait(struct shared *s, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+    struct ratev_driver *d = driver(s);
     uint32_t started = d->queued;
     for (uint32_t k = 0; k < started; k++) {
         uint32_t i = d->queue[k];
         int32_t r = attempt(d, i, NULL);
         if (r != WAIT) finish(d, i, r);
-        else if (FILTER[d->ops[i].opcode] == EVFILT_TIMER) d->ops[i].phase = TIMING;
+        else if (WAITS[d->ops[i].opcode] == TIMER) d->ops[i].phase = TIMING;
         else watch(d, i);
     }
     d->queued = 0;
@@ -584,10 +618,12 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
         uint64_t left = now < until ? until - now : 0;
         struct timespec span = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
         int n = kevent(kq(d), d->changes, d->nchanges, d->events, CHANGES, !block ? &ZERO : until == UINT64_MAX ? NULL : &span);
+        int err = errno;
+        if (block && d->shared.timed) d->shared.idle_ns += ratev_clock_ns() - now;
         if (n < 0) {
             // A signal comes after the changes went in; other errors keep them for the next wait.
-            if (errno == EINTR) d->nchanges = 0;
-            return error_of(errno);
+            if (err == EINTR) d->nchanges = 0;
+            return error_of(err);
         }
         d->nchanges = 0;
         for (int k = 0; k < n; k++) dispatch(d, &d->events[k]);
@@ -598,9 +634,8 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
     return (int)started;
 }
 
-int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
-    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
-    if (!d) return -RATEV_EBADF;
+int backend_reap(struct shared *s, struct ratev_done *out, size_t cap) {
+    struct ratev_driver *d = driver(s);
     size_t n = 0;
     for (; d->done_head < d->done_len && n < cap && n < INT32_MAX; d->done_head++) {
         struct ratev_done done = d->done[d->done_head];

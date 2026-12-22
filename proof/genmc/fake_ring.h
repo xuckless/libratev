@@ -95,8 +95,6 @@ static long fake___NR_pwritev2(int fd, const void *iov, int n, long low, long hi
 static void *new_driver(void);
 #define calloc(n, size) new_driver()
 
-// ratev.h came in (harness.h) before uring.c renames its wait: declare the renamed one.
-int uring_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
 #include "uring.c"
 #include "common.c"
 

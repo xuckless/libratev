@@ -41,6 +41,7 @@ const struct opcode OPCODES[RATEV_OPCODES] = {
     [RATEV_STATX] = {OUT_STAT, 0, 0, 0},
     [RATEV_FTRUNCATE] = {NO_DATA, 0, 0, 0},
     [RATEV_SHUTDOWN] = {HOW, 0, 0, 0},
+    [RATEV_POLL] = {EVENTS, 0, 0, 0},
 };
 _Static_assert(sizeof(struct ratev_stat) <= STAT_ROOM, "STATX's room holds a ratev_stat");
 
@@ -66,6 +67,7 @@ static const struct kind {
     [IN_PATH] = {INWARD, 0, 0, 0, 0},
     [OUT_STAT] = {OUTWARD, 0, 0, STAT_ROOM, 0},
     [HOW] = {NOWHERE, 0, 0, 0, 0},
+    [EVENTS] = {NOWHERE, 0, 0, 0, 0},
     [KEY] = {NOWHERE, 0, 0, 0, 0},
 };
 
@@ -401,6 +403,32 @@ int backend_room(struct shared *d, const struct ratev_op *op);
     disjoint behaviors;
 */
 void backend_queue(struct shared *d, const struct ratev_op *op, struct held *held);
+// The last backend_wait's arguments and result, and backend_reap's room and result, and how many of
+// each there were: what the wait family's contracts say of the calls it makes.
+/*@ ghost
+    uint32_t wait_min_complete, wait_min_usec;
+    int64_t wait_max_ns;
+    int wait_result, waits;
+    size_t reap_cap;
+    int reap_result, reaps;
+*/
+// The backend's wait and reap: its own records, the OS's writes into held bytes, and, by `reaped`, the
+// slots it reaps. Neither has an assigns, so a caller knows only what they ensure.
+/*@ requires SHARED_OK(d);
+    ensures SHARED_OK(d);
+    ensures wait_min_complete == min_complete && wait_min_usec == min_usec && wait_max_ns == max_ns;
+    ensures wait_result == \result && waits == \old(waits) + 1 && reaps == \old(reaps);
+*/
+int backend_wait(struct shared *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
+/*@ requires SHARED_OK(d);
+    requires cap == 0 || \valid(out + (0 .. cap - 1));
+    ensures SHARED_OK(d);
+    ensures 0 <= \result <= cap;
+    ensures reap_cap == cap && reap_result == \result && reaps == \old(reaps) + 1;
+    ensures waits == \old(waits) && wait_result == \old(wait_result) && wait_min_complete == \old(wait_min_complete) &&
+        wait_min_usec == \old(wait_min_usec) && wait_max_ns == \old(wait_max_ns);
+*/
+int backend_reap(struct shared *d, struct ratev_done *out, size_t cap);
 #endif
 
 // Frees the spare buffers, the held data the OS let go of, and the tables, then the backend's
@@ -581,7 +609,6 @@ int ratev_driver_close(int64_t handle) {
 }
 
 
-
 /*@ requires table_ok;
     assigns table_lock;
     ensures table_ok;
@@ -598,6 +625,106 @@ int ratev_driver_notify(int64_t handle) {
     int result = d && table[slot].generation == generation ? backend_notify(d) : -RATEV_EBADF;
     unlock_table();
     return result;
+}
+
+/*@ // One backend_wait with these arguments, whose result the caller sees; or -RATEV_EBADF, and none.
+    predicate waited(integer result, integer before, integer min_complete, integer min_usec, integer max_ns) =
+        (result == -RATEV_EBADF && waits == before) ||
+        (waits == before + 1 && result == wait_result && wait_min_complete == min_complete && wait_min_usec == min_usec && wait_max_ns == max_ns);
+*/
+/*@ requires table_ok && ids_left && returns_live(handle);
+    ensures !\old(live(handle)) ==> \result == -RATEV_EBADF && waits == \old(waits);
+    ensures \let d = \old(drv(handle)); waits != \old(waits) ==> SHARED_OK(d);
+    ensures waited(\result, \old(waits), min_complete, min_usec, max_ns);
+*/
+int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+    struct shared *d = owned(handle);
+    return d ? backend_wait(d, min_complete, min_usec, max_ns) : -RATEV_EBADF;
+}
+
+/*@ requires table_ok && ids_left && returns_live(handle);
+    ensures !\old(live(handle)) ==> \result == -RATEV_EBADF && waits == \old(waits);
+    ensures waited(\result, \old(waits), min_complete, 0, -1);
+*/
+int ratev_driver_wait(int64_t handle, uint32_t min_complete) {
+    return ratev_driver_wait_min(handle, min_complete, 0, -1);
+}
+
+/*@ requires table_ok && ids_left && returns_live(handle);
+    requires cap == 0 || \valid(out + (0 .. cap - 1));
+    ensures !\old(live(handle)) ==> \result == -RATEV_EBADF && reaps == \old(reaps);
+    ensures \let d = \old(drv(handle)); reaps != \old(reaps) ==> SHARED_OK(d);
+    ensures (\result == -RATEV_EBADF && reaps == \old(reaps)) || (reaps == \old(reaps) + 1 && \result == reap_result && reap_cap == cap);
+    ensures \result <= cap;
+*/
+int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
+    struct shared *d = owned(handle);
+    return d ? backend_reap(d, out, cap) : -RATEV_EBADF;
+}
+
+/*@ requires table_ok && ids_left && returns_live(handle);
+    requires cap == 0 || \valid(out + (0 .. cap - 1));
+    ensures !\old(live(handle)) ==> \result == -RATEV_EBADF && waits == \old(waits) && reaps == \old(reaps);
+    ensures \let d = \old(drv(handle)); reaps != \old(reaps) ==> SHARED_OK(d);
+    ensures \result <= cap;
+    // One wait as asked, then one reap: what that reaped is the result, and never lost behind the
+    // wait's error, which shows only with none.
+    ensures (\result == -RATEV_EBADF && waits == \old(waits) && reaps == \old(reaps)) ||
+        (waited(wait_result, \old(waits), min_complete, min_usec, max_ns) && waits == \old(waits) + 1 && reaps == \old(reaps) + 1 && reap_cap == cap &&
+            \result == (reap_result > 0 ? reap_result : wait_result < 0 ? wait_result : 0));
+*/
+int ratev_driver_poll(int64_t handle, struct ratev_done *out, size_t cap, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+    struct shared *d = owned(handle);
+    if (!d) return -RATEV_EBADF;
+    int waited = backend_wait(d, min_complete, min_usec, max_ns);
+    // Also after an error: what is ready is reaped all the same, and frees the room an -EBUSY wants.
+    int got = backend_reap(d, out, cap);
+    return got || waited >= 0 ? got : waited;
+}
+
+/*@ requires SHARED_OK(d) && \valid(info) && \separated(info, d, d->held + (0 .. d->held_cap - 1), d->lent + (0 .. d->lent_cap - 1));
+    assigns *info, d->timed, d->idle_ns;
+    ensures SHARED_OK(d);
+    ensures d->timed != 0;
+    // The time blocked counts from the first call on, whatever stood there before.
+    ensures d->idle_ns == (\old(d->timed) != 0 ? \old(d->idle_ns) : 0);
+    ensures info->backend == d->backend && info->fallback == d->fallback && info->idle_ns == d->idle_ns;
+*/
+static void write_info(struct shared *d, struct ratev_info *info) {
+    if (!d->timed) d->idle_ns = 0;
+    d->timed = 1;
+    *info = (struct ratev_info){d->backend, d->fallback, d->idle_ns};
+    // Neither write reaches the tables: every slot and entry is as it was, so each stays well formed.
+    //@ assert shape(d);
+    //@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
+    //@ assert \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \at(d->lent[j], Pre);
+    //@ assert \forall integer j; 0 <= j < CLASSES * SPARES ==> d->spare[j] == \at(d->spare[j], Pre);
+    //@ assert \forall integer j; 0 <= j < CLASSES ==> d->spares[j] == \at(d->spares[j], Pre);
+    //@ assert \forall integer j; 0 <= j < d->held_cap ==> held_ok(d, j);
+    //@ assert \forall integer j; 0 <= j < d->lent_cap ==> lent_ok(d, j);
+    //@ assert \forall integer j; 0 <= j < d->held_cap ==> lent_linked(d, j);
+    //@ assert \forall integer j; 0 <= j < d->lent_cap ==> held_linked(d, j);
+    //@ assert free_head(d);
+    //@ assert \forall integer k, j; 0 <= k < CLASSES && k * SPARES <= j < k * SPARES + d->spares[k] ==> spare_ok(d, k, j);
+}
+
+// The work is write_info's, apart for the proof: the handle table stays out of its goals.
+/*@ requires table_ok && ids_left && returns_live(handle);
+    requires info != \null && size >= sizeof(struct ratev_info) ==> \valid(info) && (live(handle) ==>
+        \separated(info, drv(handle), drv(handle)->held + (0 .. drv(handle)->held_cap - 1), drv(handle)->lent + (0 .. drv(handle)->lent_cap - 1)));
+    ensures \result == sizeof(struct ratev_info) || \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
+    ensures !\old(live(handle)) ==> \result == -RATEV_EBADF;
+    ensures \result == -RATEV_EINVAL ==> info == \null || size < sizeof(struct ratev_info);
+    ensures \result > 0 ==> info != \null && size >= sizeof(struct ratev_info);
+    ensures \let d = \old(drv(handle)); \result > 0 ==> SHARED_OK(d) && d->timed != 0;
+    ensures \let d = \old(drv(handle)); \result > 0 ==> info->backend == d->backend && info->fallback == d->fallback && info->idle_ns == d->idle_ns;
+*/
+int ratev_driver_info(int64_t handle, struct ratev_info *info, size_t size) {
+    struct shared *d = owned(handle);
+    if (!d) return -RATEV_EBADF;
+    if (!info || size < sizeof *info) return -RATEV_EINVAL;
+    write_info(d, info);
+    return sizeof *info;
 }
 
 // The held slot for `user`, grown to fit, or NULL when memory is out. Apart from push for the
@@ -1089,10 +1216,14 @@ static void hold(struct shared *d, struct held *held, struct held h) {
     /*@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_); */
 }
 
+// 64 bits wide, as O_WRITES: what a POLL may ask for.
+#define POLL_ASKS ((uint64_t)RATEV_POLL_READ | RATEV_POLL_WRITE | RATEV_POLL_PEER_HUP)
 /*@ predicate opens_ok(struct ratev_op op, uint8_t *data, integer data_len) =
         OPCODES[op.opcode].data != IN_PATH || (path_ok(data, data_len) && flags_ok(op.len));
     // SHUTDOWN names the read half, the write half or both.
     predicate halves_ok(struct ratev_op op) = OPCODES[op.opcode].data != HOW || 1 <= op.len <= 3;
+    // POLL asks for one event at least, and for none but READ, WRITE and PEER_HUP.
+    predicate events_ok(struct ratev_op op) = OPCODES[op.opcode].data != EVENTS || (op.len != 0 && (op.len & (UINT64_MAX - POLL_ASKS)) == 0);
     // Op `user` holds bytes at .. at + len of lent buffer `id`.
     predicate lent_at(struct shared *d, uint64_t user, integer id, integer at, integer len) =
         \let h = d->held[(uint32_t)user];
@@ -1173,8 +1304,9 @@ static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *d
     ensures \old(op->opcode < RATEV_OPCODES && !len_ok(*op, data, data_len, id)) ==> \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
     ensures \old(op->opcode < RATEV_OPCODES && !opens_ok(*op, data, data_len)) ==> \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
     ensures \old(op->opcode < RATEV_OPCODES && !halves_ok(*op)) ==> \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
+    ensures \old(op->opcode < RATEV_OPCODES && !events_ok(*op)) ==> \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
     ensures \result == 0 ==> \old(op->opcode < RATEV_OPCODES && !reserved(op->user) && len_ok(*op, data, data_len, id) &&
-        opens_ok(*op, data, data_len) && halves_ok(*op) && !(KINDS[OPCODES[op->opcode].data].way != NOWHERE && no_slot(op->user)));
+        opens_ok(*op, data, data_len) && halves_ok(*op) && events_ok(*op) && !(KINDS[OPCODES[op->opcode].data].way != NOWHERE && no_slot(op->user)));
     ensures \result == 0 && \old(KINDS[OPCODES[op->opcode].data].way != NOWHERE) ==>
         holds(d, \old(op->user)) && d->held[(uint32_t)\old(op->user)].phase == IN_OS;
     // A lent op's bytes are the lent buffer's from `at`, none past its size.
@@ -1188,6 +1320,7 @@ static int push(struct shared *d, const struct ratev_op *op, const uint8_t *data
     if (len < 0) return (int)len;
     if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len))) return -RATEV_EINVAL;
     if (kind == HOW && (!op->len || op->len > (RATEV_SHUT_READ | RATEV_SHUT_WRITE))) return -RATEV_EINVAL;
+    if (kind == EVENTS && (!op->len || (op->len & ~POLL_ASKS))) return -RATEV_EINVAL;
     // CONTRACT.md's order: the users the driver keeps before the address, an op with data's
     // user that keys no slot after it.
     bad = check_user(op->user, NOWHERE);

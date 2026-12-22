@@ -143,6 +143,7 @@ static void joined(const char *name, pid_t child) {
 #endif
 
 static int pipe_fds[2];
+#define MS(n) ((int64_t)(n) * 1000000)
 static const int64_t ONE_MS[2] = {0, 1000000};
 static const int64_t ONE_S[2] = {1, 0};
 // Nanoseconds past a whole second: a time all the same. And a negative one: none.
@@ -273,6 +274,11 @@ static void rejects(int64_t d) {
         {"shutdown of neither half", {.opcode = RATEV_SHUTDOWN}, NULL, 0, -RATEV_EINVAL},
         {"shutdown of a third half", {.opcode = RATEV_SHUTDOWN, .len = 4}, NULL, 0, -RATEV_EINVAL},
         {"shutdown past 32 bits", {.opcode = RATEV_SHUTDOWN, .len = 1ull << 32 | RATEV_SHUT_WRITE}, NULL, 0, -RATEV_EINVAL},
+        {"poll for nothing", {.opcode = RATEV_POLL}, NULL, 0, -RATEV_EINVAL},
+        {"poll for an event no OS has", {.opcode = RATEV_POLL, .len = RATEV_POLL_READ | 2}, NULL, 0, -RATEV_EINVAL},
+        {"poll for an error, which wakes it anyway", {.opcode = RATEV_POLL, .len = RATEV_POLL_READ | RATEV_POLL_ERROR}, NULL, 0, -RATEV_EINVAL},
+        {"poll for a hang-up, the same", {.opcode = RATEV_POLL, .len = RATEV_POLL_HUP}, NULL, 0, -RATEV_EINVAL},
+        {"poll past 32 bits", {.opcode = RATEV_POLL, .len = 1ull << 32 | RATEV_POLL_READ}, NULL, 0, -RATEV_EINVAL},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         CHECK(rows[i].name, ratev_driver_push(d, &rows[i].op, rows[i].in, rows[i].in_len), rows[i].want);
@@ -480,6 +486,8 @@ static void close_cuts_off(int64_t d) {
     } rows[] = {
         {"recv cut off by close", {.user = 1, .opcode = RATEV_RECV, .len = 8}, 0, 1, -RATEV_ECANCELED, 0},
         {"readable cut off by close", {.user = 1, .opcode = RATEV_READABLE}, 0, 1, -RATEV_ECANCELED, 0},
+        {"poll cut off by close", {.user = 1, .opcode = RATEV_POLL, .len = RATEV_POLL_READ | RATEV_POLL_PEER_HUP}, 0, 1, -RATEV_ECANCELED, 0},
+        {"poll of the hang-up alone cut off by close", {.user = 1, .opcode = RATEV_POLL, .len = RATEV_POLL_PEER_HUP}, 0, 1, -RATEV_ECANCELED, 0},
         {"recv done before close", {.user = 1, .opcode = RATEV_RECV, .len = 8}, 1, 1, 5, 0},
         {"failed close cuts nothing", {.user = 1, .opcode = RATEV_RECV, .len = 8}, 0, 0, -RATEV_ECANCELED, -RATEV_EBADF},
         {"recvfrom cut off by close", {.user = 1, .opcode = RATEV_RECVFROM, .len = 8}, 0, 1, -RATEV_ECANCELED, 0},
@@ -1850,6 +1858,179 @@ static void drains(void) {
     }
 }
 
+// Waits and reaps for `ms` ms, storing results by user, and gives the users that completed as bits.
+static unsigned completes(int64_t d, int32_t *results, int ms) {
+    unsigned bits = 0;
+    uint64_t end = ratev_clock_ns() + (uint64_t)ms * 1000000;
+    for (int64_t left; (left = (int64_t)(end - ratev_clock_ns())) > 0;) {
+        struct ratev_done done[8];
+        int n = ratev_driver_poll(d, done, 8, 1, 0, left);
+        for (int k = 0; k < n; k++) {
+            bits |= 1u << done[k].user;
+            results[done[k].user] = done[k].result;
+            ratev_driver_take(d, done[k].user, NULL, 0);
+        }
+    }
+    return bits;
+}
+
+// What a test does to a connected pair, whose first end the ops are on.
+enum act { NOTHING, FEED, FILL, DRAIN, HALF, GONE, CANCELS };
+static void act(int64_t d, enum act what, int pair[2]) {
+    char bytes[4096];
+    struct ratev_op cancel = {.user = 0, .opcode = RATEV_CANCEL, .addr = 1};
+    switch (what) {
+    case NOTHING: break;
+    case FEED: CHECK("a byte", t_write(pair[1], "x", 1), 1); break;
+    case FILL: t_fill(pair[0]); break;
+    case DRAIN:
+        t_nonblock(pair[1]);
+        while (t_read(pair[1], bytes, sizeof bytes) > 0) {}
+        break;
+    case HALF: CHECK("the peer ends its sending", shutdown(pair[1], 1), 0); break;
+    case GONE: t_close(pair[1]); break;
+    case CANCELS: CHECK("cancel", ratev_driver_push(d, &cancel, NULL, 0), 0); break;
+    }
+}
+
+// POLL (CONTRACT.md §8), one a row, on one end of a connected pair: `before` is done to the pair, the
+// POLL pushed, and it completes at once, or, if there is a `later`, only once that is done. Its result
+// has one of `want`, and nothing the row didn't ask for but ERROR, HUP and ([uring]) PEER_HUP.
+static void polls(int64_t d) {
+    enum { READ = RATEV_POLL_READ, WRITE = RATEV_POLL_WRITE, PEER_HUP = RATEV_POLL_PEER_HUP, OVER = RATEV_POLL_HUP | RATEV_POLL_ERROR };
+    static const struct {
+        const char *name;
+        uint32_t asks;
+        enum act before, later;
+        int32_t want; // events, or a CANCEL's -ECANCELED
+    } rows[] = {
+        {"poll: a byte waits", READ, FEED, NOTHING, READ},
+        {"poll: a byte comes", READ, NOTHING, FEED, READ},
+        {"poll: room to write", WRITE, NOTHING, NOTHING, WRITE},
+        {"poll: room to write again", WRITE, FILL, DRAIN, WRITE},
+        {"poll: either, with room", READ | WRITE, NOTHING, NOTHING, WRITE},
+        {"poll: either, full, a byte comes", READ | WRITE, FILL, FEED, READ},
+        {"poll: either, full, room comes", READ | WRITE, FILL, DRAIN, WRITE},
+        {"poll: the peer's end is a read's", READ, HALF, NOTHING, READ},
+        {"poll: the peer has hung up", PEER_HUP, HALF, NOTHING, PEER_HUP},
+        {"poll: the peer hangs up", PEER_HUP, NOTHING, HALF, PEER_HUP},
+        {"poll: bytes are no hang-up", PEER_HUP, FEED, HALF, PEER_HUP},
+        {"poll: the peer's end is no room", WRITE, FILL, HALF, -RATEV_ECANCELED},
+        {"poll: the peer is gone, to read", READ, GONE, NOTHING, READ | OVER},
+        {"poll: the peer is gone, to write", READ | WRITE, GONE, NOTHING, WRITE | OVER},
+        {"poll: cancelled", READ | PEER_HUP, NOTHING, CANCELS, -RATEV_ECANCELED},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        int pair[2];
+        CHECK(name, t_socketpair(pair), 0);
+        act(d, rows[i].before, pair);
+        struct ratev_op op = {.user = 1, .opcode = RATEV_POLL, .fd = pair[0], .len = rows[i].asks};
+        CHECK(name, ratev_driver_push(d, &op, NULL, 0), 0);
+        int32_t results[2] = {0, NOT_YET};
+        if (rows[i].later) CHECK(name, completes(d, results, 30), 0);
+        act(d, rows[i].later, pair);
+        // Still waiting on what it didn't ask for: only a CANCEL ends it.
+        if (rows[i].want == -RATEV_ECANCELED && rows[i].later != CANCELS) {
+            CHECK(name, completes(d, results, 30), 0);
+            act(d, CANCELS, pair);
+        }
+        for (int tries = 0; results[1] == NOT_YET && tries < 100; tries++) completes(d, results, 20);
+        completes(d, results, 1); // and the CANCEL's own
+        if (rows[i].want < 0) {
+            CHECK(name, results[1], rows[i].want);
+        } else {
+            CHECK(name, results[1] > 0 && (results[1] & rows[i].want), 1);
+            CHECK(name, results[1] & ~(int32_t)(rows[i].asks | OVER | PEER_HUP), 0);
+        }
+        t_close(pair[0]);
+        if (rows[i].before != GONE) t_close(pair[1]);
+    }
+}
+
+// Ops waiting together on one socket: POLLs with masks of their own, a RECV and a SEND beside them.
+// After each step the ops in `ends` have completed, and none in neither `ends` nor `may`: a POLL beside a
+// RECV that takes the byte may see it or not.
+static void polls_together(int64_t d) {
+    enum { READ = RATEV_POLL_READ, WRITE = RATEV_POLL_WRITE, PEER_HUP = RATEV_POLL_PEER_HUP };
+    static const struct {
+        const char *name;
+        struct { uint32_t opcode, len; } ops[5]; // users 1 to 5
+        struct { enum act act; unsigned ends, may; } steps[4];
+    } rows[] = {
+        {"polls with masks of their own",
+         {{RATEV_POLL, READ}, {RATEV_POLL, WRITE}, {RATEV_POLL, PEER_HUP}, {RATEV_POLL, READ | PEER_HUP}, {RATEV_READABLE, 0}},
+         {{NOTHING, 1 << 2, 0}, {FEED, 1 << 1 | 1 << 4 | 1 << 5, 0}, {HALF, 1 << 3, 0}}},
+        {"a hang-up poll first, then readers",
+         {{RATEV_POLL, PEER_HUP}, {RATEV_POLL, READ}, {RATEV_POLL, READ}},
+         {{FEED, 1 << 2 | 1 << 3, 0}, {HALF, 1 << 1, 0}}},
+        {"polls beside a recv",
+         {{RATEV_RECV, 1}, {RATEV_POLL, READ}, {RATEV_POLL, WRITE}, {RATEV_POLL, PEER_HUP}},
+         {{NOTHING, 1 << 3, 0}, {FEED, 1 << 1, 1 << 2}, {HALF, 1 << 4, 1 << 2}}},
+        {"polls beside a send",
+         {{RATEV_SEND, 1}, {RATEV_POLL, WRITE}, {RATEV_POLL, READ}},
+         {{FILL, 0, 0}, {FEED, 1 << 3, 0}, {DRAIN, 1 << 1 | 1 << 2, 0}}},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        int pair[2];
+        int32_t results[6];
+        CHECK(name, t_socketpair(pair), 0);
+        if (rows[i].steps[0].act == FILL) act(d, FILL, pair);
+        for (int k = 0; k < 5 && rows[i].ops[k].opcode; k++) {
+            struct ratev_op op = {.user = (uint64_t)k + 1, .opcode = rows[i].ops[k].opcode, .fd = pair[0], .len = rows[i].ops[k].len};
+            CHECK(name, ratev_driver_push(d, &op, (const uint8_t *)"y", 1), 0);
+        }
+        unsigned seen = 0, due = 0, may = 0;
+        for (int s = 0; s < 4 && (rows[i].steps[s].ends || rows[i].steps[s].act); s++) {
+            if (rows[i].steps[s].act != FILL) act(d, rows[i].steps[s].act, pair);
+            due |= rows[i].steps[s].ends;
+            may |= rows[i].steps[s].may;
+            seen |= completes(d, results, 40);
+            for (int tries = 0; (seen & due) != due && tries < 100; tries++) seen |= completes(d, results, 20);
+            CHECK(name, seen & ~may, due & ~may);
+        }
+        for (int k = 0; k < 5; k++) {
+            if (seen & 1u << (k + 1)) CHECK(name, results[k + 1] > 0, 1);
+            CHECK(name, rows[i].ops[k].opcode && !(seen & 1u << (k + 1)), 0);
+        }
+        t_close(pair[0]);
+        t_close(pair[1]);
+    }
+}
+
+// POLL on a pipe's ends: its other end closed is an end to read or an error to write. [iocp]: a pipe
+// tells of nothing but READ, and nothing tells of a hang-up alone everywhere.
+static void polls_pipe(int64_t d) {
+#ifdef _WIN32
+#define PIPE_WRITES (-RATEV_EOPNOTSUPP)
+#else
+#define PIPE_WRITES RATEV_POLL_WRITE
+#endif
+    enum { OVER = RATEV_POLL_HUP | RATEV_POLL_ERROR };
+    static const struct {
+        const char *name;
+        int end, closes; // the end polled, and whether the other is closed first
+        uint32_t asks;
+        int32_t want; // one of these events, or an error
+    } rows[] = {
+        {"poll: a pipe with room", 1, 0, RATEV_POLL_WRITE, PIPE_WRITES},
+        {"poll: a pipe whose writer closed", 0, 1, RATEV_POLL_READ, RATEV_POLL_READ | OVER},
+        {"poll: a pipe whose reader closed", 1, 1, RATEV_POLL_WRITE, PIPE_WRITES < 0 ? PIPE_WRITES : PIPE_WRITES | OVER},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        int fds[2];
+        CHECK(rows[i].name, t_pipe(fds), 0);
+        if (rows[i].closes) t_close(fds[!rows[i].end]);
+        struct call call = {.op = {.opcode = RATEV_POLL, .fd = fds[rows[i].end], .len = rows[i].asks}};
+        int32_t result, taken;
+        run(d, &call, 1, &result, &taken);
+        CHECK(rows[i].name, rows[i].want < 0 ? result == rows[i].want : result > 0 && (result & rows[i].want), 1);
+        t_close(fds[rows[i].end]);
+        if (!rows[i].closes) t_close(fds[!rows[i].end]);
+    }
+}
+
 static void *notify_later(void *driver) {
     usleep(20000);
     ratev_driver_notify(*(int64_t *)driver);
@@ -1889,26 +2070,113 @@ static void notify_wakes_wait(int64_t d) {
 }
 
 // A notify ends the next wait that may block, whatever came between: each row's steps, then such a
-// wait, which returns at once. The steps: n a notify; 0 a wait with min_complete 0; z one with max_ns
-// 0; r a reap; b a wait that may block, which the notify before it ends.
+// wait, by wait_min and by ratev_driver_poll, which returns at once with nothing. The steps: n a notify;
+// 0 a wait with min_complete 0; z one with max_ns 0; r a reap; b a wait that may block, which the notify
+// before it ends; o, p and q the polls like 0, z and b; c a poll with room for no completion, like z.
 static void wakes_kept(int64_t d) {
-    static const char *const rows[] = {"n", "n0r", "n0r0r", "nn0r", "nn0r0", "nzr", "nzrz", "nbn", "nbnr", "nbrnr", "nbnr0rz"};
-    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+    static const char *const rows[] = {"n", "n0r", "n0r0r", "nn0r", "nn0r0", "nzr", "nzrz", "nbn", "nbnr", "nbrnr", "nbnr0rz",
+                                       "no", "np", "npp", "nnp", "nopc", "ncr", "nqn", "nqnp", "nqnnpr", "nznp"};
+    for (size_t i = 0; i < 2 * sizeof rows / sizeof *rows; i++) {
+        const char *row = rows[i / 2];
         struct ratev_done done[4];
-        for (const char *step = rows[i]; *step; step++) {
+        for (const char *step = row; *step; step++) {
             switch (*step) {
-            case 'n': CHECK(rows[i], ratev_driver_notify(d), 0); break;
-            case '0': CHECK(rows[i], ratev_driver_wait(d, 0) >= 0, 1); break;
-            case 'z': CHECK(rows[i], ratev_driver_wait_min(d, 1, 0, 0) >= 0, 1); break;
-            case 'r': CHECK(rows[i], ratev_driver_reap(d, done, 4), 0); break;
-            case 'b': CHECK(rows[i], ratev_driver_wait_min(d, 1, 0, 5000000000) >= 0, 1); break;
+            case 'n': CHECK(row, ratev_driver_notify(d), 0); break;
+            case '0': CHECK(row, ratev_driver_wait(d, 0) >= 0, 1); break;
+            case 'z': CHECK(row, ratev_driver_wait_min(d, 1, 0, 0) >= 0, 1); break;
+            case 'r': CHECK(row, ratev_driver_reap(d, done, 4), 0); break;
+            case 'b': CHECK(row, ratev_driver_wait_min(d, 1, 0, 5000000000) >= 0, 1); break;
+            case 'o': CHECK(row, ratev_driver_poll(d, done, 4, 0, 0, -1), 0); break;
+            case 'p': CHECK(row, ratev_driver_poll(d, done, 4, 1, 0, 0), 0); break;
+            case 'q': CHECK(row, ratev_driver_poll(d, done, 4, 1, 0, 5000000000), 0); break;
+            case 'c': CHECK(row, ratev_driver_poll(d, NULL, 0, 1, 0, 0), 0); break;
             }
         }
         uint64_t start = ratev_clock_ns();
-        CHECK(rows[i], ratev_driver_wait_min(d, 1, 0, 2000000000) >= 0, 1);
-        CHECK(rows[i], ratev_clock_ns() - start < 1000000000, 1);
-        CHECK(rows[i], ratev_driver_reap(d, done, 4), 0);
+        if (i % 2) CHECK(row, ratev_driver_poll(d, done, 4, 1, 0, 2000000000), 0);
+        else CHECK(row, ratev_driver_wait_min(d, 1, 0, 2000000000) >= 0, 1);
+        CHECK(row, ratev_clock_ns() - start < 1000000000, 1);
+        CHECK(row, ratev_driver_reap(d, done, 4), 0);
     }
+}
+
+// ratev_driver_poll's completions: each row pushes `nops` NOPs, then polls with room for `cap`, for
+// `min_complete`, and no time bound: a call that blocks for what another left ready would hang.
+static void poll_reaps(int64_t d) {
+    static const struct {
+        const char *name;
+        int nops;
+        size_t cap;
+        uint32_t min_complete;
+        int want;
+    } rows[] = {
+        {"poll submits and reaps", 1, 4, 1, 1},
+        {"poll reaps no more than cap", 3, 2, 3, 2},
+        {"what is left is ready at once", 0, 4, 1, 1},
+        {"no room reaps nothing", 1, 0, 1, 0},
+        {"and loses nothing", 0, 4, 1, 1},
+        {"it counts what was ready before", 1, 1, 1, 1},
+        {"more than was asked for", 4, 8, 1, 4},
+        {"nothing in flight, nothing asked", 0, 4, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        struct ratev_op nop = {.user = 7, .opcode = RATEV_NOP};
+        struct ratev_done done[8];
+        for (int k = 0; k < rows[i].nops; k++) CHECK(rows[i].name, ratev_driver_push(d, &nop, NULL, 0), 0);
+        // [epoll], [kqueue], [iocp] a NOP completes as it is submitted; [uring] so does the kernel's.
+        int n = ratev_driver_poll(d, done, rows[i].cap, rows[i].min_complete, 0, -1);
+        CHECK(rows[i].name, n, rows[i].want);
+        for (int k = 0; k < n; k++) CHECK(rows[i].name, done[k].user == 7 && done[k].result == 0, 1);
+    }
+}
+
+// The backend this process runs on, as ratev_driver_info names it.
+#ifdef __linux__
+static int on_uring(void);
+#define BACKEND (on_uring() ? RATEV_BACKEND_URING : RATEV_BACKEND_EPOLL)
+#elif defined(_WIN32)
+#define BACKEND RATEV_BACKEND_IOCP
+#else
+#define BACKEND RATEV_BACKEND_KQUEUE
+#endif
+
+// ratev_driver_info: the backend, and the time waits blocked since the first call, on a driver of its own.
+static void infos(void) {
+    int64_t d = ratev_driver_open(8);
+    struct { struct ratev_info info; uint8_t newer[8]; } later = {.newer = "newer"};
+    struct ratev_info info = {0};
+    struct ratev_done done[8];
+    CHECK("info: too small", ratev_driver_info(d, &info, sizeof info - 1), -RATEV_EINVAL);
+    CHECK("info: nowhere", ratev_driver_info(d, NULL, sizeof info), -RATEV_EINVAL);
+    CHECK("a wait before the count", ratev_driver_poll(d, done, 8, 1, 0, MS(20)), 0);
+    CHECK("info", ratev_driver_info(d, &info, sizeof info), sizeof info);
+    CHECK("info: the backend", info.backend, BACKEND);
+    // Only Linux falls back, and only unforced.
+    CHECK("info: the fallback", info.fallback == -RATEV_EPERM || info.fallback == -RATEV_ENOSYS,
+          info.backend == RATEV_BACKEND_EPOLL && !getenv("RATEV_BACKEND"));
+    CHECK("info: the first call starts the count", info.idle_ns, 0);
+    CHECK("info: a newer binding's struct", ratev_driver_info(d, &later.info, sizeof later), sizeof info);
+    CHECK("info: past what it filled", memcmp(later.newer, "newer", 6), 0);
+    // Blocked 50 ms: by a wait, by a poll. Neither polls with no time nor ops that complete at once block.
+    for (int k = 0; k < 2; k++) {
+        uint64_t was = info.idle_ns, start = ratev_clock_ns();
+        if (k) CHECK("a blocking poll", ratev_driver_poll(d, done, 8, 1, 0, MS(50)), 0);
+        else CHECK("a blocking wait", ratev_driver_wait_min(d, 1, 0, MS(50)) >= 0, 1);
+        uint64_t took = ratev_clock_ns() - start;
+        ratev_driver_info(d, &info, sizeof info);
+        CHECK("info: the time blocked", info.idle_ns - was >= 40000000 && info.idle_ns - was <= took, 1);
+    }
+    uint64_t was = info.idle_ns;
+    for (int k = 0; k < 100; k++) {
+        struct ratev_op nop = {.opcode = RATEV_NOP};
+        CHECK("a poll with no time", ratev_driver_poll(d, done, 8, 1, 0, 0), 0);
+        ratev_driver_push(d, &nop, NULL, 0);
+        CHECK("a nop at once", ratev_driver_poll(d, done, 8, 1, 0, -1), 1);
+    }
+    ratev_driver_info(d, &info, sizeof info);
+    CHECK("info: work is not idle", info.idle_ns, was);
+    CHECK("close", ratev_driver_close(d), 0);
+    CHECK("info: a closed driver", ratev_driver_info(d, &info, sizeof info), -RATEV_EBADF);
 }
 
 // wait_min (CONTRACT.md §9): one row's arrivals, a byte on each of two socket pairs at so
@@ -1917,7 +2185,6 @@ static void wakes_kept(int64_t d) {
 // `reaped` of the RECVs and take between `low` and `high` µs. The rest are then waited out.
 // Bytes, not TIMEOUTs: [uring] a TIMEOUT that fires ends any wait. Timings have room for a
 // loaded machine.
-#define MS(n) ((int64_t)(n) * 1000000)
 
 struct gather {
     const char *name;
@@ -1957,9 +2224,10 @@ static void *feeder(void *arg) {
     return NULL;
 }
 
+// Each row twice: by wait_min and reap, and by ratev_driver_poll.
 static void gathers(int64_t d, const struct gather *rows, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        const struct gather *row = &rows[i];
+    for (size_t i = 0; i < 2 * n; i++) {
+        const struct gather *row = &rows[i / 2];
         struct feed f = {row, d, {{-1, -1}, {-1, -1}}, 0};
         int32_t results[3] = {0, row->arrivals[0] ? NOT_YET : 0, row->arrivals[1] ? NOT_YET : 0};
         for (int k = 0; k < 2; k++) {
@@ -1973,10 +2241,12 @@ static void gathers(int64_t d, const struct gather *rows, size_t n) {
         pthread_t thread;
         f.start = ratev_clock_ns();
         pthread_create(&thread, NULL, feeder, &f);
-        CHECK(row->name, ratev_driver_wait_min(d, row->min_complete, row->min_usec, row->max_ns) >= 0, 1);
-        uint64_t took = (ratev_clock_ns() - f.start) / 1000;
         struct ratev_done done[4];
-        int got = ratev_driver_reap(d, done, 4);
+        int got = i % 2 ? ratev_driver_poll(d, done, 4, row->min_complete, row->min_usec, row->max_ns)
+                        : ratev_driver_wait_min(d, row->min_complete, row->min_usec, row->max_ns);
+        uint64_t took = (ratev_clock_ns() - f.start) / 1000;
+        CHECK(row->name, got >= 0, 1);
+        if (i % 2 == 0) got = ratev_driver_reap(d, done, 4);
         for (int k = 0; k < got; k++) {
             results[done[k].user] = done[k].result;
             ratev_driver_take(d, done[k].user, NULL, 0);
@@ -2022,6 +2292,9 @@ static void *intrude(void *driver) {
     CHECK("push from another thread", ratev_driver_push(d, &nop, NULL, 0), -RATEV_EBADF);
     CHECK("wait from another thread", ratev_driver_wait(d, 0), -RATEV_EBADF);
     CHECK("reap from another thread", ratev_driver_reap(d, done, 1), -RATEV_EBADF);
+    CHECK("poll from another thread", ratev_driver_poll(d, done, 1, 0, 0, 0), -RATEV_EBADF);
+    struct ratev_info info;
+    CHECK("info from another thread", ratev_driver_info(d, &info, sizeof info), -RATEV_EBADF);
     CHECK("take from another thread", ratev_driver_take(d, 0, NULL, 0), -RATEV_EBADF);
     CHECK("close from another thread", ratev_driver_close(d), -RATEV_EBADF);
     CHECK("notify from another thread", ratev_driver_notify(d), 0);
@@ -2062,6 +2335,9 @@ static void handles(int64_t d) {
     CHECK("open another", other >= 0, 1);
     CHECK("close it", ratev_driver_close(other), 0);
     CHECK("closed handle push", ratev_driver_push(other, &nop, NULL, 0), -RATEV_EBADF);
+    CHECK("closed handle wait", ratev_driver_wait(other, 0), -RATEV_EBADF);
+    CHECK("closed handle reap", ratev_driver_reap(other, done, 4), -RATEV_EBADF);
+    CHECK("closed handle poll", ratev_driver_poll(other, done, 4, 1, 0, -1), -RATEV_EBADF);
     CHECK("closed handle notify", ratev_driver_notify(other), -RATEV_EBADF);
     CHECK("closed twice", ratev_driver_close(other), -RATEV_EBADF);
     int64_t again = ratev_driver_open(8);
@@ -2341,6 +2617,36 @@ static void broken_pipe(void) {
     }
 }
 
+// A signal ends a ratev_driver_poll with -EINTR, and uses no notify up: one that comes after ends the
+// next. With a completion ready it gives that instead.
+static void no_op(int sig) {
+    (void)sig;
+}
+static void *signal_later(void *thread) {
+    usleep(30000);
+    pthread_kill(*(pthread_t *)thread, SIGUSR1);
+    return NULL;
+}
+static void signalled(int64_t d) {
+    struct sigaction handler = {.sa_handler = no_op}, was;
+    sigaction(SIGUSR1, &handler, &was);
+    pthread_t self = pthread_self(), thread;
+    struct ratev_done done[4];
+    pthread_create(&thread, NULL, signal_later, &self);
+    CHECK("a signal ends a poll", ratev_driver_poll(d, done, 4, 1, 0, 5000000000), -RATEV_EINTR);
+    pthread_join(thread, NULL);
+    CHECK("notify after a signal", ratev_driver_notify(d), 0);
+    uint64_t start = ratev_clock_ns();
+    CHECK("a notify after a signal", ratev_driver_poll(d, done, 4, 1, 0, 2000000000), 0);
+    CHECK("a notify after a signal", ratev_clock_ns() - start < 1000000000, 1);
+    struct ratev_op nop = {.user = 7, .opcode = RATEV_NOP};
+    CHECK("push", ratev_driver_push(d, &nop, NULL, 0), 0);
+    pthread_create(&thread, NULL, signal_later, &self);
+    CHECK("a completion beside a signal", ratev_driver_poll(d, done, 4, 2, 0, 5000000000), 1);
+    pthread_join(thread, NULL);
+    sigaction(SIGUSR1, &was, NULL);
+}
+
 // A fork: the child has none of the parent's drivers. Every call on the inherited handle gives -EBADF
 // there, a driver of its own works, and the parent's queue is as it was. The child's drivers take the
 // parent's slots, `lender`'s the second, and lend on from their serials: an inherited id frees nothing.
@@ -2391,6 +2697,9 @@ static void passed_fds(int64_t d) {
     (void)d;
 }
 static void broken_pipe(void) {}
+static void signalled(int64_t d) {
+    (void)d;
+}
 static void forks(int64_t d) {
     (void)d;
 }
@@ -2514,10 +2823,14 @@ static void files(int64_t d) {
         {"truncate to 5", RATEV_FTRUNCATE, FILE_, 0, 5, NULL, 0, 0, NULL, 0},
         {"its length after", RATEV_STATX, FILE_, 0, 0, NULL, 0, sizeof(struct ratev_stat), NULL, 5},
         {"what is left of it", RATEV_READ, FILE_, 64, 0, NULL, 0, 5, "hello", 0},
+        {"a file is always ready", RATEV_POLL, FILE_, RATEV_POLL_READ | RATEV_POLL_WRITE, 0, NULL, 0, RATEV_POLL_READ | RATEV_POLL_WRITE, NULL, 0},
+        {"and at its end", RATEV_READABLE, FILE_, 0, 0, NULL, 0, RATEV_POLL_READ, NULL, 0},
+        {"but has no peer", RATEV_POLL, FILE_, RATEV_POLL_PEER_HUP, 0, NULL, 0, -RATEV_EINVAL, NULL, 0},
         {"truncate to grow it", RATEV_FTRUNCATE, FILE_, 0, 4096, NULL, 0, 0, NULL, 0},
         {"its length grown", RATEV_STATX, FILE_, 0, 0, NULL, 0, sizeof(struct ratev_stat), NULL, 4096},
         {"truncate to a length past off_t's", RATEV_FTRUNCATE, FILE_, 0, UINT64_MAX, NULL, 0, -RATEV_EINVAL, NULL, 0},
         {"close it", RATEV_CLOSE, FILE_, 0, 0, NULL, 0, 0, NULL, 0},
+        {"poll it closed", RATEV_POLL, FILE_, RATEV_POLL_WRITE, 0, NULL, 0, -RATEV_EBADF, NULL, 0},
         {"open it to read", RATEV_OPENAT, FILE_, RATEV_O_READ, 0, NULL, 0, OPENED, NULL, 0},
         {"its bytes are kept", RATEV_READ, FILE_, 5, 0, NULL, 0, 5, "hello", 0},
         {"no write to a file opened to read", RATEV_WRITE, FILE_, 0, 0, "x", 1, -RATEV_EBADF, NULL, 0},
@@ -2547,8 +2860,8 @@ static void files(int64_t d) {
         int32_t result, taken;
         run(d, &call, 1, &result, &taken);
 #ifdef _WIN32
-        // No OPENAT opened a file, so READ, WRITE and CLOSE meet fd -1.
-        CHECK(rows[i].name, result, rows[i].opcode >= RATEV_OPENAT ? -RATEV_EOPNOTSUPP : -RATEV_EBADF);
+        // No OPENAT opened a file, so the other ops meet fd -1.
+        CHECK(rows[i].name, result, rows[i].opcode >= RATEV_OPENAT && rows[i].opcode <= RATEV_FTRUNCATE ? -RATEV_EOPNOTSUPP : -RATEV_EBADF);
         continue;
 #endif
         CHECK(rows[i].name, rows[i].want == OPENED ? result >= 0 : result == rows[i].want, 1);
@@ -2631,6 +2944,10 @@ static void probe_falls_back(void) {
             epoll |= readlink(path, link, sizeof link - 1) > 0 && strstr(link, "eventpoll") != NULL;
         }
         CHECK("falls back to epoll", epoll, 1);
+        struct ratev_info info;
+        CHECK("info after the fallback", ratev_driver_info(d, &info, sizeof info), sizeof info);
+        CHECK("the backend after the fallback", info.backend, RATEV_BACKEND_EPOLL);
+        CHECK("why it fell back", info.fallback, -RATEV_ENOSYS);
         struct call nop = {.op = {.opcode = RATEV_NOP}};
         int32_t result = 1, taken;
         run(d, &nop, 1, &result, &taken);
@@ -2847,9 +3164,15 @@ int main(void) {
     send_zc_cut(d);
     reused_fd(d);
     stale_file(d);
+    polls(d);
+    polls_together(d);
+    polls_pipe(d);
     notify_wakes_wait(d);
     wakes_kept(d);
+    poll_reaps(d);
     waits_min(d);
+    signalled(d);
+    infos();
     late_close(d);
     lingers(d);
     passed_fds(d);

@@ -83,7 +83,7 @@ them and `make test` runs each against [examples/smoke.c](examples/smoke.c): eig
 | [state_machine.c](examples/state_machine.c) | Stackless: one phase per connection, one transition function, as a compiled `async fn` |
 | [callbacks.c](examples/callbacks.c) | Callbacks: each op pushed with the function to call, as libuv |
 | [coroutines.c](examples/coroutines.c) | Stackful coroutines on `ucontext`: straight-line code per connection, as Go or Lua |
-| [readiness.c](examples/readiness.c) | A readiness loop: READABLE, then the program's own non-blocking `recv`, as epoll or mio |
+| [readiness.c](examples/readiness.c) | A readiness loop: POLL, then the program's own non-blocking `recv` and `send`, as epoll, mio, or a library that does its own I/O |
 
 ## Docs
 
@@ -99,7 +99,7 @@ The proofs and checks, all in the Makefile: `make prove`, `make prove-vacuity`, 
 
 ## Status
 
-ABI 2.7, numbered on from the driver it was inside ratio. CI builds and tests it on Linux (io_uring and epoll), macOS,
+ABI 2.8, numbered on from the driver it was inside ratio. CI builds and tests it on Linux (io_uring and epoll), macOS,
 FreeBSD and Windows. The ABI is stable within a major version.
 
 Copyright 2026 xuckless. Apache 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).

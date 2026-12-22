@@ -33,5 +33,5 @@ int backend_notify(struct shared *d) {
 // Ops and waits: no harness here pushes or waits.
 int backend_room(struct shared *d, const struct ratev_op *op) UNREACHED
 void backend_queue(struct shared *d, const struct ratev_op *op, struct held *held) UNREACHED
-int ratev_driver_wait(int64_t h, uint32_t m) UNREACHED
-int ratev_driver_reap(int64_t h, struct ratev_done *o, size_t c) UNREACHED
+int backend_wait(struct shared *d, uint32_t m, uint32_t u, int64_t n) UNREACHED
+int backend_reap(struct shared *d, struct ratev_done *o, size_t c) UNREACHED

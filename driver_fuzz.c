@@ -11,9 +11,10 @@
 // Not a test target: it runs until stopped. Besides the sanitizers it checks a model:
 // a completion names only an op in flight, never the driver's own; take frees only a
 // reaped op with data and never refuses one whose every op has completed; and every op
-// in flight completes once the input ends and the rest are cancelled; a wait_min with a
-// max_ns ends by it; a socket nobody sends to gets nothing and wakes no READABLE, whatever ops
-// its number's last socket had (renew); push refuses the
+// in flight completes once the input ends and the rest are cancelled; a wait_min or a
+// ratev_driver_poll with a max_ns ends by it; a POLL gives only events that ratev.h names; a socket
+// nobody sends to gets nothing and wakes no READABLE or POLL, whatever ops its number's last socket
+// had (renew); push refuses the
 // driver's own fds, and CLOSE pushed on it and ratev_close refuse a second driver's too,
 // whose notify still wakes it at the end.
 
@@ -26,6 +27,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include <time.h>
 
 #define EXPECT(cond)                                                                              \
@@ -112,6 +116,12 @@ static int64_t open_driver(uint32_t entries, int *fds, int at) {
     int n = 0;
     for (int fd = 0; fd < T_FD_END; fd += T_FD_STEP) {
         if (before[fd / T_FD_STEP] || !t_open(fd)) continue;
+#ifndef _WIN32
+        // A closed driver's OPENAT that a kernel worker still ran may give its fd only now: a file or
+        // a directory, which no driver opens for itself.
+        struct stat st;
+        if (fstat(fd, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) continue;
+#endif
         EXPECT(n < 2);
         fds[at + n++] = fd;
     }
@@ -142,7 +152,16 @@ static struct {
     int plain; // its data is plain bytes: take_buf may lend it
     int zc;    // its op with data is a SEND_ZC: once reaped, take may still refuse it until
                // the OS's notification
+    int polls; // how many of its ops in flight are POLLs, for sure
 } model[NUSERS];
+// What POLL may ask for, good masks then bad; its result has nothing else but ERROR and HUP.
+#define POLL_ASKS (RATEV_POLL_READ | RATEV_POLL_WRITE | RATEV_POLL_PEER_HUP)
+static const uint64_t MASKS[] = {
+    RATEV_POLL_READ, RATEV_POLL_WRITE, RATEV_POLL_PEER_HUP, RATEV_POLL_READ | RATEV_POLL_WRITE, RATEV_POLL_READ | RATEV_POLL_PEER_HUP, POLL_ASKS,
+    0, RATEV_POLL_READ | RATEV_POLL_ERROR, RATEV_POLL_HUP, 1ull << 32 | RATEV_POLL_READ,
+};
+#define NMASKS (sizeof MASKS / sizeof *MASKS)
+#define GOOD_MASKS 6
 
 // Lent buffers the fuzzer holds: id 0 is none. `held_by` is the user whose op has it, or -1.
 // `dead` is an id freed since, and `foreign` the other driver's: both must give -ENOENT.
@@ -202,11 +221,9 @@ static int cancels_in_flight, mutes_in_flight, zc_in_flight;
 // a dup of the last socket on its number, which has bytes to read.
 static int mute = -1, old_mute = -1;
 
-// Reaps everything ready, checking each completion against the model, and frees the data
-// of each reaped op with data when `take_all`.
-static int reap(int64_t d, size_t cap, int take_all) {
-    struct ratev_done done[16];
-    int got = ratev_driver_reap(d, done, cap);
+// Checks `got` completions reaped, of room for `cap`, against the model, and frees the data of each
+// reaped op with data when `take_all`.
+static int account(int64_t d, const struct ratev_done *done, int got, size_t cap, int take_all) {
     EXPECT(got >= 0 && (size_t)got <= cap);
     for (int i = 0; i < got; i++) {
         EXPECT(done[i].user != UINT64_MAX);
@@ -227,7 +244,12 @@ static int reap(int64_t d, size_t cap, int take_all) {
         }
         int u = user_index(done[i].user);
         EXPECT(u >= 0 && model[u].in_flight > 0);
+        if (model[u].polls == model[u].in_flight) {
+            EXPECT(done[i].result && (done[i].result < 0 || !(done[i].result & ~(int32_t)(POLL_ASKS | RATEV_POLL_ERROR | RATEV_POLL_HUP))));
+        }
         model[u].in_flight--;
+        // Which of a user's ops it was, the driver doesn't say: a POLL, unless there are others.
+        if (model[u].polls) model[u].polls--;
         // Only the last op of a user surely is its op with data.
         if (model[u].in_flight == 0 && model[u].data == IN_FLIGHT) model[u].data = REAPED;
         if (take_all && model[u].data == REAPED) {
@@ -239,6 +261,11 @@ static int reap(int64_t d, size_t cap, int take_all) {
         }
     }
     return got;
+}
+
+static int reap(int64_t d, size_t cap, int take_all) {
+    struct ratev_done done[16];
+    return account(d, done, ratev_driver_reap(d, done, cap), cap, take_all);
 }
 
 // Pushes a cancel of `user`, if there is room for it.
@@ -284,7 +311,8 @@ static void drain(int64_t d, const int *fds) {
 
 // Gives the mute socket's number to a new one, once every op has completed: `how` says whether a
 // SEND_ZC on the old one is still to be reaped (bit 0), and whether ratev_close or a CLOSE closes it
-// (bit 1). A dup keeps the old one, now readable, and a READABLE waits on the new one.
+// (bit 1). A dup keeps the old one, now readable, and a READABLE, or a POLL for what never comes there
+// (bits 2 and 3), waits on the new one.
 static void renew(int64_t d, const int *fds, unsigned how) {
     drain(d, fds);
     struct ratev_op zc = {.user = ZC_USER, .opcode = RATEV_SEND_ZC, .fd = mute};
@@ -307,7 +335,8 @@ static void renew(int64_t d, const int *fds, unsigned how) {
     int fresh = t_udp_self();
     // Unless another thread's fd took the number meanwhile.
     mute = t_open(mute) ? fresh : t_renumber(fresh, mute);
-    struct ratev_op readable = {.user = MUTE_USER, .opcode = RATEV_READABLE, .fd = mute};
+    static const uint32_t never[] = {0, RATEV_POLL_READ, RATEV_POLL_PEER_HUP, RATEV_POLL_READ | RATEV_POLL_PEER_HUP};
+    struct ratev_op readable = {.user = MUTE_USER, .opcode = how >> 2 & 3 ? RATEV_POLL : RATEV_READABLE, .len = never[how >> 2 & 3], .fd = mute};
     while (ratev_driver_push(d, &readable, NULL, 0) == -RATEV_EBUSY) ratev_driver_wait(d, 0);
     mutes_in_flight++;
     ratev_driver_wait(d, 0);
@@ -362,7 +391,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     EXPECT(ratev_buf_alloc(other, 16, &foreign, &foreign_ptr) == 0);
 
     while (in.left) {
-        switch (next(&in, 1) % 13) {
+        switch (next(&in, 1) % 14) {
         case 0:
         case 1: { // push
             uint32_t opcode = (uint32_t)next(&in, 1) % (RATEV_OPCODES + 1);
@@ -378,6 +407,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             // SHUTDOWN's halves: 1 to 3 are good.
             if (opcode == RATEV_SHUTDOWN) op.len = next(&in, 1) % 5;
             int bad_halves = opcode == RATEV_SHUTDOWN && (op.len == 0 || op.len == 4);
+            size_t mask = (size_t)next(&in, 1) % NMASKS;
+            if (opcode == RATEV_POLL) op.len = MASKS[mask];
+            int bad_mask = opcode == RATEV_POLL && mask >= GOOD_MASKS;
             size_t data_len = (size_t)LENS[next(&in, 1) % (sizeof LENS / sizeof *LENS)];
             if (opcode == RATEV_TIMEOUT && next(&in, 1) % 4) data_len = 16;
             if (data_len > sizeof big) data_len = sizeof big;
@@ -427,7 +459,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             // In push's order: what it refuses before reading the address, the address, then the rest.
             int early = opcode >= RATEV_OPCODES || USERS[u].takes == NOTHING ||
                         (input && (payload > most || (data_len && !bytes))) ||
-                        (opcode == RATEV_TIMEOUT && data_len != 16) || (output && opcode != RATEV_STATX && op.len > most) || bad_path || bad_halves ||
+                        (opcode == RATEV_TIMEOUT && data_len != 16) || (output && opcode != RATEV_STATX && op.len > most) || bad_path || bad_halves || bad_mask ||
                         (opcode == RATEV_CONNECT && data_len != addr) || data_len < tail;
             int addressed = !early && (opcode == RATEV_CONNECT || opcode == RATEV_SENDTO || opcode == RATEV_SENDMSG);
             struct ratev_addr sent;
@@ -449,6 +481,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                    r == -RATEV_EAFNOSUPPORT || (r == -RATEV_EOPNOTSUPP && opcode == RATEV_SENDMSG));
             if (r == 0) {
                 model[u].in_flight++;
+                if (opcode == RATEV_POLL) model[u].polls++;
                 if (input || output) {
                     EXPECT(model[u].data == NONE);
                     model[u].data = IN_FLIGHT;
@@ -466,7 +499,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
         }
         case 2: { // wait: 1 only with the notifier to end it. wait_min: above 1 only with a
-                  // min_usec (after which a notify ends it) or a max_ns, which bounds it
+                  // min_usec (after which a notify ends it) or a max_ns, which bounds it.
+                  // ratev_driver_poll takes the same, and reaps
             uint8_t how = (uint8_t)next(&in, 1);
             uint32_t min = how % 2, usec = 0;
             int64_t max_ns = -1;
@@ -477,9 +511,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 max_ns = ((int64_t)next(&in, 2) % 480 - 80) * 50000;
                 if (!usec && max_ns < 0 && min > 1) usec = 1;
             }
+            struct ratev_done done[16];
+            size_t cap = (size_t)next(&in, 1) % 17;
             uint64_t start = ratev_clock_ns();
-            int r = how & 2 ? ratev_driver_wait_min(d, min, usec, max_ns) : ratev_driver_wait(d, min);
+            int polls = how & 4, r = polls ? ratev_driver_poll(d, done, cap, min, usec, max_ns) : how & 2 ? ratev_driver_wait_min(d, min, usec, max_ns) : ratev_driver_wait(d, min);
             EXPECT(r >= 0 || r == -RATEV_EINTR || r == -RATEV_EBUSY);
+            if (polls && r > 0) account(d, done, r, cap, 0);
             // Generous: sanitizers and a loaded machine are slow, but not by seconds.
             EXPECT(max_ns < 0 || ratev_clock_ns() - start < (uint64_t)max_ns + 2000000000u);
             break;
@@ -523,6 +560,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             EXPECT(ratev_driver_wait(h, 0) == -RATEV_EBADF);
             EXPECT(ratev_driver_reap(h, done, 1) == -RATEV_EBADF);
             EXPECT(ratev_driver_take(h, 0, NULL, 0) == -RATEV_EBADF);
+            struct ratev_info info;
+            EXPECT(ratev_driver_poll(h, done, 1, 1, 0, -1) == -RATEV_EBADF);
+            EXPECT(ratev_driver_info(h, &info, sizeof info) == -RATEV_EBADF);
             int n = ratev_driver_notify(h);
             EXPECT(n == -RATEV_EBADF || n == 0);
             EXPECT(ratev_driver_close(h) == -RATEV_EBADF);
@@ -591,6 +631,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 bufs[k].held_by = u;
                 bufs[k].at = at;
             }
+            break;
+        }
+        case 13: { // info, which starts the driver's clock of blocked time
+            struct ratev_info info, after;
+            EXPECT(ratev_driver_info(d, &info, sizeof info) == sizeof info);
+            uint64_t start = ratev_clock_ns();
+            ratev_driver_wait_min(d, 1, 0, 100000);
+            EXPECT(ratev_driver_info(d, &after, sizeof after) == sizeof after);
+            EXPECT(after.backend == info.backend && after.idle_ns >= info.idle_ns && after.idle_ns - info.idle_ns <= ratev_clock_ns() - start);
             break;
         }
         case 12:
@@ -666,7 +715,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     EXPECT(ratev_driver_notify(other) == 0);
     for (size_t steps = size; steps; steps /= 4) {
         struct ratev_done none[4];
-        switch (steps % 4) {
+        switch (steps % 5) {
+        case 4: EXPECT(ratev_driver_poll(other, none, 4, 1, 0, 0) == 0); break;
         case 0: EXPECT(ratev_driver_wait(other, 0) >= 0); break;
         case 1: EXPECT(ratev_driver_wait_min(other, 1, 0, 0) >= 0); break;
         case 2: EXPECT(ratev_driver_reap(other, none, 4) == 0); break;
@@ -674,7 +724,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
     }
     uint64_t start = ratev_clock_ns();
-    EXPECT(ratev_driver_wait_min(other, 1, 0, 3000000000) >= 0);
+    struct ratev_done none[4];
+    EXPECT(size % 2 ? ratev_driver_poll(other, none, 4, 1, 0, 3000000000) == 0 : ratev_driver_wait_min(other, 1, 0, 3000000000) >= 0);
     EXPECT(ratev_clock_ns() - start < 2000000000u);
     EXPECT(ratev_buf_free(other, foreign) == 0);
     EXPECT(ratev_driver_close(other) == 0);

@@ -128,7 +128,7 @@ int error_of(int native) {
 }
 
 // What an op gives when its handle reports the end (ERROR_HANDLE_EOF, or a pipe whose
-// writer closed, ERROR_BROKEN_PIPE): a read's 0, READABLE's "hung up", or an error.
+// writer closed, ERROR_BROKEN_PIPE): a read's 0, READABLE's and POLL's "readable", or an error.
 #define END_FAILS INT32_MIN
 // SEND_ZC is SEND here: every one is sent from a copy (common.h).
 const int ZC_COPIES = 1;
@@ -144,7 +144,7 @@ static const int32_t AT_END[RATEV_OPCODES] = {
     [RATEV_CLOSE] = END_FAILS,
     [RATEV_TIMEOUT] = END_FAILS,
     [RATEV_CANCEL] = END_FAILS,
-    [RATEV_READABLE] = 1,
+    [RATEV_READABLE] = RATEV_POLL_READ,
     [RATEV_SENDTO] = END_FAILS,
     [RATEV_RECVFROM] = 0,
     [RATEV_SEND_ZC] = END_FAILS,
@@ -156,6 +156,7 @@ static const int32_t AT_END[RATEV_OPCODES] = {
     [RATEV_STATX] = END_FAILS,
     [RATEV_FTRUNCATE] = END_FAILS,
     [RATEV_SHUTDOWN] = END_FAILS,
+    [RATEV_POLL] = RATEV_POLL_READ,
 };
 _Static_assert(SHUT_NATIVE(RATEV_SHUT_READ) == SD_RECEIVE && SHUT_NATIVE(RATEV_SHUT_WRITE) == SD_SEND &&
                    SHUT_NATIVE(RATEV_SHUT_READ | RATEV_SHUT_WRITE) == SD_BOTH,
@@ -164,7 +165,7 @@ _Static_assert(SHUT_NATIVE(RATEV_SHUT_READ) == SD_RECEIVE && SHUT_NATIVE(RATEV_S
 // The most queued ops a driver takes, as io_uring's limit.
 #define MAX_ENTRIES 32768
 
-// AFD's poll, which READABLE uses on sockets, as wepoll, mio and libuv do: Windows has no
+// AFD's poll, which READABLE and POLL use on sockets, as wepoll, mio and libuv do: Windows has no
 // documented way to wait on a completion port for a socket to be readable.
 #define IOCTL_AFD_POLL 0x00012024
 #define AFD_POLL_RECEIVE 0x0001
@@ -174,8 +175,19 @@ _Static_assert(SHUT_NATIVE(RATEV_SHUT_READ) == SD_RECEIVE && SHUT_NATIVE(RATEV_S
 #define AFD_POLL_LOCAL_CLOSE 0x0020
 #define AFD_POLL_ACCEPT 0x0080
 #define AFD_POLL_CONNECT_FAIL 0x0100
-// POLLIN's meaning: data, a connection waiting, or a hang-up.
-#define AFD_READABLE (AFD_POLL_RECEIVE | AFD_POLL_DISCONNECT | AFD_POLL_ABORT | AFD_POLL_ACCEPT | AFD_POLL_CONNECT_FAIL)
+// AFD's events as RATEV_POLL_*. A poll waits for each row that has an event it asks for, or ERROR or
+// HUP, and its result is the rows that came, less what it didn't ask for.
+static const struct {
+    ULONG afd;
+    uint32_t events;
+} AFD_EVENTS[] = {
+    {AFD_POLL_RECEIVE | AFD_POLL_ACCEPT, RATEV_POLL_READ},
+    {AFD_POLL_SEND, RATEV_POLL_WRITE},
+    {AFD_POLL_DISCONNECT, RATEV_POLL_READ | RATEV_POLL_PEER_HUP},
+    {AFD_POLL_ABORT, RATEV_POLL_READ | RATEV_POLL_WRITE | RATEV_POLL_PEER_HUP | RATEV_POLL_ERROR | RATEV_POLL_HUP},
+    {AFD_POLL_CONNECT_FAIL, RATEV_POLL_READ | RATEV_POLL_WRITE | RATEV_POLL_ERROR | RATEV_POLL_HUP},
+};
+#define AFD_ROWS (sizeof AFD_EVENTS / sizeof *AFD_EVENTS)
 // A connect's end: connected (the socket can send), or failed.
 #define AFD_CONNECTED (AFD_POLL_SEND | AFD_POLL_CONNECT_FAIL | AFD_POLL_ABORT)
 
@@ -220,7 +232,8 @@ struct io {
                         // the record's own once its driver closed
     size_t len;
     int64_t deadline;   // TIMEOUT: when it fires, in QueryPerformanceCounter ns
-    int afd;            // READABLE went to AFD (a socket), not a zero-byte read
+    int afd;            // a READABLE or POLL went to AFD (a socket), not a zero-byte read
+    uint32_t events;    // READABLE, POLL: POLL_EVENTS
     int32_t fd;         // the op's fd
     int cut;            // a CLOSE on this driver closed `fd`: an error is the cut, -ECANCELED
     WSABUF buf;
@@ -469,7 +482,7 @@ static int start_router(void) {
     return 0;
 }
 
-// The AFD device that READABLE's polls go through, opened at the first and kept.
+// The AFD device that polls go through, opened at the first and kept.
 static HANDLE afd_device(void) {
     HANDLE h = __atomic_load_n(&afd, __ATOMIC_ACQUIRE);
     if (h) return h;
@@ -526,6 +539,7 @@ struct shared *backend_open(uint32_t entries, int *err) {
         free_driver(d);
         return NULL;
     }
+    d->shared.backend = RATEV_BACKEND_IOCP;
     d->shared.fds[0] = fd_of(d->port);
     d->shared.fds[1] = fd_of(shared_port);
     d->index = index;
@@ -646,7 +660,7 @@ static int32_t wsa_started(uint32_t opcode, int ok) {
     return ok || e == WSA_IO_PENDING || (e == WSAEMSGSIZE && receives) ? STARTED : failed(opcode, (DWORD)e);
 }
 
-// Polls socket `s` through AFD for `events` (and its local close), as READABLE and a Unix
+// Polls socket `s` through AFD for `events` (and its local close), as READABLE, POLL and a Unix
 // CONNECT wait: STARTED, or the op's result, or -ENOTSOCK if `s` has no AFD base handle.
 static int32_t afd_poll(struct io *io, SOCKET s, ULONG events) {
     SOCKET base;
@@ -672,9 +686,14 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
     SOCKET s = (SOCKET)h;
     int32_t r;
     switch (io->opcode) {
-    case RATEV_READABLE: {
-        // A socket's readiness comes from AFD; any other handle's from a zero-byte read.
-        if ((r = afd_poll(io, s, AFD_READABLE)) != -RATEV_ENOTSOCK) return r;
+    case RATEV_READABLE:
+    case RATEV_POLL: {
+        // A socket's readiness comes from AFD; any other handle's from a zero-byte read, which tells
+        // of nothing but READ.
+        ULONG afd_events = 0;
+        for (size_t i = 0; i < AFD_ROWS; i++) if (POLL_ENDS(io->events, AFD_EVENTS[i].events)) afd_events |= AFD_EVENTS[i].afd;
+        if ((r = afd_poll(io, s, afd_events)) != -RATEV_ENOTSOCK) return r;
+        if (io->events != RATEV_POLL_READ) return -RATEV_EOPNOTSUPP;
     }
     // fall through
     case RATEV_READ:
@@ -759,10 +778,14 @@ static int32_t outcome(struct io *io, DWORD bytes) {
     if (NT_ERROR(status)) return io->cut ? -RATEV_ECANCELED : failed(io->opcode, RtlNtStatusToDosError(status));
     switch (io->opcode) {
     case RATEV_READABLE:
-        // AFD's events that mean readable; a poll that only a local close ended was cut off
-        // by it, -ECANCELED like any op a CLOSE cuts off (CONTRACT.md §10).
-        if (!io->afd) return 1;
-        return io->poll.handle[0].events & AFD_READABLE ? (int32_t)(io->poll.handle[0].events & AFD_READABLE) : -RATEV_ECANCELED;
+    case RATEV_POLL: {
+        // A poll that only a local close ended was cut off by it, -ECANCELED like any op a CLOSE
+        // cuts off (CONTRACT.md §10).
+        if (!io->afd) return RATEV_POLL_READ;
+        uint32_t hold = 0;
+        for (size_t i = 0; i < AFD_ROWS; i++) if (io->poll.handle[0].events & AFD_EVENTS[i].afd) hold |= POLL_ENDS(io->events, AFD_EVENTS[i].events);
+        return hold ? (int32_t)hold : -RATEV_ECANCELED;
+    }
     case RATEV_CONNECT: {
         if (!io->afd) {
             setsockopt((SOCKET)io->handle, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0);
@@ -904,7 +927,7 @@ static void start(struct ratev_driver *d, const struct queued *q) {
         complete(d, op->user, -RATEV_ENOMEM, held);
         return;
     }
-    *io = (struct io){.index = d->index, .serial = d->serial, .user = op->user, .opcode = op->opcode, .bytes = q->bytes, .block = q->block, .len = q->len, .fd = op->fd};
+    *io = (struct io){.index = d->index, .serial = d->serial, .user = op->user, .opcode = op->opcode, .bytes = q->bytes, .block = q->block, .len = q->len, .fd = op->fd, .events = POLL_EVENTS(op)};
     if (op->opcode == RATEV_TIMEOUT) {
         int64_t when[2];
         memcpy(when, q->bytes, sizeof when);
@@ -969,10 +992,6 @@ static int dequeue(struct ratev_driver *d, DWORD timeout) {
     return (int)n;
 }
 
-int ratev_driver_wait(int64_t handle, uint32_t min_complete) {
-    return ratev_driver_wait_min(handle, min_complete, 0, -1);
-}
-
 uint64_t ratev_clock_ns(void) {
     return (uint64_t)now_ns();
 }
@@ -980,9 +999,8 @@ uint64_t ratev_clock_ns(void) {
 // Waits are in milliseconds: one that would hold a ready completion for less than a
 // millisecond more ends at once, as the contract allows; max_ns is waited out in full, rounded
 // up to a millisecond.
-int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
-    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
-    if (!d) return -RATEV_EBADF;
+int backend_wait(struct shared *s, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+    struct ratev_driver *d = (struct ratev_driver *)s;
     uint32_t started = d->queued;
     d->queued = 0;
     for (uint32_t i = 0; i < started; i++) start(d, &d->queue[i]);
@@ -1003,16 +1021,17 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
         if (held < left) left = held;
         if (left == 0) break;
         if (left < (int64_t)timeout) timeout = (DWORD)left;
-        if ((n = dequeue(d, timeout)) < 0) return n;
+        n = dequeue(d, timeout);
+        if (d->shared.timed) d->shared.idle_ns += (uint64_t)(now_ns() - now);
+        if (n < 0) return n;
     }
     // A notify counts toward min_complete once, and only a wait that may block uses it up.
     if (min_complete && max_ns) d->woken = 0;
     return (int)started;
 }
 
-int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
-    struct ratev_driver *d = (struct ratev_driver *)owned(handle);
-    if (!d) return -RATEV_EBADF;
+int backend_reap(struct shared *s, struct ratev_done *out, size_t cap) {
+    struct ratev_driver *d = (struct ratev_driver *)s;
     size_t n = 0;
     for (; d->ready_head < d->ready_end && n < cap && n < INT32_MAX; n++) {
         struct ready r = d->ready[d->ready_head++];

@@ -1,8 +1,7 @@
 // The backend-independent half of the driver (CONTRACT.md §4-§7, §12): the handle table
 // with generations and owner threads, the fd bitmap, the held table keyed by the low 32
 // bits of a user, the size-class buffers, push's checks and take. common.c defines them;
-// each backend (uring.c, kqueue.c) supplies the hooks at the bottom and its own wait and
-// reap. Not part of the ABI: bindings see only ratev.h.
+// each backend (uring.c, kqueue.c) supplies the hooks at the bottom. Not part of the ABI: bindings see only ratev.h.
 
 #ifndef RATEV_COMMON_H
 #define RATEV_COMMON_H
@@ -24,6 +23,7 @@ enum data {
     IN_PATH,   // input: a path ending in its only NUL, and op->len its RATEV_O_* flags (OPENAT)
     OUT_STAT,  // output: STAT_ROOM bytes, for the OS's own stat; reaped as a struct ratev_stat (STATX)
     HOW,       // op->len is the halves to end, RATEV_SHUT_* (SHUTDOWN)
+    EVENTS,    // op->len is the events to wait for, RATEV_POLL_* (POLL)
     KEY,       // op->addr is a user value (CANCEL's target)
 };
 
@@ -138,6 +138,11 @@ void from_sockaddr(const void *addr, int32_t len, struct ratev_addr *ratev);
 // (posix.c and iocp.c assert it).
 #define SHUT_NATIVE(halves) ((int)((halves) - 1))
 
+// The events a READABLE or a POLL waits for: READABLE is the POLL for READ, and ignores its op->len.
+#define POLL_EVENTS(op) ((op)->opcode == RATEV_READABLE ? RATEV_POLL_READ : (uint32_t)(op)->len)
+// Of the events that hold, those that end an op waiting for `events`: 0, it waits on.
+#define POLL_ENDS(events, hold) ((hold) & ((events) | RATEV_POLL_ERROR | RATEV_POLL_HUP))
+
 // The ops that are one plain call on POSIX, for the readiness backends (epoll, kqueue). Files,
 // blocking: OPENAT of the path in `bytes` with RATEV_O_* `flags` and the mode in `offset`, FSYNC of
 // fd with `flags`, STATX of fd into `bytes` (STAT_ROOM), FTRUNCATE of fd to `offset`. And SHUTDOWN of
@@ -233,6 +238,12 @@ struct shared {
     uint32_t lent_free;
     uint32_t slot;        // the handle's slot, in every lent id
     uint64_t lent_serial; // the last lent id's serial
+    // ratev_driver_info's. The backend sets the first two at open, and adds to `idle_ns` the time its
+    // waits block, once `timed`: only a caller that asks pays for the clock.
+    uint32_t backend;
+    int32_t fallback;
+    int timed;
+    uint64_t idle_ns;
 };
 
 // The handle table's size: at most this many drivers at once, and a slot fits 10 bits of a
@@ -406,5 +417,8 @@ int backend_room(struct shared *d, const struct ratev_op *op);
 // Queues `op`, which push has checked and backend_room made room for. `held` is its slot,
 // with the bytes, or NULL for an op without data.
 void backend_queue(struct shared *d, const struct ratev_op *op, struct held *held);
+// ratev_driver_wait_min and ratev_driver_reap, on the caller's own driver.
+int backend_wait(struct shared *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
+int backend_reap(struct shared *d, struct ratev_done *out, size_t cap);
 
 #endif
