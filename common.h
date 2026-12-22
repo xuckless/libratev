@@ -159,6 +159,12 @@ void close_rights(const struct mhead *m);
 // current position), but never a SIGPIPE. posix.c.
 int64_t write_op(int fd, const uint8_t *bytes, size_t len, uint64_t offset);
 
+// When an op whose fd can't tell when it may go on tries again, on ratev_clock_ns: after a pause twice
+// its last one, *pause (0: none yet), which this moves on. The first is 1/16 ms, the most 1 ms, and
+// `others`, how many of the driver's ops pause already, add 1/32 ms each, so that together they try at
+// most 32 times a millisecond (NERFS.md #33). posix.c, for every backend of its.
+uint64_t pause_until(uint32_t *pause, uint32_t others);
+
 // How often the library closed fd, by ratev_close or any driver's CLOSE: under `table_lock`,
 // counted before the close, so an unchanged count there means the number names the same file still
 // (unless the caller closed it another way). posix.c.
@@ -190,8 +196,7 @@ struct held {
     uint32_t msg;   // the bytes begin with a head of this many bytes: struct head (SENDTO, RECVFROM),
                     // struct mhead (SENDMSG, RECVMSG), or 0
     enum hold phase; // axiom: take frees only once the OS is done (FREED)
-    int32_t result; // the op's result, once reaped: an output op's count of arrived bytes. [uring]
-                    // until then a SEND_ZC's closes_of its fd (`op`) at push, for a resend
+    int32_t result; // the op's result, once reaped: an output op's count of arrived bytes
     uint32_t op;    // the backend's own name for the op holding the bytes, if it needs one
     uint32_t lent;  // the bytes are lent buffer `lent - 1` (push_buf), or 0: the driver's own
     uint32_t class; // the driver's own: their pool class

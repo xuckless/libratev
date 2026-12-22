@@ -63,6 +63,7 @@ static const struct kop {
 
 // A result that depends on the request.
 enum { FULL = 0x10000, SHORT, LONG, NEW_FD, MASK };
+#define ERESTARTSYS 512 // the kernel's own: EINTR, where a system call returns it
 #define ANY 255 // every opcode but SEND_ZC, whose rows are its own
 
 // Whether every scenario tries a row, or only as one of its `faults`, or only if it VARIES: another
@@ -81,6 +82,9 @@ static const struct outcome {
     {ANY, IN(CUT), -ECANCELED, 0, GONE, ALWAYS, "man io_uring_prep_cancel(3)"},
     {ANY, IN(SIGNALLED), -ECANCELED, 0, GONE, ALWAYS, "seen: a worker that had not begun the op; kernel io_uring.c, io_wq_submit_work"},
     {ANY, IN(SIGNALLED), -EINTR, 0, GONE, ALWAYS, "kernel io-wq.c: a cancel signals the worker; seen, a CONNECT to a full Unix backlog"},
+    {ANY, IN(WAITING) | IN(COMING), -EINTR, 0, GONE, FAULT, "seen: a pty's WRITE, under signals to the process. Of a WORKER's op only (fits)"},
+    {IORING_OP_OPENAT, IN(COMING), -ERESTARTSYS, 0, GONE, FAULT, "kernel openclose.c, io_openat2: the error as the file system gave it"},
+    {IORING_OP_FSYNC, IN(COMING), -ERESTARTSYS, 0, GONE, FAULT, "kernel sync.c, io_fsync: the same"},
     {ANY, IN(UNFILED), -EBADF, 0, GONE, ALWAYS, "man io_uring_enter(2)"},
     {IORING_OP_NOP, IN(COMING), 0, 0, GONE, ALWAYS, "man io_uring_prep_nop(3)"},
     {IORING_OP_MSG_RING, IN(COMING), 0, 0, GONE, ALWAYS, "man io_uring_register(2), IORING_REGISTER_SEND_MSG_RING: at once, or as the target's task work"},
@@ -110,6 +114,8 @@ static const struct outcome {
     {IORING_OP_POLL_ADD, RUNS, POLLERR | POLLHUP, 0, GONE, VARIANT, "man poll(2): both come unasked"},
     {IORING_OP_POLL_ADD, RUNS, POLLRDHUP, 0, GONE, VARIANT, "seen on 7.0, not 7.3.9: the peer's half close ends a POLLOUT alone (driver_test, polls)"},
     {IORING_OP_SENDMSG, RUNS, FULL, 0, GONE, ALWAYS, "man sendmsg(2)"},
+    {IORING_OP_SEND, IN(COMING), -EAGAIN, 0, GONE, ALWAYS, "man send(2): MSG_DONTWAIT (fits)"},
+    {IORING_OP_SENDMSG, IN(COMING), -EAGAIN, 0, GONE, ALWAYS, "man send(2): MSG_DONTWAIT (fits)"},
     {IORING_OP_SENDMSG, RUNS, -EPIPE, 0, GONE, FAULT, "man sendmsg(2)"},
     {IORING_OP_RECVMSG, RUNS, FULL, 0, GONE, ALWAYS, "man recvmsg(2)"},
     {IORING_OP_RECVMSG, RUNS, SHORT, 0, GONE, VARIANT, "man recvmsg(2)"},
@@ -164,13 +170,19 @@ static const struct cancel {
     {TIMER, IN(WAITING) | IN(COMING), -ENOENT, COMING, "it fired first"},
 };
 
+// Whether request `s` is a send that never waits.
+static int only_tries(const struct io_uring_sqe *s) {
+    return (s->opcode == IORING_OP_SEND || s->opcode == IORING_OP_SENDMSG) && s->msg_flags & MSG_DONTWAIT;
+}
+
 // Where request `s` waits: a CONNECT or a send to a Unix address is RETRIED, unless it went to a worker
-// at once.
+// at once, or doesn't wait.
 static enum where where_of(const struct io_uring_sqe *s) {
     const struct sockaddr *to = NULL;
     if (s->opcode == IORING_OP_CONNECT) to = (const struct sockaddr *)(uintptr_t)s->addr;
     if (s->opcode == IORING_OP_SENDMSG) to = ((const struct msghdr *)(uintptr_t)s->addr)->msg_name;
     if (s->flags & IOSQE_ASYNC) return WORKER;
+    if (only_tries(s)) return INLINE;
     return to && to->sa_family == AF_UNIX ? RETRIED : KOPS[s->opcode].where;
 }
 

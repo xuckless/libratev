@@ -24,6 +24,7 @@ Groups: **M** memory safety, **C** correctness or liveness, **N** an io_uring fe
 | [28](#28-epoll-backend-completions-emulated-on-readiness) | C | epoll backend: completions emulated on readiness, an fd armed one-shot per op that would block | Same contract where io_uring is refused (Docker's seccomp, `io_uring_disabled`); a reused fd number never left unarmed | user cycles per MB ×2 on the driver echo, total CPU per MB within ±1% of io_uring (measured) | Edge-triggered, registered once per fd, if every close is seen |
 | [29](#29-datagram-metadata-ops-copy-and-carry-a-512-byte-head) | M | SENDMSG and RECVMSG copy their payload and carry a 512-byte head | The kernel reads its `msghdr`, address and control messages only from driver memory; no OS `cmsg` in bindings | a copy per op and a size class up; at 1200-byte GSO bursts 0.09 ms CPU per MB in all (not split out) | A lent buffer with room for the head, as #3's |
 | [31](#31-epoll-and-kqueue-file-ops-block-the-owner-thread) | C | epoll and kqueue: OPENAT, FSYNC, STATX, FTRUNCATE (and file READ, WRITE) are the blocking call, made by the owner thread | One contract for files on every backend, with no thread pool outside what the driver's tests check | 0 with a warm cache (measured: 1 GiB in 1 MiB blocks within 2% of io_uring); a cold read, a disk-bound write or an `fsync` stops the owner thread for its whole latency (not measured) | A blocking pool in the driver: a thread, a queue and a wake per op. io_uring, the Linux default, already runs them in kernel workers |
+| [33](#33-an-op-whose-fd-cant-tell-when-it-may-go-on-tries-again-after-a-pause) | C | An op whose fd can't tell when it may go on (a full Unix datagram peer) tries again after pauses of 1/16 to 1 ms | No busy loop, and on io_uring no lost datagram | Up to 1 ms of latency, 1/32 ms more per other op pausing; about 2% of a core while one waits | A probe socket connected to the peer, or a connected socket |
 
 ## How to read the costs
 
@@ -174,7 +175,7 @@ Groups:
 
 ### 28. epoll backend: completions emulated on readiness
 
-- **What:** where io_uring is refused, or with `RATEV_BACKEND=epoll`, the driver runs on `epoll.c`: each op is tried at once; one that would block (`EAGAIN`) joins its fd's list and the fd is armed `EPOLLONESHOT` (`epoll_ctl`), then tried again when it fires. So an op that would block costs a failed syscall and an `epoll_ctl` beyond the one that succeeds, and the driver keeps its own lists and completion queue.
+- **What:** where io_uring is refused, or with `RATEV_BACKEND=epoll`, the driver runs on `epoll.c`: each op is tried at once; one that would block (`EAGAIN`) joins its fd's list and the fd is armed `EPOLLONESHOT` (`epoll_ctl`), then tried again when it fires (edge-triggered once it fired for nothing, [CONTRACT.md](CONTRACT.md) §14). So an op that would block costs a failed syscall and an `epoll_ctl` beyond the one that succeeds, and the driver keeps its own lists and completion queue.
 - **Protects against:** an fd that fires for nobody (one-shot: a socket with no op waiting stays quiet), and a reused fd number: every arm is an `epoll_ctl` on the file the number names now, so a closed file's registration is never mistaken for the new one's ([CONTRACT.md](CONTRACT.md) §14, "epoll").
 - **Cost:** measured (ratio's `bench/README.md`, "The driver's epoll backend against io_uring"), 1 worker: the driver echo's user cycles per MB 22 → 46k (64 × 16 KB) and 28 → 56k (512 × 200 KB), its CPU per MB +1%; ratio's CPU per MB +1% and −1%, within noise. io_uring's kernel path costs as much as the emulation's extra syscalls. A fair plain epoll loop (`epoll-r4`) is 20–30% cheaper than either backend.
 - **Where:** `epoll.c` `watch`, `arm`, `ready`.
@@ -190,14 +191,23 @@ Groups:
 - **To reverse:** a pool of blocking threads in `epoll.c` and `kqueue.c` that runs the call and posts the completion with a notify. Must hold: the op's held buffer stays the driver's until the pool's call returns, and CLOSE and cancel wait for it.
 - **In other languages:** tokio runs every file op on its blocking pool on every backend; Go parks the goroutine and blocks an OS thread.
 
-### 32. Ops to a Unix address run in a kernel worker
+### 32. A CONNECT to a Unix address runs in a kernel worker
 
-- **What:** on io_uring, a CONNECT, SENDTO or SENDMSG that names a Unix address is submitted with `IOSQE_ASYNC`, so a kernel worker runs it, even when it could end at once.
-- **Protects against:** an op that no cancel, CLOSE or drain can cut off while the peer has no room ([ISSUES.md](ISSUES.md), kernel 2).
-- **Cost:** one at a time, a 64-byte SENDTO 0.69 → 3.6 µs of CPU, a CONNECT with its socket, accept and closes 3.1 → 6.5 µs (3 interleaved rounds, medians). And ops pushed together may run in any order, which the contract never promised. IP addresses, and SEND on a connected Unix socket, are untouched.
-- **Where:** `flags_to` in `uring.c`.
-- **To reverse:** once the kernel's cancel finds a request between two tries. Or send with `MSG_DONTWAIT` first and give only an -EAGAIN to a worker, as reap sends a SEND_ZC again: the same checks against a cancel and a closed fd in between.
+- **What:** on io_uring, a CONNECT to a Unix address is submitted with `IOSQE_ASYNC`, so a kernel worker runs it, even when it could end at once. (SENDTO and SENDMSG were too, until #33.)
+- **Protects against:** a CONNECT that no cancel, CLOSE or drain can cut off while the listener's backlog is full ([ISSUES.md](ISSUES.md), kernel 2).
+- **Cost:** a CONNECT with its socket, accept and closes 3.1 → 6.5 µs (3 interleaved rounds, medians). IP addresses are untouched.
+- **Where:** `prepare` in `uring.c`.
+- **To reverse:** once the kernel's cancel finds a request between two tries.
 - **In other languages:** none does it; a runtime that cancels such an op on io_uring has the hang.
+
+### 33. An op whose fd can't tell when it may go on tries again after a pause
+
+- **What:** a Unix datagram to an address whose queue is full, a Unix CONNECT to a full backlog (epoll), a write to an fd that says it is writable and refuses (an eventfd near its top, netlink), and on epoll and kqueue an interrupted op: no fd tells when to try again, so the op does after a pause (`pause_until` in `posix.c`): 1/16 ms, then twice the last one, up to 1 ms, on a grid all the driver's pauses share, plus 1/32 ms for every other op pausing.
+- **Protects against:** a busy loop (epoll: such an fd fires at once, each time it is armed), and on io_uring a lost datagram ([ISSUES.md](ISSUES.md), kernel 3).
+- **Cost, bounded:** *latency*: the op goes at most one pause after it could: no longer than it had waited already, and at most 1 ms with one op pausing, 1 ms + 1/32 ms per other op with more (measured: 1000 ops all sent 31 ms after there was room). *CPU*: at most 32 tries a millisecond per driver. Measured over 1 s of a peer that never reads: one op 1.3–2.4% of a core (the thread's wake, once a millisecond), 64 ops 5–14%, 1000 ops 8–16%; before, on epoll, 100%. *Memory*: 24 bytes per held slot, and on io_uring 8 per fd number that SEND met. A datagram that finds room pays nothing for this, and a SENDTO to a Unix address no longer goes through a worker (#32). On io_uring a SEND's first use of an fd costs one `getsockopt`.
+- **Where:** `settle` and `ready` in `epoll.c`, `settle` and `dispatch` in `kqueue.c`, `resend` and `enum how` in `uring.c`.
+- **To reverse:** for a Unix datagram, a socket of the driver's own connected to the same peer polls writable exactly when the peer has room (`unix_dgram_poll`): no pause, for an fd per op or peer that waits, its place in the driver's fd bitmap, and still the pause for when there is no fd left. A connected socket does that by itself already, on both backends: connect the socket if the latency matters.
+- **In other languages:** mio, tokio and Go wait for the sender's own readiness, which is always there: a full Unix datagram peer gives them a busy loop or `EAGAIN` to the caller.
 
 ## Not used
 

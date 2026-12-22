@@ -75,7 +75,7 @@ mutant ring uring.c 's/__atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE)/__atomic_lo
 mutant ring uring.c 's/__atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE)/__atomic_store_n(d->cq_head, head, __ATOMIC_RELAXED)/' "cq_head store relaxed"
 mutant ring uring.c 's/return d->sq_entries - (d->sq_local_tail/return d->sq_entries + 1 - (d->sq_local_tail/' "one SQE more than is free"
 mutant wake uring.c 's/\[WAKE_POSTED\] = WAKE_OWED,/[WAKE_POSTED] = WAKE_POSTED,/' "a skipped notify owes nothing"
-mutant wake uring.c 's/uint32_t want = d->rewake ? 0 : min_complete;/uint32_t want = min_complete;/' "wait ignores the owed wake"
+mutant wake uring.c 's/uint32_t want = d->rewake || !max_ns ? 0 : min_complete;/uint32_t want = !max_ns ? 0 : min_complete;/' "wait ignores the owed wake"
 mutant wake uring.c 's/if (min_complete \&\& max_ns) {/if (1) {/' "a wait that can't block uses the wake up"
 mutant wake uring.c 's/if (min_complete \&\& max_ns) {/if (min_complete) {/' "a wait bounded by 0 ns uses the wake up"
 mutant wake uring.c 's/int owed = (int32_t)(head - d->waited) >= 0;/int owed = 0;/' "reap forgets a notify no wait ended for"

@@ -66,7 +66,7 @@ int ratev_close(int32_t fd) {
     // A file's last close may block (a socket's SO_LINGER, a terminal's output), and every notify
     // waits for the lock: a dup makes the one under it not the last. Out of fds it is all the same.
     int last = theirs ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    ++*closes_of(fd);
+    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);
     // Under the lock, so no driver opens or closes the number between check and close.
     int result = theirs ? -RATEV_EBADF : close(fd) < 0 ? error_of(errno) : 0;
     unlock_table();
@@ -84,6 +84,16 @@ uint64_t ratev_clock_ns(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+#define PAUSE_NS 62500
+#define MOST_PAUSE_NS 1000000
+#define PAUSE_SHARE_NS 31250
+uint64_t pause_until(uint32_t *pause, uint32_t others) {
+    *pause = !*pause ? PAUSE_NS : *pause < MOST_PAUSE_NS ? 2 * *pause : MOST_PAUSE_NS;
+    uint64_t until = ratev_clock_ns() + *pause + (uint64_t)others * PAUSE_SHARE_NS;
+    // Down to a whole pause, so that ops that pause as long wake the thread once together.
+    return until - until % *pause;
 }
 
 int64_t write_op(int fd, const uint8_t *bytes, size_t len, uint64_t offset) {

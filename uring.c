@@ -135,11 +135,36 @@ static const uint8_t NEXT_WAKE[] = {[WAKE_NONE] = WAKE_POSTED, [WAKE_POSTED] = W
 
 const int ZC_COPIES = 0;
 
-// held.op of an op that a CANCEL was pushed for: a SEND_ZC isn't sent again.
+// held.op of an op that a CANCEL was pushed for: it isn't sent again.
 #define NO_FD UINT32_MAX
+
+// How an op with data is in the kernel. It WAITS there until it can go on. But a datagram that can't
+// go at once may lose its bytes there: the kernel copied them before it found the peer full, and sends
+// what is left of them, none, once there is room (ISSUES.md, kernel 3). So a datagram's send only
+// TRIES (MSG_DONTWAIT), and where that finds no room for a kind that loses its bytes, reap has it wait
+// here: it POLLS its fd, a connected Unix socket's, which tells of its peer's room; or, as no fd
+// does of a peer that the op names, it PAUSES (a TIMEOUT). Each under the op's own user, for a cancel to
+// find. Then it TRIES again.
+enum how { WAITS, TRIES, POLLS, PAUSES };
+
+// What reap needs beside its held slot to send an op with data again: by the slot's index.
+struct again {
+    uint64_t offset; // op->offset
+    uint32_t len;    // op->len, of an OPENAT its flags: the others' is the held bytes'
+    uint32_t closes; // closes_of its fd at push
+    uint32_t pause;  // pause_until's
+    enum how how;
+};
+
+// Whether a signal ended an op. A worker gives some ops' errors raw, as the kernel has them inside
+// (ERESTARTSYS .. ERESTART_RESTARTBLOCK), where a system call would have made them EINTR.
+#define INTERRUPTED(res) ((res) == -EINTR || ((res) <= -512 && (res) >= -516))
 
 // The driver's own fds, in shared.fds: the ring and the notify eventfd.
 enum { RING, EVENT };
+
+// A SEND's fd at or above this isn't kept in `sends`.
+#define SEND_FDS (1 << 20)
 
 // Where every driver's eventfd READ writes its count, which nobody reads. Not in the driver: the
 // kernel lets go of the READ some time after close (CONTRACT.md §11), and close frees the driver.
@@ -158,6 +183,13 @@ struct ratev_driver {
     int min_wait;
     // Whether a read on event_fd is in flight; re-armed by wait after reap sees it.
     int notify_armed;
+    // By held slot; room grows it to the held table's size.
+    struct again *again;
+    size_t again_cap;
+    uint32_t pausing; // how many ops PAUSE
+    // By fd, for SEND: 1 + closes_of it when its kind was asked, and how a SEND goes there.
+    struct sends { uint32_t closes; enum how how; } *sends;
+    uint32_t sends_cap;
 
     void *ring;
     size_t ring_size;
@@ -210,6 +242,8 @@ void backend_close(struct shared *shared) {
     if (d->ring && d->ring != MAP_FAILED) munmap(d->ring, d->ring_size);
     if (d->shared.fds[EVENT] >= 0) close(d->shared.fds[EVENT]);
     close(d->shared.fds[RING]);
+    free(d->again);
+    free(d->sends);
     free(d);
 }
 
@@ -326,38 +360,56 @@ static struct io_uring_sqe *next_sqe(struct ratev_driver *d) {
 }
 
 // A CLOSE takes two SQEs: the cancel that cuts its fd's ops off, then the close.
-int backend_room(struct shared *d, const struct ratev_op *op) {
-    return free_sqes((struct ratev_driver *)d) > (uint32_t)OPCODES[op->opcode].closes ? 0 : -RATEV_EBUSY;
-}
-
-// The SQE flags of an op to the address at `addr` (AF_UNSPEC while it is a receive's room). One to a
-// Unix socket goes to a kernel worker at once: while the peer is full, a CONNECT or a send there
-// fails and yet polls as ready, so the ring would try it again and again, and a cancel finds nothing
-// between two tries (ISSUES.md, kernel 2).
-static uint8_t flags_to(const uint8_t *addr) {
-    return ((const struct sockaddr *)addr)->sa_family == AF_UNIX ? IOSQE_ASYNC : 0;
-}
-
-void backend_queue(struct shared *shared, const struct ratev_op *op, struct held *held) {
+int backend_room(struct shared *shared, const struct ratev_op *op) {
     struct ratev_driver *d = (struct ratev_driver *)shared;
-    struct io_uring_sqe *sqe = next_sqe(d);
-    // A CLOSE first cancels every op of this ring on its fd's file, as kqueue and IOCP cut
-    // them off (CONTRACT.md §10). Hard-linked, so the close runs after it whatever it finds
-    // (0: nothing; -EBADF: no such fd, and the close gives -EBADF too); reap drops its
-    // completion. CUT_USER holds no data, so no held slot is touched.
-    if (OPCODES[op->opcode].closes) {
-        sqe->opcode = IORING_OP_ASYNC_CANCEL;
-        sqe->flags = IOSQE_IO_HARDLINK;
-        sqe->fd = op->fd;
-        sqe->cancel_flags = IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL;
-        sqe->user_data = CUT_USER;
-        d->sq_local_tail++;
-        sqe = next_sqe(d);
-        // The cancel can't reach a SEND_ZC whose -ENOMEM waits to be reaped: resend sees this.
-        lock_table();
-        ++*closes_of(op->fd);
-        unlock_table();
+    if (free_sqes(d) <= (uint32_t)OPCODES[op->opcode].closes) return -RATEV_EBUSY;
+    if (d->again_cap < shared->held_cap) {
+        struct again *grown = realloc(d->again, shared->held_cap * sizeof *grown);
+        if (!grown) return -RATEV_ENOMEM;
+        d->again = grown;
+        d->again_cap = shared->held_cap;
     }
+    if (op->opcode == RATEV_SEND && op->fd >= 0 && (uint32_t)op->fd >= d->sends_cap && op->fd < SEND_FDS) {
+        uint32_t cap = d->sends_cap ? d->sends_cap : 64;
+        while (cap <= (uint32_t)op->fd) cap *= 2;
+        struct sends *grown = realloc(d->sends, cap * sizeof *grown);
+        if (!grown) return -RATEV_ENOMEM;
+        memset(grown + d->sends_cap, 0, (cap - d->sends_cap) * sizeof *grown);
+        d->sends = grown;
+        d->sends_cap = cap;
+    }
+    return 0;
+}
+
+// How `op` goes first. SENDTO and SENDMSG are datagrams; a SEND's socket is asked once, until the
+// library closes its number.
+static enum how how_first(struct ratev_driver *d, const struct ratev_op *op, uint32_t closes) {
+    if (op->opcode == RATEV_SENDTO || op->opcode == RATEV_SENDMSG) return TRIES;
+    if (op->opcode != RATEV_SEND || op->fd < 0) return WAITS;
+    if (op->fd >= SEND_FDS) return TRIES;
+    struct sends *s = &d->sends[op->fd];
+    if (s->closes != closes + 1) {
+        int type = SOCK_STREAM;
+        socklen_t len = sizeof type;
+        getsockopt(op->fd, SOL_SOCKET, SO_TYPE, &type, &len);
+        *s = (struct sends){closes + 1, type == SOCK_STREAM || type == SOCK_SEQPACKET ? WAITS : TRIES};
+    }
+    return s->how;
+}
+
+// How a send that found no room goes on: a stream's, and IP's, keep their bytes in the kernel.
+static enum how how_on(int fd, const struct held *held) {
+    int domain = AF_UNSPEC, type = SOCK_DGRAM;
+    socklen_t len = sizeof type;
+    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len);
+    getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len);
+    int names = OPCODES[held->opcode].head && ((const struct head *)held->bytes)->addr_len;
+    return type == SOCK_STREAM || type == SOCK_SEQPACKET || domain == AF_INET || domain == AF_INET6 ? WAITS : domain == AF_UNIX && !names ? POLLS : PAUSES;
+}
+
+// Fills `sqe`, zeroed, with `op`, whose bytes `held` has: for push, or for reap to send it again.
+static void prepare(struct ratev_driver *d, struct io_uring_sqe *sqe, const struct ratev_op *op, struct held *held) {
+    struct shared *shared = &d->shared;
     sqe->opcode = OPS[op->opcode].op;
     sqe->rw_flags = (__kernel_rwf_t)(OPS[op->opcode].op_flags | (op->opcode == RATEV_WRITE ? write_flags : 0));
     sqe->ioprio = OPS[op->opcode].ioprio;
@@ -365,13 +417,7 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
     sqe->off = OPS[op->opcode].position ? op->offset : 0;
     sqe->user_data = held ? op->user | DATA_TAG : op->user;
     if (held) sqe->addr = (uint64_t)(uintptr_t)held->bytes;
-    // The fd, for a SEND_ZC that reap may send again as a SEND.
-    if (held) held->op = (uint32_t)op->fd;
-    if (op->opcode == RATEV_SEND_ZC) {
-        lock_table();
-        held->result = (int32_t)*closes_of(op->fd);
-        unlock_table();
-    }
+    if (held && d->again[(uint32_t)op->user].how == TRIES) sqe->msg_flags |= MSG_DONTWAIT;
     uint32_t len = held ? (uint32_t)held->len : 0, target = (uint32_t)op->addr;
     switch (OPCODES[op->opcode].data) {
     case NO_DATA:
@@ -392,7 +438,10 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
     case IN_LEN: case OUT_LEN: sqe->len = len; break;
     case IN_PEER:
         sqe->off = len;
-        sqe->flags = flags_to(held->bytes);
+        // To a Unix socket, in a kernel worker at once: to a full backlog it fails and yet polls as ready,
+        // so the ring would try it again and again, and a cancel finds nothing between two tries
+        // (ISSUES.md, kernel 2).
+        if (((const struct sockaddr *)held->bytes)->sa_family == AF_UNIX) sqe->flags = IOSQE_ASYNC;
         break;
     // The head's msghdr names its sockaddr and the payload after it.
     // SENDMSG's and RECVMSG's name their control messages too.
@@ -405,7 +454,6 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
                                  .msg_control = mh && mh->control_len ? mh->control : NULL, .msg_controllen = mh ? mh->control_len : 0};
         sqe->addr = (uint64_t)(uintptr_t)&m->hdr;
         sqe->len = 1;
-        if (m->hdr.msg_name) sqe->flags = flags_to(head->addr);
         break;
     }
     case IN_TIME: sqe->len = 1; sqe->off = 0; break;
@@ -421,6 +469,34 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
         }
         break;
     }
+}
+
+void backend_queue(struct shared *shared, const struct ratev_op *op, struct held *held) {
+    struct ratev_driver *d = (struct ratev_driver *)shared;
+    struct io_uring_sqe *sqe = next_sqe(d);
+    // A CLOSE first cancels every op of this ring on its fd's file, as kqueue and IOCP cut
+    // them off (CONTRACT.md §10). Hard-linked, so the close runs after it whatever it finds
+    // (0: nothing; -EBADF: no such fd, and the close gives -EBADF too); reap drops its
+    // completion. CUT_USER holds no data, so no held slot is touched.
+    if (OPCODES[op->opcode].closes) {
+        sqe->opcode = IORING_OP_ASYNC_CANCEL;
+        sqe->flags = IOSQE_IO_HARDLINK;
+        sqe->fd = op->fd;
+        sqe->cancel_flags = IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL;
+        sqe->user_data = CUT_USER;
+        d->sq_local_tail++;
+        sqe = next_sqe(d);
+        // The cancel can't reach an op that reap will send again: resend sees this.
+        lock_table();
+        __atomic_add_fetch(closes_of(op->fd), 1, __ATOMIC_RELAXED);
+        unlock_table();
+    }
+    if (held) {
+        uint32_t closes = __atomic_load_n(closes_of(op->fd), __ATOMIC_RELAXED);
+        held->op = (uint32_t)op->fd;
+        d->again[(uint32_t)op->user] = (struct again){.offset = op->offset, .len = (uint32_t)op->len, .closes = closes, .how = how_first(d, op, closes)};
+    }
+    prepare(d, sqe, op, held);
     d->sq_local_tail++;
 }
 
@@ -463,10 +539,11 @@ int backend_wait(struct shared *shared, uint32_t min_complete, uint32_t min_usec
         d->sq_local_tail++;
         d->notify_armed = 1;
     }
-    // A notify a reap owes ends this wait at once.
-    uint32_t want = d->rewake ? 0 : min_complete;
+    // A notify a reap owes ends this wait at once; and one that may not block asks for nothing, or the
+    // kernel would set a timer for no time at all.
+    uint32_t want = d->rewake || !max_ns ? 0 : min_complete;
     // A timed driver submits first, so that the time is what it blocked, not its ops' work.
-    int block = 1, timed = d->shared.timed && want && max_ns;
+    int block = 1, timed = d->shared.timed && want;
     if (timed) {
         int sent = submit(d, 0, 0, -1);
         if (sent < 0) return sent;
@@ -486,31 +563,49 @@ int backend_wait(struct shared *shared, uint32_t min_complete, uint32_t min_usec
     return first + rest;
 }
 
-// Submits SEND_ZC `held` of `user` again as a plain SEND: 0 if it went, else the op's result.
-// -ECANCELED if its fd was closed, or it was cancelled, while no op of it was in the kernel for
-// that to find: the number may name another file by now. -ENOMEM, its own, if the kernel didn't
-// take it. Submitted under `table_lock`, so no close comes between the check and the kernel's hold
-// on the file.
-static int32_t resend(struct ratev_driver *d, uint64_t user, struct held *held) {
+// Submits the op with data `held` of `user` again, from the same bytes, a SEND_ZC as a plain SEND: 0
+// if it went, else the op's result. -ECANCELED if its fd was closed, or it was cancelled, while no op
+// of it was in the kernel for that to find: the number may name another file by now. -ENOMEM if the
+// kernel didn't take it. Submitted under `table_lock`, so no close comes between the check and the
+// kernel's hold on the file. Or, for one that found no room (`full`), what it waits by: enum how.
+static int32_t resend(struct ratev_driver *d, uint64_t user, struct held *held, int full) {
     if (held->op == NO_FD) return -RATEV_ECANCELED;
     if (!free_sqes(d)) submit(d, 0, 0, -1);
     struct io_uring_sqe *sqe = next_sqe(d);
     if (!sqe) return -RATEV_ENOMEM;
-    sqe->opcode = IORING_OP_SEND;
-    sqe->rw_flags = MSG_NOSIGNAL;
-    sqe->fd = (int32_t)held->op;
-    sqe->addr = (uint64_t)(uintptr_t)held->bytes;
-    sqe->len = (uint32_t)held->len;
-    sqe->user_data = user | DATA_TAG;
+    struct again *again = &d->again[(uint32_t)user];
+    uint32_t opcode = held->opcode == RATEV_SEND_ZC ? RATEV_SEND : held->opcode;
+    struct __kernel_timespec at;
     int32_t result = -RATEV_ECANCELED;
     lock_table();
-    if (*closes_of((int)held->op) == (uint32_t)held->result) {
+    // An OPENAT has no fd for a close to take.
+    if (opcode == RATEV_OPENAT || __atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes) {
+        again->how = full ? how_on((int)held->op, held) : again->how == WAITS ? WAITS : TRIES;
+        switch (again->how) {
+        case WAITS:
+        case TRIES:
+            prepare(d, sqe, &(struct ratev_op){.user = user, .opcode = opcode, .fd = (int32_t)held->op, .len = again->len, .offset = again->offset}, held);
+            // An interrupted connect goes on by itself: only one that blocks waits for that to end.
+            if (opcode == RATEV_CONNECT) sqe->flags = IOSQE_ASYNC;
+            break;
+        case POLLS:
+            *sqe = (struct io_uring_sqe){.opcode = IORING_OP_POLL_ADD, .fd = (int32_t)held->op, .poll32_events = POLLOUT, .user_data = user | DATA_TAG};
+            break;
+        case PAUSES: {
+            uint64_t until = pause_until(&again->pause, d->pausing);
+            at = (struct __kernel_timespec){(int64_t)(until / 1000000000), (int64_t)(until % 1000000000)};
+            // The kernel reads the time as it takes the SQE, below.
+            *sqe = (struct io_uring_sqe){.opcode = IORING_OP_TIMEOUT, .fd = -1, .addr = (uint64_t)(uintptr_t)&at, .len = 1, .timeout_flags = IORING_TIMEOUT_ABS, .user_data = user | DATA_TAG};
+            break;
+        }
+        }
         d->sq_local_tail++;
         submit(d, 0, 0, -1);
-        // The queue goes in order, so anything left has this SEND last: it is taken back.
+        // The queue goes in order, so anything left has this op last: it is taken back.
         result = d->sq_local_tail == __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE) ? 0 : -RATEV_ENOMEM;
         if (result) d->sq_local_tail--;
-        else held->flags |= RATEV_MSG_COPIED;
+        else if (held->opcode == RATEV_SEND_ZC) held->flags |= RATEV_MSG_COPIED;
+        if (!result) d->pausing += again->how == PAUSES;
     }
     unlock_table();
     return result;
@@ -542,14 +637,20 @@ int backend_reap(struct shared *shared, struct ratev_done *out, size_t cap) {
             continue;
         }
         struct held *held = TAGGED(cqe->user_data) ? held_of(&d->shared, user) : NULL;
-        // A signal ends an op only where a cancel sends one, to a kernel worker that blocks in the
-        // op (a Unix CONNECT to a full backlog): it was cancelled.
-        int32_t result = cqe->res == -RATEV_EINTR ? -RATEV_ECANCELED : cqe->res;
+        int32_t result = INTERRUPTED(cqe->res) ? -RATEV_EINTR : cqe->res;
         uint32_t flags = 0;
         if (held && (cqe->flags & IORING_CQE_F_MORE)) held->notifs++;
         // A SEND_ZC that couldn't pin its pages (RLIMIT_MEMLOCK) goes again as a SEND from the
-        // same bytes, once: its completion is that SEND's, flagged as copied.
-        if (held && held->opcode == RATEV_SEND_ZC && result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED) && !(result = resend(d, user, held))) continue;
+        // same bytes, once: its completion is that SEND's, flagged as copied. And a kernel worker's op
+        // ends with a signal both when a cancel sends it one, and when the kernel woke the worker for
+        // a reason of its own: resend tells which. Nothing was done yet, so it goes again
+        // (CONTRACT.md §8, "Interrupted ops").
+        int unpinned = held && held->opcode == RATEV_SEND_ZC && result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED);
+        // A datagram that found no room, and one that waited for some here, aren't done either.
+        enum how how = held ? d->again[(uint32_t)user].how : WAITS;
+        int full = how == TRIES && result == -RATEV_EAGAIN, waited = how >= POLLS && result != -RATEV_ECANCELED;
+        d->pausing -= how == PAUSES;
+        if (held && (unpinned || result == -RATEV_EINTR || full || waited) && !(result = resend(d, user, held, full))) continue;
         if (held && held->opcode == RATEV_SEND_ZC) flags = held->flags & RATEV_MSG_COPIED;
         // A RECVFROM's or RECVMSG's sender and truncation, and a RECVMSG's control messages, from
         // the msghdr the kernel wrote back.

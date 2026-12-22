@@ -2,32 +2,50 @@
 # scenario, then the text it replaces and the new text, in pairs, tab-separated, \n a newline. Each
 # old text is in one place of uring.c, common.c and posix.c.
 # Fixed bugs, undone: ba3f3f7..661b43b's in uring.c, by the commit that fixed each.
-28cf55a_reused_fd	zc	if (*closes_of((int)held->op) == (uint32_t)held->result) {	if (1) {
-28cf55a_reused_fd_close	zc_close	if (*closes_of((int)held->op) == (uint32_t)held->result) {	if (1) {
+28cf55a_reused_fd	zc	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes	1
+28cf55a_reused_fd_close	zc_close	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes	1
 28cf55a_escapes_cancel	zc	            shared->held[target].op = NO_FD;\n	
 28cf55a_escapes_drain	zc_drain	            shared->held[target].op = NO_FD;\n	
-28cf55a_resend_unlocked	zc	    lock_table();\n    if (*closes_of((int)held->op)	    if (*closes_of((int)held->op)	        else held->flags |= RATEV_MSG_COPIED;\n    }\n    unlock_table();	        else held->flags |= RATEV_MSG_COPIED;\n    }
+28cf55a_resend_unlocked	zc	    lock_table();\n    // An OPENAT has no fd	    // An OPENAT has no fd	d->pausing += again->how == PAUSES;\n    }\n    unlock_table();	d->pausing += again->how == PAUSES;\n    }
 28cf55a_resend_queued	zc	        submit(d, 0, 0, -1);\n        // The queue goes in order, so	        // The queue goes in order, so	result = d->sq_local_tail == __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE) ? 0 : -RATEV_ENOMEM;	result = 0;
 f186468_lone_notify	wake	            int owed = (int32_t)(head - d->waited) >= 0;	            int owed = 0;	    if (min_complete && max_ns) {	    if (1) {
 f186468_lone_notify_eventfd	wake_eventfd	            int owed = (int32_t)(head - d->waited) >= 0;	            int owed = 0;	    if (min_complete && max_ns) {	    if (1) {
 f186468_two_notifies	wake	    if (min_complete && max_ns) {	    if (1) {
 421b9ce_kept_users	twins	sqe->addr = op->addr == NOTIFY_USER || TAGGED(op->addr) ? CUT_USER : op->addr;	sqe->addr = op->addr;
 421b9ce_statx_cwd	files	        if (op->fd < 0) sqe->fd = -1;\n	
-421b9ce_eintr	cuts	cqe->res == -RATEV_EINTR ? -RATEV_ECANCELED : cqe->res	cqe->res
+421b9ce_eintr	cuts	(unpinned || result == -RATEV_EINTR ||	(unpinned ||
 012f10f_passed_fds	datagrams	            if (held->opcode == RATEV_RECVMSG && result >= 0) close_rights((struct mhead *)held->bytes);\n	
 012f10f_not_cloexec	datagrams	{IORING_OP_RECVMSG, MSG_CMSG_CLOEXEC, 0, 0}	{IORING_OP_RECVMSG, 0, 0, 0}
 65f1623_sigpipe	streams	(op->opcode == RATEV_WRITE ? write_flags : 0)	0
 # Found by the simulator.
 notify_read_in_driver	wake_eventfd	    int notify_armed;\n	    int notify_armed;\n    uint64_t count;\n	(uint64_t)(uintptr_t)&notify_count	(uint64_t)(uintptr_t)&d->count
-unix_connect_retried	cuts	        sqe->flags = flags_to(held->bytes);\n	
-unix_send_retried	unix	        if (m->hdr.msg_name) sqe->flags = flags_to(head->addr);\n	
+unix_connect_retried	cuts	        if (((const struct sockaddr *)held->bytes)->sa_family == AF_UNIX) sqe->flags = IOSQE_ASYNC;\n	
+unix_send_waits	unix	    if (op->opcode == RATEV_SENDTO || op->opcode == RATEV_SENDMSG) return TRIES;\n	
+unix_connected_send_waits	unix	? WAITS : TRIES};	? WAITS : WAITS};
+unix_kind_of_closed_fd	unix_reused	    if (s->closes != closes + 1) {	    if (!s->closes) {
+# Seeded: interrupted ops.
+interrupted_cancelled	streams	INTERRUPTED(cqe->res) ? -RATEV_EINTR	INTERRUPTED(cqe->res) ? -RATEV_ECANCELED
+interrupted_raw	files	((res) == -EINTR || ((res) <= -512 && (res) >= -516))	((res) == -EINTR)
+interrupted_reused_fd	interrupted	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes	1
+interrupted_escapes_cancel	cuts	            shared->held[target].op = NO_FD;\n	
+interrupted_escapes_drain	interrupted_drain	            shared->held[target].op = NO_FD;\n	
+interrupted_elsewhere	streams	.offset = again->offset	.offset = 0
+interrupted_open_flags	files	.len = again->len, 	
+interrupted_connect	interrupted	    if (opcode == RATEV_CONNECT) sqe->flags = IOSQE_ASYNC;\n	
+# Seeded: datagrams that find no room.
+full_given_up	unix	 || full || waited)	 || waited)
+full_waited_is_done	unix	 || full || waited)	 || full)
+full_polls_own_fd	unix	domain == AF_UNIX && !names ? POLLS : PAUSES	domain == AF_UNIX ? POLLS : PAUSES
+full_escapes_cancel	unix	            shared->held[target].op = NO_FD;\n	
+full_reused_fd	unix	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes	1
+full_waits_after_pause	unix	again->how == WAITS ? WAITS : TRIES	WAITS
 # Seeded: SEND_ZC.
-zc_close_uncounted	zc_close	        ++*closes_of(op->fd);\n        unlock_table();	        unlock_table();
-zc_ratev_close_uncounted	zc	    ++*closes_of(fd);\n	
-zc_not_sent_again	zc	&& !(result = resend(d, user, held))) continue;	&& 0) continue;
-zc_sent_again_twice	zc_refused	&& result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED) &&	&& result == -RATEV_ENOMEM &&
-zc_left_in_queue	zc_refused	        if (result) d->sq_local_tail--;\n        else held	        if (!result) held
-zc_not_copied	zc	        else held->flags |= RATEV_MSG_COPIED;	        else held->flags |= 0;
+zc_close_uncounted	zc_close	        __atomic_add_fetch(closes_of(op->fd), 1, __ATOMIC_RELAXED);\n        unlock_table();	        unlock_table();
+zc_ratev_close_uncounted	zc	    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);\n	
+zc_not_sent_again	zc	int unpinned = held && 	int unpinned = 0 && 
+zc_sent_again_twice	zc_refused	&& result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED);	&& result == -RATEV_ENOMEM;
+zc_left_in_queue	zc_refused	        if (result) d->sq_local_tail--;\n        else if (held	        if (!result && held
+zc_not_copied	zc	held->flags |= RATEV_MSG_COPIED;	held->flags |= 0;
 zc_freed_early	zc	        if (held && held->notifs > 0) held->phase = NOTIFYING;\n	
 zc_never_freed	zc	--zc->notifs == 0 && zc->phase == NOTIFYING	--zc->notifs == 0 && zc->phase == IN_OS
 zc_notified_first	zc	        if (held && held->notifs > 0) held->phase = NOTIFYING;	        if (held && held->notifs) held->phase = NOTIFYING;	            if (zc && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;	            if (zc && zc->notifs && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;
@@ -43,6 +61,7 @@ rewake_dropped_by_error	wake	    if (rest < 0) return rest;\n	    if (rest < 0) 
 wait_etime	timed	    return n == -ETIME ? 0 : n;	    return n;
 wait_unbounded	timed	    int ext = min_complete && (arg.min_wait_usec || arg.ts);	    int ext = min_complete && arg.min_wait_usec;
 wait_max_after_min	timed	    if (max_ns >= 0 && min_usec > (uint64_t)max_ns / 1000) min_usec = (uint32_t)(max_ns / 1000);\n	
+wait_poll_timer	timed	d->rewake || !max_ns ? 0	d->rewake ? 0
 wait_old_kernel	timed_old	    if (min_usec && !d->min_wait && min_complete > 1) min_complete = 1;\n	
 wait_submits_one_less	wake	    uint32_t pending = d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE);	    uint32_t pending = d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE); pending -= pending > 1;
 # Seeded: completions.
@@ -61,7 +80,7 @@ failed_recvmsg_closes	recvmsg	 && result >= 0) close_rights	) close_rights
 # Seeded: submission.
 close_uncut	cuts	        d->sq_local_tail++;\n        sqe = next_sqe(d);	        memset(sqe, 0, sizeof *sqe);
 close_soft_link	files	IOSQE_IO_HARDLINK	IOSQE_IO_LINK
-close_room	cuts	> (uint32_t)OPCODES[op->opcode].closes ? 0	> 0 ? 0
+close_room	cuts	<= (uint32_t)OPCODES[op->opcode].closes) return	<= 0) return
 send_sigpipe	streams	{IORING_OP_SEND, MSG_NOSIGNAL, 0, 0}	{IORING_OP_SEND, 0, 0, 0}
 accept_waits	files	IORING_ACCEPT_DONTWAIT, 0}	0, 0}
 offset_dropped	streams	OPS[op->opcode].position ? op->offset : 0;	0;
@@ -73,12 +92,12 @@ close_leaks_spares	streams	            free_block(d->spare[k * SPARES + j]);	   
 # Seeded: 2.7.
 shutdown_halves	streams	sqe->len = (uint32_t)SHUT_NATIVE(op->len);	sqe->len = (uint32_t)op->len;
 push_at_ignored	lent	uint8_t *bytes = lent ? lent->bytes + at : pooled(d, k);	uint8_t *bytes = lent ? lent->bytes : pooled(d, k);
-zc_sent_again_from_start	lent	    sqe->addr = (uint64_t)(uintptr_t)held->bytes;\n    sqe->len = (uint32_t)held->len;	    sqe->addr = (uint64_t)(uintptr_t)(held->lent ? d->shared.lent[held->lent - 1].bytes : held->bytes);\n    sqe->len = (uint32_t)held->len;
+zc_sent_again_from_start	lent	    // An interrupted connect	    if (held->lent) sqe->addr = (uint64_t)(uintptr_t)d->shared.lent[held->lent - 1].bytes;\n    // An interrupted connect
 # Seeded: 2.8.
 poll_mask	polls	sqe->poll32_events = POLL_EVENTS(op);	sqe->poll32_events = POLLIN;
 poll_error_first	wake	    // Also after an error: what	    if (waited < 0) return waited;\n    // Also after an error: what
 poll_error_hides	polls	return got || waited >= 0 ? got : waited;	return waited >= 0 ? got : waited;
 poll_error_lost	wake	return got || waited >= 0 ? got : waited;	return got;
 poll_blocks	timed	int waited = backend_wait(d, min_complete, min_usec, max_ns);	int waited = backend_wait(d, min_complete, min_usec, -1);
-gauge_keeps_wake	wake_gauged	uint32_t want = d->rewake ? 0 : min_complete;	uint32_t want = min_complete;
+gauge_keeps_wake	wake_gauged	uint32_t want = d->rewake || !max_ns ? 0 : min_complete;	uint32_t want = !max_ns ? 0 : min_complete;
 gauge_blocks_ready	wake_gauged	__atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head < want;	1; want += __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head >= want;

@@ -46,7 +46,7 @@
 
 // One step's: which of how many, in the order made. Those up to `given` are the run's to repeat,
 // the rest are 0.
-enum { CHOICES = 250, DEPTH = 400 };
+enum { CHOICES = 250, DEPTH = 2000 };
 struct choices { uint8_t pick[CHOICES], of[CHOICES]; int n; };
 static struct choices now;
 static int given, verbose;
@@ -96,7 +96,7 @@ enum may {
     GAUGED = 4096,   // the driver's clock of blocked time runs (ratev_driver_info)
 };
 struct bound { uint32_t min, usec; int64_t ns; };
-static const struct bound PLAIN[] = {{0, 0, -1}, {1, 0, -1}}, POLLS[] = {{0, 0, -1}, {1, 0, -1}, {2, 0, -1}, {1, 0, 0}},
+static const struct bound PLAIN[] = {{0, 0, -1}, {1, 0, -1}}, LOOKS[] = {{0, 0, -1}, {1, 0, -1}, {2, 0, -1}, {1, 0, 0}},
                           TIMED[] = {{1, 0, -1}, {2, 50, -1}, {2, 0, 3000}, {2, 50, 3000}, {1, 0, 0}};
 #define WAITS(list) list, sizeof list / sizeof *list
 #define SOCKETS OP(SEND) | OP(RECV)
@@ -119,9 +119,9 @@ static const struct scenario {
     {"zc_close", OP(SEND_ZC) | OP(CLOSE), REUSES_FDS | SHUTS, {STREAM}, WAITS(PLAIN), 3, 0, 1, 1, 4, NULL, 0, 0},
     {"zc_close_refused", OP(SEND_ZC) | OP(CLOSE), REUSES_FDS, {STREAM}, WAITS(PLAIN), 2, 0, 3, 1, 4, NULL, 0, 0},
     {"zc_drain", OP(SEND_ZC) | OP(RECV), DRAINS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
-    {"wake", OP(NOP), POLLS_TOO, {0}, WAITS(POLLS), 2, 3, 1, 0, 4, NULL, 0, -2u},
-    {"wake_eventfd", OP(NOP), SHUTS | POLLS_TOO, {0}, WAITS(POLLS), 2, 3, 1, 0, 4, "msg_ring", 0, -2u},
-    {"wake_gauged", OP(NOP) | OP(POLL), POLLS_TOO | GAUGED, {STREAM}, WAITS(POLLS), 2, 3, 1, 0, 4, NULL, 0, -2u},
+    {"wake", OP(NOP), POLLS_TOO, {0}, WAITS(LOOKS), 2, 3, 1, 0, 4, NULL, 0, -2u},
+    {"wake_eventfd", OP(NOP), SHUTS | POLLS_TOO, {0}, WAITS(LOOKS), 2, 3, 1, 0, 4, "msg_ring", 0, -2u},
+    {"wake_gauged", OP(NOP) | OP(POLL), POLLS_TOO | GAUGED, {STREAM}, WAITS(LOOKS), 2, 3, 1, 0, 4, NULL, 0, -2u},
     {"timed", OP(NOP) | OP(RECV), POLLS_TOO, {STREAM}, WAITS(TIMED), 2, 1, 1, 0, 4, NULL, 0, 0},
     {"timed_old", OP(NOP) | OP(RECV), POLLS_TOO, {STREAM}, WAITS(TIMED), 2, 1, 1, 0, 4, NULL, 1, 0},
     {"timed_gauged", OP(NOP) | OP(RECV), POLLS_TOO | GAUGED, {STREAM}, WAITS(TIMED), 2, 1, 1, 0, 4, NULL, 0, 0},
@@ -130,7 +130,11 @@ static const struct scenario {
     {"streams", OP(READ) | OP(WRITE) | OP(RECV) | OP(SEND) | OP(CONNECT) | OP(READABLE) | OP(SHUTDOWN), VARIES | CANCELS_OPS | SHUTS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
     {"cuts", OP(RECV) | OP(CONNECT) | OP(READABLE) | OP(CLOSE), CANCELS_OPS | REUSES_FDS | UNIX, {STREAM, STREAM}, WAITS(PLAIN), 3, 0, 0, 1, 4, NULL, 0, 0},
     {"datagrams", OP(SENDTO) | OP(RECVFROM) | OP(RECV_DGRAM) | OP(SENDMSG) | OP(RECVMSG), VARIES | CANCELS_OPS, {DGRAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
-    {"unix", OP(CONNECT) | OP(SENDTO) | OP(SENDMSG) | OP(RECVFROM), CANCELS_OPS | DRAINS | UNIX, {DGRAM}, WAITS(PLAIN), 2, 0, 0, 0, 4, NULL, 0, 0},
+    {"unix", OP(CONNECT) | OP(SEND) | OP(SENDTO) | OP(SENDMSG) | OP(RECVFROM), CANCELS_OPS | CLOSES_FDS | REUSES_FDS | UNIX, {DGRAM}, WAITS(PLAIN), 2, 0, 1, 1, 4, NULL, 0, 0},
+    {"unix_reused", OP(SEND), CANCELS_OPS | CLOSES_FDS | REUSES_FDS | UNIX, {STREAM, DGRAM}, WAITS(PLAIN), 2, 0, 0, 1, 4, NULL, 0, 0},
+    {"unix_drain", OP(CONNECT) | OP(SEND) | OP(SENDTO) | OP(SENDMSG) | OP(RECVFROM), CANCELS_OPS | DRAINS | UNIX, {DGRAM}, WAITS(PLAIN), 2, 0, 0, 0, 4, NULL, 0, 0},
+    {"interrupted", OP(WRITE) | OP(CONNECT) | OP(CLOSE), CANCELS_OPS | CLOSES_FDS | REUSES_FDS, {STREAM}, WAITS(PLAIN), 2, 0, 2, 1, 4, NULL, 0, 0},
+    {"interrupted_drain", OP(WRITE) | OP(CONNECT), DRAINS, {STREAM}, WAITS(PLAIN), 1, 0, 2, 0, 4, NULL, 0, 0},
     {"recvmsg", OP(RECVMSG), REUSES_FDS | VARIES, {DGRAM}, WAITS(PLAIN), 2, 0, 1, 1, 4, NULL, 0, 0},
     {"files", OP(OPENAT) | OP(FSYNC) | OP(STATX) | OP(FTRUNCATE) | OP(ACCEPT) | OP(CLOSE), CANCELS_OPS, {REGULAR, LISTENER}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
     {"lent", OP(SEND_ZC) | OP(RECV) | OP(SEND), LENDS | CANCELS_OPS | SHUTS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
@@ -138,6 +142,10 @@ static const struct scenario {
     {"drains", OP(RECV) | OP(SEND) | OP(TIMEOUT) | OP(CONNECT) | OP(READABLE), DRAINS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
 };
 static const struct scenario *sc;
+
+static int unix_sockets(void) {
+    return (sc->may & UNIX) != 0;
+}
 
 // ---- The driver -------------------------------------------------------------------------
 
@@ -176,6 +184,7 @@ static int sim_eventfd(void) {
 #define close(fd) sim_close(fd)
 #define fcntl(fd, op, arg) (file_at(fd) == NONE ? (errno = EBADF, -1) : OUTSIDE)
 #define write(fd, bytes, n) sim_write(fd, bytes, n)
+#define getsockopt(fd, level, name, value, len) sim_getsockopt(fd, name, value)
 #define getenv(name) ((char *)sc->off)
 #define malloc(n) sim_malloc(n)
 #define calloc(n, size) sim_calloc(n, size)
@@ -345,7 +354,7 @@ static int unnotified(void) {
 // buffer's are whatever they were.
 static uint32_t matters(int b, const uint8_t **from) {
     const struct shared *d = &the_driver()->shared;
-    if (!blocks[b].live || b == block_of(d->held) || (d->lent && b == block_of(d->lent))) return 0;
+    if (!blocks[b].live || b == block_of(d->held) || b == block_of(the_driver()->again) || b == block_of(the_driver()->sends) || (d->lent && b == block_of(d->lent))) return 0;
     *from = arena + blocks[b].at;
     if (blocks[b].size > 1u << MIN_SHIFT) return blocks[b].size;
     for (int k = 0; k < SLOTS; k++) {
@@ -360,8 +369,8 @@ static uint32_t matters(int b, const uint8_t **from) {
 }
 
 // A state's name: what anyone can still tell of it. Left out or made relative: the rings' indices
-// but for their distances, a lent id's serial, the count of closes but for whether it moved since a
-// SEND_ZC was pushed, how long ago `waited` was once it is behind, which block of its class each
+// but for their distances, a lent id's serial, the count of closes but for whether it moved since an
+// op with data was pushed or its fd's kind was asked, how long an op pauses, how long ago `waited` was once it is behind, which block of its class each
 // buffer is, and bytes nobody may read. Two states with one name must have the same futures: -c
 // checks that, one step at a time.
 static uint64_t canon(void) {
@@ -377,17 +386,17 @@ static uint64_t canon(void) {
     for (size_t i = 0; i < d->shared.held_cap; i++) {
         struct held h = d->shared.held[i];
         if (!h.bytes) continue;
-        int zc = h.phase == IN_OS && h.opcode == RATEV_SEND_ZC;
-        if (h.phase == IN_OS) h.result = zc && h.op != NO_FD ? (uint32_t)h.result == *closes_of((int)h.op) : 0;
+        if (h.phase == IN_OS) h.result = h.op != NO_FD && d->again[i].closes == *closes_of((int)h.op);
         VALUE(i);
         VALUE(h.user);
         VALUE(place((uintptr_t)h.bytes));
         VALUE(h.len);
         VALUE(h.phase | (uint64_t)h.lent << 8 | (uint64_t)h.class << 16 | (uint64_t)h.opcode << 24 | (uint64_t)h.flags << 32);
         VALUE(h.result);
-        VALUE(zc ? h.op : 0);
+        VALUE(h.phase == IN_OS ? h.op | (uint64_t)d->again[i].how << 32 : 0);
         VALUE(h.notifs);
     }
+    for (uint32_t fd = FIRST_FD; fd < d->sends_cap && fd < FDS; fd++) VALUE(d->sends[fd].closes == *closes_of((int)fd) + 1 ? 1 + d->sends[fd].how : 0);
     VALUE(d->shared.lent_free);
     for (size_t i = 0; i < d->shared.lent_cap && i < BUFS + 2; i++) {
         const struct lent *l = &d->shared.lent[i];
@@ -451,6 +460,24 @@ static uint64_t canon(void) {
 
 // ---- The caller -------------------------------------------------------------------------
 
+static int interrupted(int32_t res) {
+    return res == -EINTR || res == -ERESTARTSYS;
+}
+
+// Whether op o, which ended with `res`, did nothing and must go again: a SEND_ZC as a SEND, once; one
+// that found no room after a pause, or a poll.
+static int goes_again(const struct op *o, int32_t res) {
+    if (o->paused) return res != -ECANCELED;
+    return has_data(o->opcode) && (interrupted(res) || res == -EAGAIN || (o->opcode == RATEV_SEND_ZC && res == -ENOMEM && !o->copied));
+}
+
+// Whether the kernel has a request of op k's, but one that only keeps its bytes.
+static int in_requests(int k) {
+    for (int i = 0; i < W.nreqs; i++)
+        if (W.reqs[i].op == k && W.reqs[i].state != KEEPING) return 1;
+    return 0;
+}
+
 static int owner_of(const struct io_uring_sqe *s) {
     int tagged = TAGGED(s->user_data);
     uint64_t user = tagged ? s->user_data & ~DATA_TAG : s->user_data;
@@ -465,15 +492,26 @@ static int owner_of(const struct io_uring_sqe *s) {
     }
     for (int k = 0; k < SLOTS; k++) {
         struct op *o = &W.ops[k];
-        if (o->phase == QUEUED && o->user == user && has_data(o->opcode) == tagged && OPS[o->opcode].op == s->opcode) {
-            CHECK(o->buf == NONE || s->addr == (uintptr_t)(W.bufs[o->buf].ptr + o->at), "op #%d is at another place of its lent buffer", k);
-            CHECK(!OPS[o->opcode].position || o->fd < 0 || s->off == 7, "op #%d's file position is %lld", k, (long long)s->off);
+        if (tagged && o->phase == INFLIGHT && o->user == user && !o->paused && o->res == -EAGAIN && !in_requests(k) &&
+            (s->opcode == IORING_OP_TIMEOUT || s->opcode == IORING_OP_POLL_ADD)) {
+            CHECK(s->opcode == IORING_OP_TIMEOUT ? s->timeout_flags == IORING_TIMEOUT_ABS : s->fd == o->fd && s->poll32_events == POLLOUT, "op #%d waits for something else", k);
+            CHECK(s->opcode == IORING_OP_TIMEOUT || o->opcode != RATEV_SENDTO, "op #%d waits for its own fd, not its peer", k);
+            o->paused = 1;
+            o->late |= o->cut;
             return k;
         }
-        if (o->phase == INFLIGHT && o->user == user && o->opcode == RATEV_SEND_ZC && s->opcode == IORING_OP_SEND) {
-            CHECK(o->res == -ENOMEM && !o->copied, "op #%d is sent twice", k);
-            for (int i = 0; i < W.nreqs; i++) CHECK(W.reqs[i].op != k || W.reqs[i].state == KEEPING, "op #%d is sent twice", k);
-            o->copied = o->cut ? LATE : COPIED;
+        int again = o->phase == INFLIGHT, zc = again && o->opcode == RATEV_SEND_ZC;
+        if ((again ? tagged : o->phase == QUEUED) && o->user == user && has_data(o->opcode) == tagged && (zc ? IORING_OP_SEND : OPS[o->opcode].op) == s->opcode) {
+            CHECK(o->buf == NONE || s->addr == (uintptr_t)(W.bufs[o->buf].ptr + o->at), "op #%d is at another place of its lent buffer", k);
+            CHECK(!OPS[o->opcode].position || o->fd < 0 || s->off == 7, "op #%d's file position is %lld", k, (long long)s->off);
+            CHECK(o->opcode != RATEV_OPENAT || s->open_flags == (O_WRONLY | O_CLOEXEC), "op #%d opens with flags %x", k, s->open_flags);
+            if (!again) return k;
+            CHECK(goes_again(o, o->res), "op #%d is sent twice", k);
+            CHECK(!in_requests(k), "op #%d is sent twice", k);
+            CHECK(o->opcode != RATEV_CONNECT || s->flags & IOSQE_ASYNC, "op #%d connects again, and doesn't wait for the connect in progress", k);
+            o->paused = 0;
+            o->copied |= (uint8_t)zc;
+            o->late |= o->cut;
             return k;
         }
     }
@@ -525,7 +563,7 @@ static void push_op(uint32_t opcode, int fd, uint64_t user, uint64_t target_user
     case IN_MSG: len = 2 + sizeof addr; memcpy(data.b + 2, &addr, sizeof addr); break;
     case IN_META: len = 2 + sizeof(struct ratev_dgram); memcpy(data.b + 2, &(struct ratev_dgram){.peer = addr, .tos = 1}, sizeof(struct ratev_dgram)); break;
     case IN_TIME: len = 16; memcpy(data.b, (const int64_t[2]){0, 1000}, len); break;
-    case IN_PATH: len = 2; memcpy(data.b, "f", 2); op.len = RATEV_O_READ; break;
+    case IN_PATH: len = 2; memcpy(data.b, "f", 2); op.len = RATEV_O_WRITE; break;
     case OUT_STAT: op.len = 0; break;
     case EVENTS: op.len = opcode == RATEV_POLL ? POLL_MASK : op.len; break;
     default: break;
@@ -626,8 +664,8 @@ static void act_wait(int a, int b) {
 
 // What op k's completion must say, once the kernel said W.ops[k].res.
 static int32_t expected(struct op *o) {
-    int32_t res = o->res == -EINTR ? -ECANCELED : o->res;
-    if (o->opcode == RATEV_SEND_ZC && res == -ENOMEM && !o->copied) return o->cut ? -ECANCELED : -ENOMEM;
+    int32_t res = interrupted(o->res) ? -EINTR : o->res;
+    if (goes_again(o, res)) return o->cut ? -ECANCELED : -ENOMEM;
     if (o->copied) o->flags |= RATEV_MSG_COPIED;
     if (o->opcode == RATEV_RECV_DGRAM && res > o->len) return o->flags |= RATEV_MSG_TRUNC, o->len;
     if (o->opcode == RATEV_STATX && res == 0) return sizeof(struct ratev_stat);
@@ -646,16 +684,17 @@ static void reaped_all(const struct ratev_done *done, int r, int cap) {
         int at = (int)(i & W.ring.cq_mask), k = from[at].op;
         if (from[at].source != MAIN) continue;
         struct op *o = &W.ops[k];
-        // Its -ENOMEM sent it again: that SEND's completion is the op's.
-        if (o->opcode == RATEV_SEND_ZC && cqes[at].res == -ENOMEM && cqes[at].user_data == (o->user | DATA_TAG) && o->copied && in_kernel(k, 1)) continue;
+        // This one sent it again, which owner_of checked: that request's completion is the op's.
+        if (in_kernel(k, 1)) continue;
+        int again = goes_again(o, cqes[at].res);
         CHECK(n < r, "op #%d's completion is lost", k);
         o->res = cqes[at].res;
         int32_t want = expected(o);
         // A kernel that takes nothing leaves -ENOMEM, cut or not.
-        if (o->opcode == RATEV_SEND_ZC && want == -ECANCELED && W.took_part && done[n].result == -ENOMEM) want = -ENOMEM;
-        CHECK(want != -ENOMEM || o->opcode != RATEV_SEND_ZC || o->copied || W.took_part, "a SEND_ZC the kernel can't pin isn't sent again");
+        if (again && want == -ECANCELED && W.took_part && done[n].result == -ENOMEM) want = -ENOMEM;
+        CHECK(want != -ENOMEM || !again || o->copied || W.took_part, "op #%d did nothing, and isn't sent again", k);
         CHECK(want != -ECANCELED || o->cut, "op #%d is cancelled, and nobody did", k);
-        CHECK(o->copied != LATE, "op #%d was sent again after its cancel, or its fd's close", k);
+        CHECK(!o->late, "op #%d was sent again after its cancel, or its fd's close", k);
         CHECK(done[n].user == o->user && done[n].result == want, "op #%d's completion is user %llx, %d, not %llx, %d", k, (unsigned long long)done[n].user, done[n].result, (unsigned long long)o->user, want);
         NOTE("  op #%d: %d\n", k, want);
         o->res = want;
@@ -739,7 +778,10 @@ static void act_close_fd(int fd, int b) {
 static void act_reuse(int a, int b) {
     (void)a, (void)b;
     W.reuses--;
-    int fd = new_file(STREAM);
+    // Of the kind of the scenario's last file.
+    int last = 2;
+    while (sc->files[last] < STREAM) last--;
+    int fd = new_file(sc->files[last]);
     NOTE("another file opens as fd %d\n", fd);
 }
 

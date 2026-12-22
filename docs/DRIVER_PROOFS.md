@@ -54,6 +54,7 @@ or harness is dropped meanwhile.
 |---|---|---|
 | The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
 | `make scope` (f1ca553) | `common.c`: `held_slot`, `lent_room`, whose contracts are trusted | Their tables' first size got a name, `FIRST_CAP`; no code changed. |
+| Interrupted and paused ops | `uring.c`: `backend_queue`, `backend_wait`, `backend_reap`, `resend`; new there: `how_first`, `how_on`, `prepare`; `flags_to` is gone | No contract changed; `common.c` is untouched. `posix.c`'s `pause_until`, `epoll.c` and `kqueue.c` have none. GenMC not run. |
 | 2.8 | `common.c`: `push` (POLL's events); new there: `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | `make prove` (3,466 of 3,466 goals), `make prove-vacuity` (0 of 63 probes proved) and `make eva` passed. `make mutants` was stopped after 50 of its 169 rows, all as expected; none of 2.8's 18 rows has run. |
 | 2.8 | `iocp.c`: `backend_wait`'s `start` and `finish`, `free_orphan` | They also close an AFD poll's duplicate of its socket. GenMC's router harness models the records, not that handle; only CI's Windows tests and fuzz ran it. |
 | 2.8 | `uring.c`: `backend_wait`, `backend_reap` | `make genmc` passed, before this was rebased on the simulator's changes and a redundant check left the clock's path of `backend_wait`. |
@@ -909,19 +910,23 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
 | `wake_gauged` | `wake` and POLL, with the clock of blocked time running (`ratev_driver_info`) | 2 | 3 | 1 | 0 | 4 | 22,953 | 3,174,020 | 20 |
 | `timed`, `timed_old` | NOP, RECV, `wait_min`'s bounds, `ratev_driver_poll`; the second with no `min_wait_usec` | 2 | 1 | 1 | 0 | 4 | 7,524 each | 436,348 at most | 12 |
 | `timed_gauged` | `timed` with the clock running | 2 | 1 | 1 | 0 | 4 | 7,208 | 471,254 | 12 |
-| `polls` | POLL, READABLE, RECV, CLOSE, CANCEL, `ratev_driver_poll` with room for one and for all, close; errors unasked | 2 | 1 | 1 | 1 | 2 | 1,275,350 | 87,691,899 | 26 |
+| `polls` | POLL, READABLE, RECV, CLOSE, CANCEL, `ratev_driver_poll` with room for one and for all, close; errors unasked | 2 | 1 | 1 | 1 | 2 | 1,454,840 | 98,453,747 | 26 |
 | `overflow` | NOP, SEND_ZC, reaps of one; the indices wrap | 3 | 1 | 1 | 0 | 2 | 2,803,126 | 72,119,566 | 29 |
-| `streams` | READ, WRITE, RECV, SEND, CONNECT, READABLE, SHUTDOWN, CANCEL, close; short counts | 2 | 0 | 1 | 0 | 4 | 11,245 | 131,882 | 11 |
+| `streams` | READ, WRITE, RECV, SEND, CONNECT, READABLE, SHUTDOWN, CANCEL, close; short counts, signals | 2 | 0 | 1 | 0 | 4 | 13,595 | 172,812 | 12 |
 | `cuts` | RECV, a Unix CONNECT, READABLE, CLOSE, CANCEL, two files | 3 | 0 | 0 | 1 | 4 | 3,181,334 | 71,930,757 | 24 |
-| `datagrams` | SENDTO, RECVFROM, RECV_DGRAM, SENDMSG, RECVMSG, CANCEL; short counts | 2 | 0 | 1 | 0 | 4 | 23,117 | 231,431 | 13 |
-| `unix` | CONNECT, SENDTO, SENDMSG to Unix addresses, RECVFROM, CANCEL, drain | 2 | 0 | 0 | 0 | 4 | 1,173 | 646,556 | 12 |
+| `datagrams` | SENDTO, RECVFROM, RECV_DGRAM, SENDMSG, RECVMSG, CANCEL; short counts | 2 | 0 | 1 | 0 | 4 | 28,501 | 316,979 | 18 |
+| `unix` | CONNECT, SEND, SENDTO, SENDMSG to Unix datagram sockets that may be full, RECVFROM, CANCEL, `ratev_close` | 2 | 0 | 1 | 1 | 4 | 178,418 | 7,812,570 | 60 |
+| `unix_reused` | SEND, CANCEL, `ratev_close`; a stream's number names a datagram socket next | 2 | 0 | 0 | 1 | 4 | 14,967 | 804,137 | 56 |
+| `unix_drain` | `unix`'s ops, CANCEL, drain | 2 | 0 | 0 | 0 | 4 | 3,267 | 2,671,945 | 31 |
+| `interrupted` | WRITE, CONNECT, CLOSE, CANCEL, `ratev_close`, with two signals | 2 | 0 | 2 | 1 | 4 | 152,987 | 2,699,378 | 19 |
+| `interrupted_drain` | WRITE, CONNECT, drain, with two signals | 1 | 0 | 2 | 0 | 4 | 96 | 60,092 | 10 |
 | `recvmsg` | RECVMSG with fds sent along | 2 | 0 | 1 | 1 | 4 | 19,534 | 221,234 | 14 |
-| `files` | OPENAT, FSYNC, STATX, FTRUNCATE, ACCEPT, CLOSE, CANCEL | 2 | 0 | 1 | 0 | 4 | 26,091 | 339,447 | 16 |
-| `lent` | SEND_ZC, RECV, SEND, plain and lent, at two offsets, CANCEL, close | 2 | 0 | 1 | 0 | 4 | 292,274 | 7,001,400 | 26 |
+| `files` | OPENAT, FSYNC, STATX, FTRUNCATE, ACCEPT, CLOSE, CANCEL | 2 | 0 | 1 | 0 | 4 | 28,921 | 381,908 | 16 |
+| `lent` | SEND_ZC, RECV, SEND, plain and lent, at two offsets, CANCEL, close | 2 | 0 | 1 | 0 | 4 | 309,429 | 7,456,501 | 26 |
 | `twins` | RECV, TIMEOUT, ops sharing a user, CANCELs of the driver's users | 3 | 1 | 0 | 0 | 4 | 280,028 | 5,488,930 | 22 |
-| `drains` | RECV, SEND, TIMEOUT, CONNECT, READABLE, drain | 2 | 0 | 1 | 0 | 4 | 2,360 | 4,083,025 | 11 |
+| `drains` | RECV, SEND, TIMEOUT, CONNECT, READABLE, drain | 2 | 0 | 1 | 0 | 4 | 2,674 | 4,418,116 | 12 |
 
-14.7 million states and 444 million steps in all. A CLOSE may also name an fd with no file. The kernel's CQ is twice its SQ; it is smaller here (4 and 2), so that it overflows sooner.
+15.3 million states and 468 million steps in all. A CLOSE may also name an fd with no file. The kernel's CQ is twice its SQ; it is smaller here (4 and 2), so that it overflows sooner.
 
 ### What it found
 
@@ -929,16 +934,19 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
   full datagram socket, outlived the CANCEL or the CLOSE pushed right after it, and a drain never ended. `sim-real` met it (a cancel gave -ENOENT and the
   request stayed), and it reproduced through the driver every time. Fixed in `uring.c`; [ISSUES.md](ISSUES.md), kernel 2;
   driver_test's `cut_full_peer`.
+- **What it could not find.** That an interrupted op ended with -ECANCELED or -EINTR though nobody cancelled it, and that a
+  datagram arrives empty ([ISSUES.md](ISSUES.md), kernel 3), were found on the real kernel: the table said neither happens. It
+  has both now, and the code that handles them is explored like the rest.
 - **The notify eventfd's READ wrote into the driver's struct**, which close frees while the kernel still has the request. By the
   kernel's source no write can come that late, so it is a hole in the rule and not a seen failure; it writes to
   static memory now.
 
 ### Mutants
 
-Each of the 72 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
+Each of the 89 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
 undo the fixes made to `uring.c` in 28cf55a, 421b9ce, f186468, 012f10f and 65f1623, all found by hand or by the fuzzer before the simulator existed: a SEND_ZC sent again
 to a reused number ("SEND #0, pushed on file 0, reaches file 1", 5 steps), escaping its CANCEL (4 steps) or a drain ("drain waits for good", 2 steps),
-a lone notify lost over a poll and a reap (3 steps). Three undo the fixes above, and 54 are seeded.
+a lone notify lost over a poll and a reap (3 steps). Three undo the fixes above, and the rest are seeded.
 
 ### Adding an op
 

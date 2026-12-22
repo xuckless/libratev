@@ -34,7 +34,6 @@ _Static_assert(sizeof(struct req) == sizeof(struct io_uring_sqe) + 16, "no paddi
 
 // The caller's record of an op it pushed.
 enum op_phase { FREE, QUEUED, INFLIGHT, REAPED };
-enum copied { WHOLE, COPIED, LATE }; // LATE: after its cancel or its fd's close, which it must not be
 struct op {
     uint64_t user;
     int32_t res;    // of its last CQE, then what its completion must say
@@ -44,9 +43,11 @@ struct op {
     uint8_t len;
     uint8_t cut;    // a CANCEL of it was pushed, or the library closed its fd
     uint8_t cancelled; // a CANCEL of it ran
-    uint8_t copied; // enum copied: a SEND_ZC sent again
+    uint8_t copied; // a SEND_ZC sent again
+    uint8_t paused; // the driver waits for its peer's room, under its user
+    uint8_t late;   // sent again after its cancel or its fd's close, which it must not be
     uint8_t at;     // where in its lent buffer it begins
-    uint8_t none[5];
+    uint8_t none[3];
 };
 _Static_assert(sizeof(struct op) == 32, "no padding");
 
@@ -263,7 +264,7 @@ static void shuts(struct req *r, int32_t *res) {
 #define POLL_MASK (RATEV_POLL_WRITE | RATEV_POLL_PEER_HUP)
 static void polls(struct req *r, int32_t *res) {
     (void)res;
-    CHECK(r->sqe.poll32_events == (W.ops[r->op].opcode == RATEV_POLL ? POLLOUT | POLLRDHUP : POLLIN) && !r->sqe.len, "%s waits for %x", op_name(r), r->sqe.poll32_events);
+    CHECK(r->sqe.poll32_events == (W.ops[r->op].opcode == RATEV_POLL ? POLLOUT | POLLRDHUP : W.ops[r->op].opcode == RATEV_READABLE ? POLLIN : POLLOUT) && !r->sqe.len, "%s waits for %x", op_name(r), r->sqe.poll32_events);
 }
 
 static void (*const EFFECTS[IORING_OP_LAST])(struct req *, int32_t *) = {
@@ -302,7 +303,9 @@ struct kstep { int8_t req; const struct outcome *row; }; // row NULL: a POSTING 
 static int fits(const struct req *r, const struct outcome *o) {
     if (!(o->from & IN(r->state)) || (o->kind == FAULT && !W.faults) || (o->kind == VARIANT && !W.varies)) return 0;
     if (o->op != r->sqe.opcode && (o->op != ANY || r->sqe.opcode == IORING_OP_SEND_ZC)) return 0;
+    if (o->res == -EINTR && o->from != IN(SIGNALLED) && (where_of(&r->sqe) != WORKER || r->op == NONE)) return 0;
     if (r->op == NONE && r->sqe.opcode == IORING_OP_READ) return o->res == FULL && W.events;
+    if (o->res == -EAGAIN && r->sqe.opcode != IORING_OP_ACCEPT) return only_tries(&r->sqe);
     if (o->res == LONG) return r->sqe.msg_flags & MSG_TRUNC;
     return o->res != SHORT || W.ops[r->op].len > 1;
 }
@@ -394,13 +397,19 @@ static int32_t cancel(const struct req *by) {
 // sends again; NONE for the driver's own. Anything else nobody pushed.
 static int owner_of(const struct io_uring_sqe *s);
 
+static int unix_sockets(void);
+
 static void issue(const struct io_uring_sqe *s) {
     const struct kop *k = &KOPS[s->opcode];
     CHECK(k->name && s->opcode != IORING_OP_MSG_RING, "opcode %d isn't modelled", s->opcode);
     CHECK(W.nreqs < REQS, "sim: too many requests");
     struct req r = {.sqe = *s, .state = k->start, .file = NONE, .block = NONE, .op = (int8_t)owner_of(s)};
     NOTE("  submitted: %s, fd %d\n", op_name(&r), s->fd);
-    if (k->mem != NO_MEM) {
+    if (only_tries(s)) r.state = COMING;
+    // The time of an op's pause is on the driver's stack: the kernel has read it by now.
+    int read = r.op != NONE && W.ops[r.op].paused;
+    if (read) r.sqe.addr = 0;
+    if (k->mem != NO_MEM && !read) {
         const uint8_t *p = (const uint8_t *)(uintptr_t)(k->mem == OFF ? s->off : s->addr);
         r.block = (int8_t)block_of(p);
         // Only the driver's own requests may name its static memory.
@@ -412,6 +421,9 @@ static void issue(const struct io_uring_sqe *s) {
         r.file = (int8_t)(s->opcode == IORING_OP_STATX && s->fd == AT_FDCWD ? FILES : file_at(s->fd));
         if (r.op != NONE) CHECK(r.file == W.ops[r.op].file || r.file == NONE, "%s, pushed on file %d, reaches file %d", op_name(&r), W.ops[r.op].file, r.file);
         if (r.file == NONE) r.state = UNFILED;
+        // One that waits in the kernel for its peer's room loses its bytes (ISSUES.md, kernel 3).
+        CHECK(r.file == NONE || r.file == FILES || W.files[r.file].kind != DGRAM || (s->opcode != IORING_OP_SEND && s->opcode != IORING_OP_SENDMSG) || only_tries(s) || !unix_sockets(),
+              "%s waits in the kernel for a Unix peer's room", op_name(&r));
     }
     if (s->opcode == IORING_OP_CLOSE && W.link_failed) r.state = POSTING, r.res = -ECANCELED;
     if (s->opcode == IORING_OP_ASYNC_CANCEL) r.res = cancel(&r);
@@ -461,7 +473,6 @@ static uint32_t completions(void) {
 static void blocked(const struct io_uring_getevents_arg *arg) {
     uint32_t have = completions() + W.owed;
     if (W.draining) FAIL("drain waits for good");
-    if (W.wait.ns == 0 && arg && arg->ts) return;
     CHECK(!W.owed || W.wait.min > 1, "a notify, and the wait after it blocks");
     CHECK(have < W.wait.min, "%u of %u ready, and the wait blocks", have, W.wait.min);
     CHECK(W.wait.ns < 0 || (arg && arg->ts), "a bounded wait blocks for good");
@@ -478,7 +489,7 @@ static int32_t wait_cq(uint32_t min, const struct io_uring_getevents_arg *arg) {
         int n = ksteps(k), soon = 0;
         for (int i = 0; i < W.nreqs; i++) {
             const struct req *r = &W.reqs[i];
-            soon |= r->state != WAITING || (r->op == NONE && (r->sqe.opcode == IORING_OP_TIMEOUT || W.events));
+            soon |= r->state != WAITING || (r->op == NONE && (r->sqe.opcode == IORING_OP_TIMEOUT || W.events)) || (r->op != NONE && W.ops[r->op].paused && r->sqe.opcode == IORING_OP_TIMEOUT);
         }
         if (!soon) blocked(arg);
         enum { SIGNAL = 1, OTHERS, MAX_NS, MIN_USEC } extra[4];
@@ -535,6 +546,7 @@ static long fake___NR_io_uring_enter(int fd, uint32_t submit, uint32_t min, uint
     if (arg && arg->ts && !W.draining) {
         const struct __kernel_timespec *ts = (const struct __kernel_timespec *)(uintptr_t)arg->ts;
         CHECK(ts->tv_sec * 1000000000 + ts->tv_nsec == W.wait.ns, "enter is bounded by other than max_ns");
+        CHECK(W.wait.ns, "a wait that may not block sets the kernel's timer");
         // `ts` counts once min_wait_usec has passed (kernel io_uring.c, io_cqring_schedule_timeout).
         CHECK(arg->min_wait_usec <= W.wait.ns / 1000, "min_usec holds the wait past max_ns");
     }
@@ -568,6 +580,13 @@ static long fake___NR_io_uring_register(int fd, unsigned op, void *arg, unsigned
 static long fake___NR_pwritev2(int fd, const void *iov, int n, long low, long high, int flags) {
     (void)fd, (void)iov, (void)n, (void)low, (void)high, (void)flags;
     return 1;
+}
+
+static int sim_getsockopt(int fd, int name, void *value) {
+    int f = file_at(fd);
+    if (f == NONE) return errno = EBADF, -1;
+    *(int *)value = name == SO_DOMAIN ? (unix_sockets() ? AF_UNIX : AF_INET) : W.files[f].kind == DGRAM ? SOCK_DGRAM : SOCK_STREAM;
+    return 0;
 }
 
 static int sim_pipe2(int *fds, int flags) {

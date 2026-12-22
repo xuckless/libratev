@@ -115,7 +115,9 @@ static void until(int64_t d, int32_t *results, int n, int any, void *out, size_t
 }
 
 #ifndef _WIN32
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <termios.h>
 // A test that hangs says where and fails, instead of stopping the run for good.
 static void hung(int sig) {
     const char *name = __atomic_load_n(&checking, __ATOMIC_RELAXED);
@@ -1231,11 +1233,35 @@ static void cut_connect(int64_t d) {
 }
 
 #ifdef __linux__
+#include <linux/errqueue.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/un.h>
-// An op to a Unix socket with no room, cut off at the wait that starts it or by a drain. There io_uring
-// would try the op again and again, and no cancel finds it between two tries (ISSUES.md, kernel 2).
+#include <time.h>
+// A listener or a bound datagram socket at *at, as `type` says, that clients[0..*n) left no room.
+#define CLIENTS 64
+static int full_peer(const char *name, int type, struct ratev_addr *at, int *clients, int *n) {
+    int stream = type == SOCK_STREAM, went = 1;
+    *at = address(RATEV_AF_UNIX, "full");
+    int peer = stream ? ratev_listen(at, sizeof *at, 0) : ratev_bind_datagram(at, sizeof *at);
+    CHECK(name, peer >= 0, 1);
+    struct sockaddr_un to = {.sun_family = AF_UNIX};
+    memcpy(to.sun_path, at->bytes, at->len);
+    // Until it has no room for another client's: one alone may be out of room of its own.
+    for (*n = 0; went && *n < CLIENTS - 1; ++*n) {
+        clients[*n] = socket(AF_UNIX, type | SOCK_NONBLOCK, 0);
+        went = stream ? connect(clients[*n], (struct sockaddr *)&to, sizeof to) == 0 : 0;
+        while (!stream && sendto(clients[*n], "x", 1, 0, (struct sockaddr *)&to, sizeof to) == 1) went = 1;
+    }
+    CHECK(name, went, 0);
+    return peer;
+}
+
+// An op to a Unix socket with no room, cut off at the wait that starts it, or once it waited, or by a
+// drain. There io_uring would try the op again and again, and no cancel finds it between two tries
+// (ISSUES.md, kernel 2); and epoll pauses between two (NERFS.md #33).
 static void cut_full_peer(int64_t d) {
-    static const struct {
+    static const struct cut_full {
         const char *name;
         uint32_t opcode, cut; // cut: CLOSE, CANCEL, or NOP for a drain
     } rows[] = {
@@ -1249,46 +1275,151 @@ static void cut_full_peer(int64_t d) {
         {"a SENDMSG to a full socket, then CANCEL", RATEV_SENDMSG, RATEV_CANCEL},
         {"a SENDMSG to a full socket, then drain", RATEV_SENDMSG, RATEV_NOP},
     };
-    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
-        const char *name = rows[i].name;
-        int stream = rows[i].opcode == RATEV_CONNECT, type = stream ? SOCK_STREAM : SOCK_DGRAM;
-        struct ratev_addr at = address(RATEV_AF_UNIX, "full");
-        int peer = stream ? ratev_listen(&at, sizeof at, 0) : ratev_bind_datagram(&at, sizeof at);
-        CHECK(name, peer >= 0, 1);
-        struct sockaddr_un to = {.sun_family = AF_UNIX};
-        memcpy(to.sun_path, at.bytes, at.len);
-        // Until it has no room for another client's: one alone may be out of room of its own.
-        int clients[64], n = 0, went = 1;
-        while (went && n < 63) {
-            clients[n] = socket(AF_UNIX, type | SOCK_NONBLOCK, 0);
-            went = stream ? connect(clients[n], (struct sockaddr *)&to, sizeof to) == 0 : 0;
-            while (!stream && sendto(clients[n], "x", 1, 0, (struct sockaddr *)&to, sizeof to) == 1) went = 1;
-            n++;
-        }
-        CHECK(name, went, 0);
+    for (size_t i = 0; i < 2 * (sizeof rows / sizeof *rows); i++) {
+        const struct cut_full *row = &rows[i / 2];
+        const char *name = row->name;
+        int stream = row->opcode == RATEV_CONNECT, type = stream ? SOCK_STREAM : SOCK_DGRAM, clients[CLIENTS], n;
+        struct ratev_addr at;
+        int peer = full_peer(name, type, &at, clients, &n);
         int fd = clients[n++] = socket(AF_UNIX, type, 0);
         uint8_t in[1 + sizeof(struct ratev_dgram)] = "x";
         size_t payload = stream ? 0 : 1;
         memcpy(in + payload, &at, sizeof at);
-        struct ratev_op op = {.user = 1, .opcode = rows[i].opcode, .fd = fd}, cut = {.user = 2, .opcode = rows[i].cut, .fd = fd, .addr = 1};
-        CHECK(name, ratev_driver_push(d, &op, in, payload + (rows[i].opcode == RATEV_SENDMSG ? sizeof(struct ratev_dgram) : sizeof at)), 0);
-        if (rows[i].cut == RATEV_NOP) {
+        struct ratev_op op = {.user = 1, .opcode = row->opcode, .fd = fd}, cut = {.user = 2, .opcode = row->cut, .fd = fd, .addr = 1};
+        CHECK(name, ratev_driver_push(d, &op, in, payload + (row->opcode == RATEV_SENDMSG ? sizeof(struct ratev_dgram) : sizeof at)), 0);
+        // Each row twice: at once, and once the op has waited.
+        if (i % 2) ratev_driver_wait_min(d, 1, 0, 5000000);
+        if (row->cut == RATEV_NOP) {
             CHECK(name, ratev_driver_drain(d, 2000), 0);
         } else {
             int32_t results[3] = {0, NOT_YET, NOT_YET};
             CHECK(name, ratev_driver_push(d, &cut, NULL, 0), 0);
             until(d, results, 2, 0, NULL, 0);
             CHECK(name, results[1], -RATEV_ECANCELED);
-            CHECK(name, results[2] == 0 || (rows[i].cut == RATEV_CANCEL && results[2] == -RATEV_EALREADY), 1);
-            n -= rows[i].cut == RATEV_CLOSE;
+            // [uring] A datagram may be between two tries, where the kernel has nothing of it to find.
+            CHECK(name, results[2] == 0 || (row->cut == RATEV_CANCEL && results[2] == (stream ? -RATEV_EALREADY : -RATEV_ENOENT)), 1);
+            n -= row->cut == RATEV_CLOSE;
         }
         while (n) CHECK(name, ratev_close(clients[--n]), 0);
         CHECK(name, ratev_close(peer), 0);
         t_unlink((const char *)at.bytes);
     }
 }
+
+// An op that can't go on though its fd polls as ready, or as failed, all the while: the wait costs next
+// to no CPU, and the op ends once it can go on.
+static void quiet_waits(int64_t d) {
+    enum what { ERRORS, NOTICE, COUNTER, FULL, FULL_PEER }; // FULL_PEER: the socket's own, connected
+    static const struct {
+        const char *name;
+        enum what what;
+        uint32_t opcode;
+        int32_t result;
+    } rows[] = {
+        {"RECV beside an unread ICMP error", ERRORS, RATEV_RECV, 1},
+        {"RECVFROM beside an unread ICMP error", ERRORS, RATEV_RECVFROM, 1},
+        {"READ beside an unread ICMP error", ERRORS, RATEV_READ, 1},
+        {"RECV beside an unread zero-copy notice", NOTICE, RATEV_RECV, 1},
+        {"SEND beside an unread zero-copy notice", NOTICE, RATEV_SEND, 8},
+        {"WRITE of more than an eventfd has room for", COUNTER, RATEV_WRITE, 8},
+        {"SENDTO a full Unix socket", FULL, RATEV_SENDTO, 8},
+        {"SENDMSG to a full Unix socket", FULL, RATEV_SENDMSG, 8},
+        {"SEND to a full connected Unix socket", FULL_PEER, RATEV_SEND, 8},
+        {"SENDMSG to a full connected Unix socket", FULL_PEER, RATEV_SENDMSG, 8},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        int fd = -1, other = -1, clients[CLIENTS], n = 0, one = 1;
+        struct sockaddr_in self = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}, nobody = self;
+        nobody.sin_port = htons(1);
+        socklen_t len = sizeof self;
+        struct ratev_addr at = {0};
+        char byte;
+        uint64_t most = UINT64_MAX - 1, count = 100;
+        switch (rows[i].what) {
+        case ERRORS:
+            fd = socket(AF_INET, SOCK_DGRAM, 0);
+            CHECK(name, bind(fd, (struct sockaddr *)&self, len) || getsockname(fd, (struct sockaddr *)&self, &len) || setsockopt(fd, IPPROTO_IP, IP_RECVERR, &one, sizeof one), 0);
+            CHECK(name, sendto(fd, "x", 1, 0, (struct sockaddr *)&nobody, sizeof nobody), 1);
+            CHECK(name, poll(&(struct pollfd){.fd = fd}, 1, 5000), 1);
+            // The error itself, once: its message stays queued.
+            CHECK(name, recv(fd, &byte, 1, MSG_DONTWAIT), -1);
+            break;
+        case NOTICE: {
+            int listener = ratev_tcp_listen(0x7f000001, 0, 4);
+            CHECK(name, getsockname(listener, (struct sockaddr *)&self, &len), 0);
+            fd = ratev_tcp_socket();
+            // A set size: one the kernel may grow has room again a while after it was full.
+            int size = 65536;
+            CHECK(name, setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) || setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &size, sizeof size), 0);
+            CHECK(name, connect(fd, (struct sockaddr *)&self, len) || setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof one), 0);
+            other = accept(listener, NULL, NULL);
+            CHECK(name, send(fd, "x", 1, MSG_ZEROCOPY), 1);
+            CHECK(name, t_read(other, &byte, 1), 1);
+            CHECK(name, poll(&(struct pollfd){.fd = fd}, 1, 5000), 1);
+            if (rows[i].opcode == RATEV_SEND) t_fill(fd);
+            t_close(listener);
+            break;
+        }
+        case COUNTER:
+            fd = eventfd(0, 0);
+            CHECK(name, t_write(fd, &most, sizeof most), sizeof most);
+            break;
+        case FULL:
+        case FULL_PEER:
+            other = full_peer(name, SOCK_DGRAM, &at, clients, &n);
+            fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+            if (rows[i].what == FULL_PEER) CHECK(name, ratev_connect_datagram(fd, &at, sizeof at), 0);
+            break;
+        }
+        uint8_t in[sizeof count + sizeof(struct ratev_dgram)] = {0};
+        memcpy(in, &count, sizeof count);
+        if (rows[i].what == FULL) memcpy(in + sizeof count, &at, sizeof at);
+        size_t in_len = sizeof count + (rows[i].opcode == RATEV_SENDTO ? sizeof at : rows[i].opcode == RATEV_SENDMSG ? sizeof(struct ratev_dgram) : 0);
+        struct ratev_op op = {.user = 1, .opcode = rows[i].opcode, .fd = fd, .len = 1, .offset = -1};
+        CHECK(name, ratev_driver_push(d, &op, in, in_len), 0);
+        struct timespec before, after;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &before);
+        struct ratev_done none;
+        for (uint64_t end = ratev_clock_ns() + 200000000, now; (now = ratev_clock_ns()) < end;) {
+            ratev_driver_wait_min(d, 1, 0, (int64_t)(end - now));
+            CHECK(name, ratev_driver_reap(d, &none, 1), 0);
+        }
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &after);
+        int64_t used = (after.tv_sec - before.tv_sec) * 1000000000 + after.tv_nsec - before.tv_nsec;
+        if (used > 60000000) CHECK(name, used, 0);
+        // What it waits for comes.
+        static char junk[65536];
+        switch (rows[i].what) {
+        case ERRORS: CHECK(name, sendto(fd, "x", 1, 0, (struct sockaddr *)&self, len), 1); break;
+        case NOTICE:
+            if (rows[i].opcode == RATEV_RECV) CHECK(name, t_write(other, "x", 1), 1);
+            else while (poll(&(struct pollfd){.fd = other, .events = POLLIN}, 1, 100) == 1 && recv(other, junk, sizeof junk, 0) > 0) {}
+            break;
+        case COUNTER: CHECK(name, t_read(fd, &most, sizeof most), sizeof most); break;
+        case FULL:
+        case FULL_PEER: CHECK(name, recv(other, &byte, 1, MSG_DONTWAIT), 1); break;
+        }
+        int32_t results[2] = {0, NOT_YET};
+        until(d, results, 1, 0, NULL, 0);
+        CHECK(name, results[1], rows[i].result);
+        // The datagram comes whole, behind the ones of a byte that filled the queue.
+        if (n) {
+            long got = 1;
+            while (got == 1) got = recv(other, junk, sizeof junk, MSG_DONTWAIT);
+            CHECK(name, got == sizeof count && !memcmp(junk, &count, sizeof count), 1);
+        }
+        while (n) t_close(clients[--n]);
+        t_close(fd);
+        if (other >= 0) t_close(other);
+        if (at.len) t_unlink((const char *)at.bytes);
+    }
+}
 #else
 static void cut_full_peer(int64_t d) {
+    (void)d;
+}
+static void quiet_waits(int64_t d) {
     (void)d;
 }
 #endif
@@ -2670,6 +2801,58 @@ static void signalled(int64_t d) {
     sigaction(SIGUSR1, &was, NULL);
 }
 
+static size_t drained;
+static void *drain_terminal(void *master) {
+    static char bytes[4096];
+    // The timer's signals are the other thread's, or they would end these reads.
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, NULL);
+    for (long n; (n = t_read(*(int *)master, bytes, sizeof bytes)) > 0;) __atomic_add_fetch(&drained, (size_t)n, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+// WRITEs to a terminal while signals keep coming, in a child, whose timer they are: a signal ends some
+// before they moved a byte, which nobody cancelled. Each gives its count, and each byte goes once.
+static void interrupted_writes(void) {
+    const char *name = "WRITE under signals";
+    pid_t child = fork_test();
+    if (child) {
+        joined(name, child);
+        return;
+    }
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(name, master >= 0 && !grantpt(master) && !unlockpt(master), 1);
+    int terminal = open(ptsname(master), O_RDWR | O_NOCTTY);
+    struct termios raw;
+    CHECK(name, tcgetattr(terminal, &raw), 0);
+    cfmakeraw(&raw);
+    CHECK(name, tcsetattr(terminal, TCSANOW, &raw), 0);
+    pthread_t thread;
+    pthread_create(&thread, NULL, drain_terminal, &master);
+    sigaction(SIGALRM, &(struct sigaction){.sa_handler = no_op}, NULL);
+    struct itimerval every = {{0, 50}, {0, 50}};
+    setitimer(ITIMER_REAL, &every, NULL);
+    int64_t d = ratev_driver_open(8);
+    static const uint8_t bytes[8000];
+    size_t sent = 0;
+    int refused = 0;
+    for (int i = 0; i < 4000 && !refused; i++) {
+        struct ratev_op op = {.user = 1, .opcode = RATEV_WRITE, .fd = terminal, .offset = -1};
+        CHECK(name, ratev_driver_push(d, &op, bytes, sizeof bytes), 0);
+        struct ratev_done done;
+        while (ratev_driver_reap(d, &done, 1) != 1) ratev_driver_wait_min(d, 1, 0, 1000000000);
+        ratev_driver_take(d, 1, NULL, 0);
+        if (done.result > 0) sent += (size_t)done.result;
+        else refused = done.result ? done.result : 1;
+    }
+    CHECK(name, refused, 0);
+    for (int ms = 0; ms < 5000 && __atomic_load_n(&drained, __ATOMIC_RELAXED) < sent; ms++) usleep(1000);
+    CHECK("WRITE under signals: each byte once", __atomic_load_n(&drained, __ATOMIC_RELAXED), sent);
+    CHECK(name, ratev_driver_close(d), 0);
+    _exit(failures != 0);
+}
+
 // A fork: the child has none of the parent's drivers. Every call on the inherited handle gives -EBADF
 // there, a driver of its own works, and the parent's queue is as it was. The child's drivers take the
 // parent's slots, `lender`'s the second, and lend on from their serials: an inherited id frees nothing.
@@ -2723,6 +2906,7 @@ static void broken_pipe(void) {}
 static void signalled(int64_t d) {
     (void)d;
 }
+static void interrupted_writes(void) {}
 static void forks(int64_t d) {
     (void)d;
 }
@@ -3175,6 +3359,7 @@ int main(void) {
     pending_connect(d);
     cut_connect(d);
     cut_full_peer(d);
+    quiet_waits(d);
     datagrams(d);
     datagram_meta(d);
     bad_addresses(d);
@@ -3200,6 +3385,7 @@ int main(void) {
     lingers(d);
     passed_fds(d);
     broken_pipe();
+    interrupted_writes();
     forks(d);
     handles(d);
     driver_fds();

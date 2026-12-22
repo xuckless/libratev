@@ -7,8 +7,11 @@
 //   driver's own buffer. One that would block joins its fd's list of readers or writers, and a
 //   READABLE or POLL its list of polls; each is tried again when the fd fires. The fd is armed
 //   EPOLLONESHOT for what its lists wait for, and armed again after it fires while they are not empty.
-// - TIMEOUT is a deadline in a list; the earliest bounds epoll_pwait2. notify is an eventfd
-//   in the epoll set: the epoll fd and the eventfd are the driver's own fds.
+// - An fd may fire and none of its ops can go on. Armed again, it would fire at once, for as long as
+//   that lasts: it is armed EPOLLET instead, and fires when something new comes. A send whose fd says it
+//   is writable all the while waits for what no fd tells: it is tried again after a pause.
+// - TIMEOUT is a deadline in a list, as a pause is; the earliest bounds epoll_pwait2. notify is an
+//   eventfd in the epoll set: the epoll fd and the eventfd are the driver's own fds.
 // - A completed op queues its completion here, which reap hands out.
 //
 // The bottom of the file picks the process's backend at its first open: io_uring, else epoll
@@ -38,8 +41,8 @@
 #endif
 
 // What an op waits for when its first try would block: its fd readable or writable, or, a
-// READABLE or a POLL, events of its own. A TIMEOUT, and a Unix CONNECT to a full backlog, wait for
-// a deadline instead. Ops without a row never wait.
+// READABLE or a POLL, events of its own. A TIMEOUT, and an op that is LATER, wait for a deadline
+// instead. Ops without a row never wait for their fd.
 enum waits { NEVER, READING, WRITING, POLLING };
 static const enum waits WAITS[RATEV_OPCODES] = {
     [RATEV_READ] = READING,
@@ -80,14 +83,14 @@ _Static_assert(RATEV_POLL_READ == EPOLLIN && RATEV_POLL_WRITE == EPOLLOUT && RAT
 #define WATCH_FDS (1u << 20)
 // No op: ends a list.
 #define NONE UINT32_MAX
-// attempt's result for an op that would block.
+// attempt's results for an op that isn't done: its fd will fire when it can go on; nothing says when,
+// so it tries again after a pause; and a TIMEOUT, whose deadline is set.
 #define WAIT INT32_MIN
+#define LATER (INT32_MIN + 1)
+#define TIMED (INT32_MIN + 2)
 // The epoll key of the notify eventfd; every other key is its fd's `generation` << 32 | fd,
 // the fd below WATCH_FDS.
 #define WAKE UINT64_MAX
-// How often a Unix CONNECT to a full backlog tries again: nothing it can wait on says when
-// the listener has room.
-#define BACKLOG_RETRY_NS 1000000
 
 // One op's lifecycle: pushed, started and waiting on its fd's list or on a deadline, and
 // FREE again once it completed.
@@ -99,7 +102,7 @@ struct op {
                        // FTRUNCATE: the length
     uint64_t flags;    // OPENAT: RATEV_O_*; FSYNC: RATEV_FSYNC_DATA; SHUTDOWN: RATEV_SHUT_* (op->len);
                        // READABLE, POLL: POLL_EVENTS
-    uint64_t deadline; // TIMING: when it is due, on ratev_clock_ns; a CONNECT: 0 unless retrying
+    uint64_t deadline; // TIMING: when it is due, on ratev_clock_ns
     uint8_t *bytes;    // the op's held data, or NULL
     size_t len;
     int32_t fd;
@@ -107,6 +110,7 @@ struct op {
     uint32_t next;      // the next op in its fd's list, or in the free list
     uint32_t slot;      // TIMING: its place in the driver's timing list
     uint32_t msg_flags; // RECVFROM, RECV_DGRAM, RECVMSG: RATEV_MSG_TRUNC; SEND_ZC: RATEV_MSG_COPIED
+    uint32_t pause;     // pause_until's
     enum phase phase;
 };
 
@@ -116,9 +120,9 @@ struct watch {
 };
 
 // This driver's registration of an fd number in its epoll set: none it knows of (UNSEEN:
-// arming ADDs), in the set but not known to be armed (IDLE: arming MODs), or armed one-shot
-// for `armed` events (ARMED).
-enum reg { UNSEEN, IDLE, ARMED };
+// arming ADDs), in the set but not known to be armed (IDLE: arming MODs), or armed for `armed`
+// events: one-shot (ARMED), or, once it fired for nothing, for what comes from then on (EDGE).
+enum reg { UNSEEN, IDLE, ARMED, EDGE };
 
 struct fd_watch {
     struct watch side[SIDES]; // readers, writers, polls
@@ -140,7 +144,7 @@ struct ratev_driver {
     uint32_t ops_cap, free, live;
     // The TIMING ops, unordered; as long as `ops`, so a timer always fits.
     uint32_t *timing;
-    uint32_t timers;
+    uint32_t timers, pausing; // pausing: those that are no TIMEOUT
     // By fd: the ops waiting on it and its registration.
     struct fd_watch *watches;
     uint32_t watches_cap;
@@ -190,21 +194,27 @@ static void time_op(struct ratev_driver *d, uint32_t i) {
     d->ops[i].phase = TIMING;
     d->ops[i].slot = d->timers;
     d->timing[d->timers++] = i;
+    d->pausing += d->ops[i].opcode != RATEV_TIMEOUT;
 }
 
 static void untime(struct ratev_driver *d, uint32_t i) {
     uint32_t k = d->ops[i].slot;
     d->timing[k] = d->timing[--d->timers];
     d->ops[d->timing[k]].slot = k;
+    d->pausing -= d->ops[i].opcode != RATEV_TIMEOUT;
 }
 
-// Arms fd one-shot for what its lists wait for, unless it is armed for that already.
-static void arm(struct ratev_driver *d, uint32_t fd) {
+static int nobody_waits(const struct fd_watch *f) {
+    return f->side[0].head == NONE && f->side[1].head == NONE && f->side[2].head == NONE;
+}
+
+// Arms fd, as `how` says (ARMED or EDGE), for what its lists wait for, unless it is armed for that already.
+static void arm(struct ratev_driver *d, uint32_t fd, enum reg how) {
     struct fd_watch *f = &d->watches[fd];
     uint32_t want = (f->side[0].head != NONE ? EPOLLIN : 0) | (f->side[1].head != NONE ? EPOLLOUT : 0);
     for (uint32_t i = f->side[2].head; i != NONE; i = d->ops[i].next) want |= (uint32_t)d->ops[i].flags;
-    if (!want || (f->reg == ARMED && (f->armed & want) == want)) return;
-    struct epoll_event ev = {.events = want | EPOLLONESHOT, .data.u64 = (uint64_t)++f->generation << 32 | fd};
+    if (!want || (f->reg >= ARMED && (f->armed & want) == want)) return;
+    struct epoll_event ev = {.events = want | (how == EDGE ? EPOLLET : EPOLLONESHOT), .data.u64 = (uint64_t)++f->generation << 32 | fd};
     int add = f->reg == UNSEEN;
     int r = epoll_ctl(ep(d), add ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, (int)fd, &ev);
     // The number may name another file than this driver thinks: the registration went with
@@ -219,7 +229,7 @@ static void arm(struct ratev_driver *d, uint32_t fd) {
         ready(d, fd, err == EPERM ? EPOLLIN | EPOLLOUT : 0, error_of(err));
         return;
     }
-    f->reg = ARMED;
+    f->reg = how;
     f->armed = want;
 }
 
@@ -245,14 +255,36 @@ static void watch(struct ratev_driver *d, uint32_t i) {
     struct fd_watch *f = &d->watches[o->fd];
     struct watch *w = &f->side[SIDE(o->opcode)];
     // An fd nobody waits on may have been closed since it was armed, and its number reused:
-    // the registration went with the file, so it registers again (driver_test's reused_fd).
-    if (f->side[0].head == NONE && f->side[1].head == NONE && f->side[2].head == NONE && f->reg == ARMED) f->reg = IDLE;
+    // the registration went with the file, so it registers again (driver_test's reused_fd). And an fd in
+    // EDGE may be ready for this op by now, which it said already: armed again, it says so once more.
+    if ((nobody_waits(f) || f->reg == EDGE) && f->reg != UNSEEN) f->reg = IDLE;
     o->phase = WATCHING;
     o->next = NONE;
     if (w->tail == NONE) w->head = i;
     else d->ops[w->tail].next = i;
     w->tail = i;
-    arm(d, (uint32_t)o->fd);
+    arm(d, (uint32_t)o->fd, ARMED);
+}
+
+// What a try that gave `r` leaves of op i, which is in no list: it is done, or waits again. An
+// interrupted op did nothing, so it tries again (CONTRACT.md §8, "Interrupted ops"); after a pause,
+// since what interrupts it may do so each time. But a CLOSE closed its fd.
+static void settle(struct ratev_driver *d, uint32_t i, int32_t r) {
+    struct op *o = &d->ops[i];
+    switch (r == -RATEV_EINTR && o->opcode != RATEV_CLOSE ? LATER : r) {
+    case WAIT:
+        watch(d, i);
+        return;
+    case LATER:
+        o->deadline = pause_until(&o->pause, d->pausing);
+        time_op(d, i);
+        return;
+    case TIMED:
+        time_op(d, i);
+        return;
+    default:
+        finish(d, i, r);
+    }
 }
 
 // Sets O_NONBLOCK on fd, which pipes and files need, having no per-call flag. It changes
@@ -289,8 +321,8 @@ static void received(struct op *o, const struct msghdr *m) {
     if (o->opcode == RATEV_RECVMSG) close_rights((struct mhead *)o->bytes);
 }
 
-// Tries op i: its first try at start (events 0), or again once its fd fired with `events`
-// or its deadline passed (EPOLLOUT). Gives its result, or WAIT. One arm per opcode.
+// Tries op i: at its start or after a pause (events 0), or again once its fd fired with `events`.
+// Gives its result, or WAIT, LATER or TIMED. One arm per opcode.
 static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
     struct op *o = &d->ops[i];
     switch (o->opcode) {
@@ -316,7 +348,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
     }
     case RATEV_CONNECT: {
         // A handshake in progress ended once the fd turned writable: SO_ERROR says how.
-        if (events && !o->deadline) {
+        if (events) {
             int err = 0;
             socklen_t len = sizeof err;
             if (getsockopt(o->fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
@@ -331,8 +363,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
         // A Unix listener's full backlog (EAGAIN) leaves the socket unconnected, and writable
         // at once: it tries again after a while, where io_uring's connect would block in a
         // kernel worker until the listener accepts.
-        o->deadline = r < 0 && err == EAGAIN ? ratev_clock_ns() + BACKLOG_RETRY_NS : 0;
-        return r == 0 ? 0 : err == EINPROGRESS || err == EAGAIN ? WAIT : error_of(err);
+        return r == 0 ? 0 : err == EINPROGRESS ? WAIT : err == EAGAIN ? LATER : error_of(err);
     }
     case RATEV_RECV:
         return result(recv(o->fd, o->bytes, o->len, MSG_DONTWAIT));
@@ -369,7 +400,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
         if (closed == -RATEV_EBADF) return closed;
         // epoll dropped the fd with its file: its ops would wait forever, or run on whatever
         // file reuses the number. They are cut off, as io_uring cancels (CONTRACT.md §10),
-        // and a CONNECT retrying on a deadline too.
+        // and those that pause too, but an OPENAT, which has no fd.
         if ((uint32_t)o->fd < d->watches_cap) {
             struct fd_watch *f = &d->watches[o->fd];
             for (int side = 0; side < SIDES; side++) {
@@ -382,7 +413,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
         }
         for (uint32_t k = 0; k < d->timers;) {
             uint32_t t = d->timing[k];
-            if (d->ops[t].opcode != RATEV_CONNECT || d->ops[t].fd != o->fd) {
+            if (d->ops[t].opcode == RATEV_TIMEOUT || d->ops[t].opcode == RATEV_OPENAT || d->ops[t].fd != o->fd) {
                 k++;
                 continue;
             }
@@ -392,13 +423,12 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
         return closed;
     }
     case RATEV_TIMEOUT: {
-        if (events) return -RATEV_ETIME;
         int64_t t[2];
         memcpy(t, o->bytes, sizeof t);
         if (t[0] < 0 || t[1] < 0) return -RATEV_EINVAL;
         uint64_t ns = t[0] > (INT64_MAX - t[1]) / 1000000000 ? INT64_MAX : (uint64_t)(t[0] * 1000000000 + t[1]);
         o->deadline = ratev_clock_ns() + ns;
-        return WAIT;
+        return TIMED;
     }
     case RATEV_CANCEL:
         return cancel(d, o->arg);
@@ -469,10 +499,16 @@ static int32_t cancel(struct ratev_driver *d, uint64_t user) {
 
 // fd fired with `events` (one-shot: it is disarmed now), or arming it failed with `failed`:
 // the ops of each list its events wake are tried again, those done leave it, and the fd is
-// armed again for the rest.
+// armed again for the rest: in EDGE if it fired for nothing, since it would at once again.
 static void ready(struct ratev_driver *d, uint32_t fd, uint32_t events, int32_t failed) {
     struct fd_watch *f = &d->watches[fd];
-    f->reg = IDLE;
+    // In EDGE it fires on, though nobody waits any more.
+    if (f->reg == EDGE && nobody_waits(f)) {
+        epoll_ctl(ep(d), EPOLL_CTL_DEL, (int)fd, NULL);
+        f->reg = UNSEEN;
+        return;
+    }
+    int moved = 0;
     for (int side = 0; side < SIDES; side++) {
         if (!failed && !(events & WAKES[side])) continue;
         struct watch *w = &f->side[side];
@@ -488,11 +524,19 @@ static void ready(struct ratev_driver *d, uint32_t fd, uint32_t events, int32_t 
                 if (r == WAIT && failed) r = failed == -RATEV_EPERM && d->ops[run[k]].opcode == RATEV_POLL ? -RATEV_EINVAL : failed;
                 if (r == WAIT) continue;
                 drop(d, w, run[k]);
-                finish(d, run[k], r);
+                settle(d, run[k], r);
+                moved = 1;
             }
         }
     }
-    arm(d, fd);
+    // Writable, yet no write goes: a datagram's peer is full, say, of which this fd tells nothing.
+    struct watch *writers = &f->side[1];
+    for (uint32_t i = writers->head; !moved && events & EPOLLOUT && i != NONE; i = writers->head) {
+        drop(d, writers, i);
+        settle(d, i, LATER);
+    }
+    if (moved || f->reg != EDGE) f->reg = IDLE;
+    arm(d, fd, moved ? ARMED : EDGE);
 }
 
 static void ep_close(struct shared *s) {
@@ -610,10 +654,7 @@ static int ep_wait(struct shared *s, uint32_t min_complete, uint32_t min_usec, i
         int32_t results[BATCH];
         attempt_run(d, &d->queue[k], n, 0, results);
         for (uint32_t j = 0; j < n; j++) {
-            uint32_t i = d->queue[k + j];
-            if (results[j] != WAIT) finish(d, i, results[j]);
-            else if (d->ops[i].deadline) time_op(d, i);
-            else watch(d, i);
+            settle(d, d->queue[k + j], results[j]);
         }
     }
     d->queued = 0;
@@ -623,7 +664,7 @@ static int ep_wait(struct shared *s, uint32_t min_complete, uint32_t min_usec, i
     uint64_t start = ratev_clock_ns(), gather = start + (uint64_t)min_usec * 1000, now = start;
     uint64_t end = max_ns >= 0 && (uint64_t)max_ns < UINT64_MAX - start ? start + (uint64_t)max_ns : UINT64_MAX;
     for (int round = 0;; round++) {
-        // Deadlines that passed: a TIMEOUT fires, a CONNECT tries again (and may wait anew).
+        // Deadlines that passed: a TIMEOUT fires, an op that paused tries again (and may wait anew).
         uint64_t next = UINT64_MAX;
         for (uint32_t k = 0; k < d->timers;) {
             uint32_t i = d->timing[k];
@@ -633,10 +674,11 @@ static int ep_wait(struct shared *s, uint32_t min_complete, uint32_t min_usec, i
                 continue;
             }
             untime(d, i);
-            int32_t r = attempt(d, i, EPOLLOUT);
-            if (r == WAIT && d->ops[i].deadline) time_op(d, i);
-            else if (r == WAIT) watch(d, i);
-            else finish(d, i, r);
+            int32_t r = d->ops[i].opcode == RATEV_TIMEOUT ? -RATEV_ETIME : attempt(d, i, 0);
+            // Its fd says it is writable still: no use to wait for that.
+            struct pollfd p = {.fd = d->ops[i].fd, .events = POLLOUT};
+            if (r == WAIT && WAITS[d->ops[i].opcode] == WRITING && poll(&p, 1, 0) == 1 && p.revents & POLLOUT) r = LATER;
+            settle(d, i, r);
         }
         size_t ready_now = d->done_len - d->done_head + (size_t)d->woken;
         uint64_t until = min_usec && ready_now && gather < end ? gather : end;
