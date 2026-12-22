@@ -86,9 +86,8 @@ int main(int argc, char **argv) {
     d = must(ratev_driver_open(ENTRIES), "open");
     submit(0, RATEV_READABLE, NULL, 0, on_readable);
     while (!limit || closed < limit) {
-        wait_one(d);
         struct ratev_done done[MAX_CONNS + 1];
-        int n = (int)must(ratev_driver_reap(d, done, MAX_CONNS + 1), "reap");
+        int n = next_done(d, done, MAX_CONNS + 1);
         for (int i = 0; i < n; i++) {
             int slot = (int)done[i].user - 1;
             ratev_driver_take(d, done[i].user, conns[slot].buf, BUF);

@@ -1,7 +1,6 @@
 // Echo server as a readiness loop, as a poll(2), epoll or mio loop: the driver only says when a
-// socket has something to read (READABLE), and the program makes its own non-blocking accept,
-// recv and send. The driver has no WRITABLE, so bytes a send can't take at once go to it as a
-// SEND, and the connection reads again once they are out.
+// socket is ready (POLL), and the program makes its own non-blocking accept, recv and send. A library
+// that does its own I/O (OpenSSL, libpq, libcurl) runs on the driver in the same way.
 #define _DEFAULT_SOURCE // MSG_DONTWAIT
 #include "echo.h"
 
@@ -15,7 +14,7 @@ enum phase { FREE, WAITING, SENDING };
 struct conn {
     enum phase phase;
     int32_t fd;
-    int32_t len, sent; // SENDING: the bytes received, and how many have gone back
+    ssize_t len, sent; // SENDING: the bytes received, and how many have gone back
     uint8_t buf[BUF];
 };
 
@@ -24,9 +23,12 @@ static struct conn conns[MAX_CONNS + 1];
 static int64_t d;
 static int closed;
 
-static void push(struct conn *c, enum phase next, uint32_t opcode, const uint8_t *data, size_t len) {
-    struct ratev_op op = {.user = (uint64_t)(c - conns) + 1, .fd = c->fd, .opcode = opcode};
-    must(ratev_driver_push(d, &op, data, len), "push");
+// What each phase waits for.
+static const uint32_t EVENTS[] = {[WAITING] = RATEV_POLL_READ, [SENDING] = RATEV_POLL_WRITE};
+
+static void wait_as(struct conn *c, enum phase next) {
+    struct ratev_op op = {.user = (uint64_t)(c - conns) + 1, .fd = c->fd, .opcode = RATEV_POLL, .len = EVENTS[next]};
+    must(ratev_driver_push(d, &op, NULL, 0), "push");
     c->phase = next;
 }
 
@@ -36,19 +38,18 @@ static void finish(struct conn *c) {
     closed++;
 }
 
-// Sends what is left of c's bytes now, the rest through the driver; then waits to read.
+// Sends what c's socket takes of its bytes; then waits for room for the rest, or to read.
 static void send_rest(struct conn *c) {
     ssize_t s = c->sent < c->len ? send(c->fd, c->buf + c->sent, (size_t)(c->len - c->sent), MSG_DONTWAIT) : 0;
     if (s < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         finish(c);
         return;
     }
-    c->sent += s > 0 ? (int32_t)s : 0;
-    if (c->sent < c->len) push(c, SENDING, RATEV_SEND, c->buf + c->sent, (size_t)(c->len - c->sent));
-    else push(c, WAITING, RATEV_READABLE, NULL, 0);
+    c->sent += s > 0 ? s : 0;
+    wait_as(c, c->sent < c->len ? SENDING : WAITING);
 }
 
-// The listener's READABLE accepts everyone waiting; a connection's reads once, or goes on sending.
+// The listener accepts everyone waiting; a connection reads once, or goes on sending.
 static void step(struct conn *c, int32_t result) {
     if (c == conns) {
         int32_t fd;
@@ -60,22 +61,21 @@ static void step(struct conn *c, int32_t result) {
                 continue;
             }
             n->fd = fd;
-            push(n, WAITING, RATEV_READABLE, NULL, 0);
+            wait_as(n, WAITING);
         }
-        push(c, WAITING, RATEV_READABLE, NULL, 0);
+        wait_as(c, WAITING);
     } else if (result < 0) {
         finish(c);
     } else if (c->phase == SENDING) {
-        c->sent += result;
         send_rest(c);
     } else {
         ssize_t n = recv(c->fd, c->buf, sizeof c->buf, MSG_DONTWAIT);
         if (n > 0) {
-            c->len = (int32_t)n;
+            c->len = n;
             c->sent = 0;
             send_rest(c);
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            push(c, WAITING, RATEV_READABLE, NULL, 0);
+            wait_as(c, WAITING);
         } else {
             finish(c);
         }
@@ -88,15 +88,11 @@ int main(int argc, char **argv) {
     conns[0].fd = listen_args(argc, argv, &limit);
     fcntl(conns[0].fd, F_SETFL, fcntl(conns[0].fd, F_GETFL) | O_NONBLOCK);
     d = must(ratev_driver_open(ENTRIES), "open");
-    push(&conns[0], WAITING, RATEV_READABLE, NULL, 0);
+    wait_as(&conns[0], WAITING);
     while (!limit || closed < limit) {
-        wait_one(d);
         struct ratev_done done[MAX_CONNS + 1];
-        int n = (int)must(ratev_driver_reap(d, done, MAX_CONNS + 1), "reap");
-        for (int i = 0; i < n; i++) {
-            ratev_driver_take(d, done[i].user, NULL, 0); // frees a SEND's copy
-            step(&conns[done[i].user - 1], done[i].result);
-        }
+        int n = next_done(d, done, MAX_CONNS + 1);
+        for (int i = 0; i < n; i++) step(&conns[done[i].user - 1], done[i].result);
     }
     return ratev_driver_close(d) == 0 ? 0 : 1;
 }

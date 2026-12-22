@@ -33,10 +33,10 @@ static inline int32_t listen_args(int argc, char **argv, int *conns) {
     return fd;
 }
 
-// The owner's wait: -EINTR is harmless.
-static inline void wait_one(int64_t d) {
-    int r = ratev_driver_wait(d, 1);
-    if (r != -RATEV_EINTR) must(r, "wait");
+// Submits what was pushed, waits for a completion and reaps: how many. -EINTR is harmless.
+static inline int next_done(int64_t d, struct ratev_done *done, size_t cap) {
+    int n = ratev_driver_poll(d, done, cap, 1, 0, -1);
+    return n == -RATEV_EINTR ? 0 : (int)must(n, "poll");
 }
 
 #endif

@@ -80,9 +80,8 @@ int main(int argc, char **argv) {
     d = must(ratev_driver_open(ENTRIES), "open");
     push(&conns[0], LISTENING, RATEV_READABLE, NULL, 0);
     while (!limit || closed < limit) {
-        wait_one(d);
         struct ratev_done done[MAX_CONNS + 1];
-        int n = (int)must(ratev_driver_reap(d, done, MAX_CONNS + 1), "reap");
+        int n = next_done(d, done, MAX_CONNS + 1);
         for (int i = 0; i < n; i++) {
             struct conn *c = &conns[done[i].user - 1];
             // Every completion with data is taken: a RECV's bytes land in the buffer, a SEND's copy

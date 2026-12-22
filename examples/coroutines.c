@@ -88,9 +88,8 @@ int main(int argc, char **argv) {
     makecontext(&acceptor->ctx, accept_all, 0);
     run(acceptor);
     while (!limit || closed < limit) {
-        wait_one(d);
         struct ratev_done done[MAX_CONNS + 1];
-        int n = (int)must(ratev_driver_reap(d, done, MAX_CONNS + 1), "reap");
+        int n = next_done(d, done, MAX_CONNS + 1);
         for (int i = 0; i < n; i++) {
             struct co *c = &cos[done[i].user - 1];
             c->result = done[i].result;
