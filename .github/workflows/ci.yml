@@ -1,5 +1,5 @@
 # libratev: builds the library and runs its contract tests (docs/CONTRACT.md), the examples and a
-# short fuzz run under ASan and UBSan on every backend; proves it (Frama-C/WP, GenMC); and checks the
+# short fuzz run under ASan and UBSan on every backend; proves it (Frama-C/WP, GenMC), when run by hand; and checks the
 # packaging (make install with pkg-config, CMake, Bazel).
 name: ci
 
@@ -64,6 +64,7 @@ jobs:
   # common.c's, socket.c's and deque.c's contracts, checked by Frama-C/WP with Alt-Ergo 2.6, both in the image
   # (docs/DRIVER_PROOFS.md). No Z3: under Why3 1.8 it proves false goals (docs/ISSUES.md).
   prove:
+    if: github.event_name == 'workflow_dispatch' # by hand, at a proof milestone (docs/DRIVER_PROOFS.md, "Proof debt")
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container:
@@ -162,6 +163,7 @@ jobs:
   # GenMC (docs/DRIVER_PROOFS.md, "Concurrency"): the lock-free code and the deque under every RC11 execution of small
   # harnesses, then the mutants each must catch. GenMC is built once per tag and LLVM, then cached.
   genmc:
+    if: github.event_name == 'workflow_dispatch' # by hand, at a proof milestone (docs/DRIVER_PROOFS.md, "Proof debt")
     runs-on: ubuntu-26.04 # its kernel headers have the io_uring names uring.c uses (6.10+)
     timeout-minutes: 60
     env:

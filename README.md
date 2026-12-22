@@ -27,6 +27,10 @@ What that costs, and how to take each cost back, is in [docs/NERFS.md](docs/NERF
 
 ## What is proved
 
+**As of commit c643884 (ABI 2.7), the last one every proof ran on and passed.** Code since then is tested, fuzzed and
+explored by the simulator, not proved, until the next proof milestone: proofs are run on a finished driver, not on
+each change. What has changed since is in [Proof debt](docs/DRIVER_PROOFS.md#proof-debt).
+
 Frama-C/WP with Alt-Ergo 2.6 only (Z3 proved false goals here: [docs/ISSUES.md](docs/ISSUES.md)), no `admit`, no
 cache: `make prove` proves every goal again on each run. Each proved function's preconditions must pass a vacuity
 probe, and 151 mutants of the code and the contracts must each fail their proof. Function by function, in

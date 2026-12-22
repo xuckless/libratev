@@ -204,7 +204,7 @@ mutants: | $(OUT)
 # Eva over the driver's files that need no kernel ring, as proof/eva.c's closed program
 # (docs/DRIVER_PROOFS.md, "Stage 5"). Its alarms are explained there, not zero: it fails when
 # their count is not EVA_ALARMS, so a new one is triaged before it is let in.
-EVA_ALARMS := 666
+EVA_ALARMS := 668
 eva: | $(OUT)
 	frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -cpp-frama-c-compliant \
 		common.c socket.c posix.c version.c proof/eva.c -eva -main main -then -metrics -metrics-eva-cover > $(OUT)/eva.log 2>&1

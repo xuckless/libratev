@@ -14,7 +14,7 @@ make mutants         # each mutant of proof/mutants.tsv must fail its proof
 ```
 
 All three run Frama-C 33.0 with Alt-Ergo 2.6.2, as in the `framac/frama-c:33.0` image; the `prove` job of
-`.github/workflows/ci.yml` runs the first two in that image on each push. WP checks every contract and,
+`.github/workflows/ci.yml` runs the first two in that image, and its `genmc` job `make genmc`, when the workflow is started by hand. WP checks every contract and,
 with `-wp-rte`, every memory access, signed overflow, shift and cast: 60 s a goal, six goals at once, 1.5 GB a prover,
 no cache, so every run proves every goal again. Locally, `proof/box.sh` runs a command in the same image, with
 the repository mounted and the container capped at `BOX_MEM` (10G) in a systemd scope, so a prover that runs away is killed,
@@ -42,6 +42,20 @@ this file leaned on it and was withdrawn. The repro is [proof/z3_unsound_repro.c
 the account is in [ISSUES.md](ISSUES.md), "Proof tool issues". Alt-Ergo 2.6.2 rejects every false
 goal of that repro.
 
+## Proof debt
+
+**The last commit fully proved is c643884 (ABI 2.7)**: `make prove`, `make prove-vacuity`, `make mutants` and `make genmc`
+all passed on it. Proofs run at milestones, on a finished driver, not on each change, so later code is tested, fuzzed and
+explored by `make sim`, not proved. "Proved" below is of that commit, but for what this list names. A change to a function
+that has a contract, or that a GenMC harness runs, adds a line here; the next milestone clears the list. No contract, mutant
+or harness is dropped meanwhile.
+
+| Since | Functions | What has run |
+|---|---|---|
+| The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
+| 2.8 | `common.c`: `push` (POLL's events); new there: `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | `make prove` (3,466 of 3,466 goals), `make prove-vacuity` (0 of 63 probes proved) and `make eva` passed. `make mutants` was stopped after 50 of its 169 rows, all as expected; none of 2.8's 18 rows has run. |
+| 2.8 | `uring.c`: `backend_wait`, `backend_reap` | `make genmc` passed, before this was rebased on the simulator's changes. |
+
 ## Status
 
 Every function of the driver's C files, and what checks it. **Proved**: WP proves its contract and, with `-wp-rte`,
@@ -59,6 +73,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | `check_opcode`, `check_user`, `check_len`, `check_path`, `check_flags`, `push`, `hold` | proved (Typed) | Stage 1. |
 | `check_addr`, `fill`, `write_msg` | proved (Bytes) | Stages 1 and 2: they move structs in and out of bytes. |
 | `enqueue` | proved (split) | Stage 1. |
+| `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | proved (Typed) | [Wait, reap and poll](#wait-reap-and-poll). |
 | `pooled`, `unpool`, `lend`, `lend_out`, `unlend`, `ratev_buf_free`, `ratev_driver_take_buf`, `ratev_driver_take_buf_msg`, `free_returns`, `shut`, `destroy`, `ratev_driver_close` | proved (Typed) | Stages 2 and 3. |
 | `free_lent`, `ratev_buf_alloc`, `take_buf_held`, `drain_closed` | proved (split) | Stage 3. |
 | `held_slot`, `lent_room` | trusted, Eva, checked in a small scope | They grow a table with `realloc`, which WP doesn't follow. [`make scope`](#ownership-every-sequence-in-a-small-scope) runs them, growth and failure. |
@@ -66,7 +81,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | `ratev_buf_return` | Eva, GenMC | Another thread's push onto a driver's return stack: a compare-and-swap loop, which WP's sequential model can't follow. |
 | `ratev_driver_open` | Eva | Its table stores were never put under contract: the proved functions assume what open sets up (`table_ok`). |
 | `ratev_driver_push`, `ratev_driver_push_buf`, `ratev_driver_push_buf_at` | Eva | `owned`, then `push`: both proved, the wrappers not. |
-| `push_now`, `ratev_driver_drain` | Eva | Drain loops over waits and reaps of the backend, which have no contract. |
+| `push_now`, `ratev_driver_drain` | Eva | Drain loops over waits and reaps, whose contracts say what was called and not what came. |
 | `watch_forks` | Eva | One call to `pthread_atfork`. |
 | `forked` | none, checked in a small scope | A fork handler: driver_test's `forks`, and `make scope`. |
 | `lock_table`, `unlock_table` | Eva | A pthread mutex (an SRW lock on Windows): threads are TSan's, GenMC's and the tests'. |
@@ -99,9 +114,13 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 
 | File | Functions | State | Why |
 |---|---|---|---|
-| `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_uring_features` | explored to a bound, not proved ([The simulated kernel](#the-simulated-kernel)); the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first; `proof/sim` has one, for running, not proving. Its hooks' contracts in `common.c` are trusted. |
-| `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait_min`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
-| `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `receive`, `read_stream`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `ratev_driver_wait`, `ratev_driver_wait_min`, `ratev_driver_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
+| `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `backend_wait`, `backend_reap`, `ratev_test_uring_features` | explored to a bound, not proved ([The simulated kernel](#the-simulated-kernel)); the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first; `proof/sim` has one, for running, not proving. Its hooks' contracts in `common.c` are trusted. |
+| `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
+| `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `receive`, `read_stream`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
+||||||| base
+| `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `backend_wait`, `backend_reap`, `ratev_test_uring_features` | none; the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first. Its hooks' contracts in `common.c` are trusted. |
+| `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
+| `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `receive`, `read_stream`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
 | `iocp.c` | every function | none; the router's protocol GenMC's model (`routing.c`) | Windows. |
 
 ## Stage 0: what is proved
@@ -342,9 +361,24 @@ NULL; `drain_closed` then drains it to CLOSED under the proof's sequential model
 threads push in between, while close sets the owner to 0 and before the stack is CLOSED, is GenMC's: `returns.c`
 races two give-back threads against the owner's call and close.
 
+## Wait, reap and poll
+
+Since 2.8 `common.c` holds `ratev_driver_wait_min`, `ratev_driver_reap` and `ratev_driver_poll`, each `owned` and then the
+backend's hooks, `backend_wait` and `backend_reap`. The hooks are trusted ([What is assumed](#what-is-assumed)), so
+these contracts say what is called, not what the OS gives:
+
+| Function | Proved |
+|---|---|
+| `ratev_driver_wait_min`, `ratev_driver_wait` | One wait of the backend with the caller's arguments, whose result it returns; for a dead handle -EBADF and no wait. |
+| `ratev_driver_reap` | One reap with the caller's room; at most `cap`. |
+| `ratev_driver_poll` | Exactly one wait with the caller's arguments, then exactly one reap with its room, whatever the wait gave; the result is what was reaped, the wait's error only when that is nothing, else 0. So no completion is dropped behind an error, and a poll is the pair `wait_min`, `reap` and nothing else: a notify is kept or used up by the same wait. |
+| `write_info`, `ratev_driver_info` | It writes only the caller's 16 bytes, given room for them, and the driver's clock, which starts at 0 at the first call and never again. |
+
+`push` also ensures `events_ok`: it takes no POLL whose mask is empty or names a bit that can't be asked for.
+
 ## Stage 4: socket.c's bounds
 
-**51 functions, 3141 goals, Alt-Ergo only** (2.7): `common.c`'s 2650 (stage 3's 2606 and what 2.7's contracts add)
+**57 functions, 3212 goals, Alt-Ergo only** (2.8, [Proof debt](#proof-debt)): `common.c`'s 2721 (stage 3's 2606 and what 2.7's and 2.8's contracts add)
 and `socket.c`'s 491, in the Bytes model. Every goal proves at the pinned 60 s. The slowest took 50.8 s on a machine
 kept busy by other proofs, one of the split goals; busier still, 7 goals timed out that prove here, so a timeout wants a
 second run on a quiet machine. `socket.c`'s slowest takes 4.5 s. None proves `\false`
@@ -406,11 +440,11 @@ unknown within their room, as a backend writes them. Its `main` opens a driver, 
 bitmap, which open destroys; then calls every entry point in any order, any number of times, with any arguments:
 handles live, stale and forged, any user, op, length and lease id, and bytes Eva knows nothing of. Last come
 `socket.c`'s blocking helpers and `posix.c`'s file ops on any bytes, the OS answering as Frama-C's libc specs allow.
-Eva reaches all but one of the 103 functions `main` can call, and 2016 of their 2068 statements (`eva.log` lists the
+Eva reaches all but one of the 109 functions `main` can call, and 2137 of their 2189 statements (`eva.log` lists the
 rest by function; the one is `forked`, a fork handler, which it sees registered and never run), in about 3 minutes at its default precision. Eva's alarms are every place it can't rule out undefined
 behaviour: an access out of bounds, a read of an uninitialized or freed value, an overflow, a misaligned pointer.
 
-**666 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
+**668 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
 is. The first run had two such statuses, and each was looked at:
 
 - **A fault, fixed.** `ratev_driver_open` called `destroy`, whose requires is the driver invariant, on a new driver
@@ -425,19 +459,21 @@ longer knows which of its bytes are written, or whether a pointer into it is to 
 alarms are about that summary, not the code. More precision doesn't help: at `-eva-precision 3` the run hadn't ended
 after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations a site, still left 622 of the 625 there were then. 2.7 added four: `enqueue`'s bound on a lent
 buffer's bytes reads its size twice, so that no sum wraps (three, in a proved function), and the harness's call of
-`ratev_driver_push_buf_at` passes the lease id it kept (one).
+`ratev_driver_push_buf_at` passes the lease id it kept (one). 2.8 added two, the harness's counts of the waits and reaps it
+models, which it keeps for the hooks' contracts. Without them those contracts were false of the model, and Eva then left out all that
+follows a wait: a falsified contract cuts paths with no alarm, so look for `got status invalid` when a hook changes.
 
 | Where | Alarms | Why none is a fault |
 |---|---|---|
 | The functions WP proves | the rest | WP proves these same accesses, with `-wp-rte`, for any state the function's requires allow. Eva can't carry those requires (`SHARED_OK`, a quantified invariant) through its summary of the heap. |
 | `ratev_driver_drain` (35), `ratev_buf_return` (20), `take_returns` (12), `lent_room` (3), `held_slot` (2) | 72 | The heap summary: a held slot, lent entry, driver field or handle slot read as uninitialized, out of bounds or freed. `held_slot` zeroes the slots it grows and `lent_room` links the entries it grows, so each slot below `held_cap` and entry below `lent_cap` is written; a driver's tables are freed only by `destroy`, after which no handle names it. `ratev_buf_return`'s slot is `id / 2^20 % 1024`, always in the table. |
 | `close_rights` (6) | 6 | The same summary: the control messages it reads are a held slot's, which the reap that calls it has just written; `rights`, proved, writes the fds it counts. |
-| `proof/eva.c`: the model's reap (61), `main` (6) | 67 | The same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
+| `proof/eva.c`: the model's reap (62) and wait (1), `main` (6) | 69 | Two are the counts of calls: ghost `int`s, which 2^31 calls overflow. The rest are the same summary, in the harness: the reap reads the held table as `drain` does, and `main` keeps the last lease id and pointer, written through that heap. |
 | `listen_on` (3), `ratev_bind_datagram` (3), `ratev_connect_datagram` (1) | 7 | A relation Eva doesn't keep: the address and its length are written when `addr_in` gives 0, and read only then. |
 | `ratev_set_option` (1), `plain_op` (1), `ratev_pin_thread` (1) | 3 | The libc specs: Frama-C's `getsockname` and `fstat`, and the proof header's `sched_getaffinity`, don't say they fill the struct they are given on success. |
 | `error_of` (1), `ratev_local_port` (1) | 2 | `errno` is any `int` in Frama-C's libc, where POSIX's are positive: `-e` could overflow at INT_MIN, and a failed `ratev_local_addr` give 0 or more, so its address looks read unwritten. |
 
-That is 157 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
+That is 159 alarm sites outside the proved functions, each with its reason; every other alarm is in proved
 functions. `make eva` fails when the count changes, so each new alarm is looked at before it is let in.
 
 **Not covered.** `uring.c` talks to the kernel through rings the kernel writes into shared memory (`mmap` of
@@ -502,8 +538,8 @@ next driver on that slot gave out the parent's ids again, and a lease from befor
 
 A proof can pass for the wrong reason. Each claim above passed three checks:
 
-1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 51
-   must fail, and do (0 of 51 proved). A proved probe would mean that function's requires are contradictory under
+1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 57
+   must fail, and do (0 of 57 proved). A proved probe would mean that function's requires are contradictory under
    WP's memory model, and its proofs empty. One was: kept as a plain value, as WP keeps a global whose address C
    never takes, the handle table made every live driver contradictory, and `owned` without its generation check
    still "proved". `-wp-alias-vars=table` fixed it ([ISSUES.md](ISSUES.md), "Proof tool issues", 2).
@@ -512,8 +548,8 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
 3. **Behaviour.** No refactor below changes what the driver does: `make test`, the fuzzer (150 s each on
    io_uring and on epoll, ASan and UBSan), `bazel test //:driver_test` and ratio's runtime tests over the driver pass.
 
-151 mutants, the rows of `proof/mutants.tsv`, run by `make mutants` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
-stage 4's 18, the deque's 22, [below](#the-deque), and 2.7's 10). All are
+151 mutants, all run on 2.7, by `make mutants` over the rows of `proof/mutants.tsv` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
+stage 4's 18, the deque's 22, [below](#the-deque), and 2.7's 10); 2.8's 18 rows are written and not run yet ([Proof debt](#proof-debt)). All are
 killed; one is equivalent, explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
 
@@ -677,6 +713,7 @@ Each assumption is written in the code next to what it covers.
 | `memcpy` copies bytes into a struct | Frama-C's libc | Which struct a run of bytes is lies outside both models: `push`'s address checks are proved over the copy. |
 | The Bytes model is sound | `-wp-model Bytes` | Frama-C 33 calls it experimental. It proves only the functions that move structs in and out of bytes: `check_addr`, `fill`, `write_msg` and `socket.c`'s six; each is checked by mutants like the rest. |
 | WP's memory-model hypotheses: a pointer argument points into none of `common.c`'s globals (the handle table, `OPCODES`, `KINDS`, the fd bitmap) or `socket.c`'s (`FAMILIES`, `CONTROLS`) | stated by WP for each function (`Memory model hypotheses` in the log) | Callers pass the caller's or the driver's heap memory. |
+| `backend_wait` and `backend_reap` keep `SHARED_OK`; the reap gives 0 to `cap` | `common.c`, under `__FRAMAC__` (2.8) | Each backend's own code, which no proof reaches (above). They have no `assigns`: a caller learns only what they ensure, not that anything stayed as it was. Their other clauses record the call in ghost variables (its arguments, its result, how many), which no C code can see or break. Three mutants (`trust_*`) drop the clauses that say something of the driver, each of which must fail a caller; they are among those not run yet ([Proof debt](#proof-debt)). |
 | `backend_notify` keeps the driver and gives at most 0 | `common.c` | A write to the backend's own fd or port. |
 | `backend_close` writes nothing common.c reads | `common.c`, under `__FRAMAC__` | It closes the backend's fds and frees its records and the driver's struct, which common.c doesn't model. |
 | `__builtin_clzll(x)` counts leading zeros | `proof/proof.h` | A compiler builtin. Two of its ensures are special cases of the first (`x < 2^26 ⇒ ≥ 38`, `x ≥ 64 ⇒ ≤ 57`), stated because no prover relates powers of two across a variable shift. |
