@@ -119,8 +119,9 @@ static const struct row {
     {"RECVFROM", RATEV_RECVFROM, 1, 3},
     {"TIMEOUT", RATEV_TIMEOUT, 16, 0}, // drain's own; the scopes push none
     {"SENDV", RATEV_SENDV, PIECES_SIZE(2), 2}, // of two pieces, always
+    {"SENDMSG_ZC", RATEV_SENDMSG_ZC, PIECES_SIZE(2), 4},
 };
-enum { SEND = 1, RECV = 2, ZC = 4, FROM = 8, VEC = 32, TIMER = 4, GATHER = 5 };
+enum { SEND = 1, RECV = 2, ZC = 4, FROM = 8, VEC = 32, VEC_ZC = 64, TIMER = 4, GATHER = 5 }; // GATHER: and on
 enum { PIECE = 32 }; // a SENDV's second piece begins after as many bytes
 static const size_t SIZES[] = {64, 128}; // ratev_buf_alloc's: classes 0 and 1
 
@@ -138,6 +139,7 @@ static const struct scope {
     {"table", 1, 1, RECV | ZC, 4, 0},
     {"drivers", 2, 1, RECV, 1, 1},
     {"pieces", 1, 2, SEND | VEC, 2, 1},
+    {"pieces_zc", 1, 2, SEND | VEC_ZC, 2, 1},
     // Too slow for each push: make scope SCOPES='lent-wide table-wide drivers-wide'.
     {"lent-wide", 1, 2, SEND | RECV | ZC, 2, 2},
     {"table-wide", 1, 1, RECV | ZC, 4, 1},
@@ -193,7 +195,7 @@ static int lent_out(const struct model *m) {
 static uint32_t sends_of(const struct model *m, int i) {
     uint32_t n = 0;
     for (int u = 0; u < SLOTS; u++)
-        for (int k = 0; k < 2; k++) n += m->ops[u].state != NONE && m->ops[u].row == GATHER && m->ops[u].pieces[k] == i;
+        for (int k = 0; k < 2; k++) n += m->ops[u].state != NONE && m->ops[u].row >= GATHER && m->ops[u].pieces[k] == i;
     return n;
 }
 
@@ -303,8 +305,8 @@ static void complete(struct model *m, uint64_t user, enum event event) {
     if (held->output && event != FAILED) memset(held->bytes + held->msg, (int)user, row->len);
     if (row->opcode == RATEV_SEND || row->opcode == RATEV_SEND_ZC)
         for (uint32_t i = 0; i < row->len; i++) CHECK(held->bytes[i] == (uint8_t)user, "the OS reads other bytes than the op's");
-    const struct pieces *p = (const struct pieces *)held->bytes;
-    for (uint32_t k = 0; row->opcode == RATEV_SENDV && k < 2; k++) {
+    const struct pieces *p = (const struct pieces *)(held->bytes + held->msg);
+    for (uint32_t k = 0; GATHERS(row->opcode) && k < 2; k++) {
         const struct lease *l = &m->lent[op->pieces[k]];
         CHECK(p->count == 2 && l->phase == SENDING && p->slices[k].len == PIECE && p->slices[k].bytes == l->bytes + k * PIECE, "the OS reads other bytes than piece %u's", k);
     }
@@ -334,7 +336,7 @@ int backend_wait(struct shared *d, uint32_t min_complete, uint32_t min_usec, int
             if (timer ? pace != STUCK && ended : pace == STUCK || (pace == ONE && ended)) continue;
             ended++;
             enum event event = op->state == NOTIFY_LEFT ? NOTIFICATION
-                             : op->state == RESULT_LEFT || (ROWS[op->row].opcode == RATEV_SEND_ZC && pace == ALL) ? MORE
+                             : op->state == RESULT_LEFT || (ZERO_COPY(ROWS[op->row].opcode) && pace == ALL) ? MORE
                                                                                                              : FAILED;
             complete(m, u, event);
         }
@@ -499,7 +501,7 @@ static void list_acts(void) {
     int ids = 2 * SLOTS, rows = sizeof ROWS / sizeof *ROWS;
     const int ARGS[CALLS][3] = {
         [PUSH] = {scope->users, rows}, [PUSH_BUF] = {scope->users, rows, ids},
-        [PUSH_BUF_AT] = {scope->users, rows, ids}, [PUSH_PIECES] = {scope->rows & VEC ? scope->users : 0, ids, ids}, [COMPLETE] = {SLOTS - 1, HAPPENINGS},
+        [PUSH_BUF_AT] = {scope->users, rows, ids}, [PUSH_PIECES] = {scope->rows & (VEC | VEC_ZC) ? scope->users : 0, ids, ids}, [COMPLETE] = {SLOTS - 1, HAPPENINGS},
         [TAKE] = {SLOTS - 1}, [TAKE_MSG] = {SLOTS - 1}, [TAKE_BUF] = {SLOTS - 1}, [TAKE_BUF_MSG] = {SLOTS - 1},
         [ALLOC] = {sizeof SIZES / sizeof *SIZES}, [FREE] = {ids}, [RETURN] = {ids}, [RETURN_OFF_THREAD] = {ids}, [DRAIN] = {PACES},
     };
@@ -511,7 +513,7 @@ static void list_acts(void) {
                 for (int b = 0; b < TO(ARGS[call][1]); b++)
                     for (int c = 0; c < TO(ARGS[call][2]); c++) {
                         if (call >= PUSH && call <= PUSH_BUF_AT && !(scope->rows >> b & 1)) continue;
-                        if ((call == PUSH && b == GATHER) || (call == PUSH_PIECES && !(scope->rows & VEC))) continue;
+                        if ((call == PUSH && b >= GATHER) || (call == PUSH_PIECES && !(scope->rows & (VEC | VEC_ZC)))) continue;
                         acts[nacts++] = (struct act){(uint8_t)call, (uint8_t)d, (uint8_t)a, (uint8_t)b, (uint8_t)c};
                     }
 }
@@ -529,7 +531,7 @@ static int enabled(struct act act) {
     case PUSH_PIECES: return id_at(m, act.b) && id_at(m, act.c);
     case COMPLETE: {
         const struct op *op = &m->ops[act.a + 1];
-        return NEXT[op->state][act.b] != NONE && (act.b < MORE || ROWS[op->row].opcode == RATEV_SEND_ZC);
+        return NEXT[op->state][act.b] != NONE && (act.b < MORE || ZERO_COPY(ROWS[op->row].opcode));
     }
     case TAKE_BUF: case TAKE_BUF_MSG: return m->ops[act.a + 1].lent >= 0 || m->ops[act.a + 1].state != DONE || room;
     case ALLOC: return room;
@@ -597,7 +599,7 @@ static void run(struct act act, int fail) {
         for (int i = 0; i < SLOTS; i++)
             if (lent_push && m->lent[i].phase != UNLENT && m->lent[i].id == id) lease = &m->lent[i];
         size_t at = act.call == PUSH_BUF_AT ? 64 : 0;
-        want = lent_push && (row->opcode == RATEV_RECVFROM || row->opcode == RATEV_SENDV) ? -RATEV_EINVAL // no plain bytes
+        want = lent_push && (row->opcode == RATEV_RECVFROM || GATHERS(row->opcode)) ? -RATEV_EINVAL // no plain bytes
              : op->state != NONE                                   ? -RATEV_EEXIST
              : act.call == PUSH                                    ? 0
              : !lease                                              ? -RATEV_ENOENT
@@ -616,18 +618,19 @@ static void run(struct act act, int fail) {
     case PUSH_PIECES: {
         // Both ids are read before the give-backs were freed.
         const uint64_t ids[2] = {pushed_ids[0], pushed_ids[1]};
-        struct ratev_piece pieces[2] = {{ids[0], 0, PIECE}, {ids[1], PIECE, PIECE}};
-        struct ratev_op pushed = {.user = user, .fd = 3, .opcode = RATEV_SENDV};
+        struct { struct ratev_piece of[2]; struct ratev_dgram meta; } data = {.of = {{ids[0], 0, PIECE}, {ids[1], PIECE, PIECE}}}, past = data;
+        struct ratev_op pushed = {.user = user, .fd = 3, .opcode = scope->rows & VEC ? RATEV_SENDV : RATEV_SENDMSG_ZC};
+        size_t tail = scope->rows & VEC ? 0 : sizeof(struct ratev_dgram); // to the connected peer, all zero
         want = op->state != NONE ? -RATEV_EEXIST : 0;
         for (int k = 0; k < 2 && !want; k++) {
             const struct lease *l = &m->lent[ids[k] % SLOTS];
             want = l->phase == UNLENT || l->id != ids[k] ? -RATEV_ENOENT : l->phase == HELD ? -RATEV_EBUSY : 0;
         }
         // Refused, and changing nothing: a piece past its buffer, and no whole number of pieces.
-        struct ratev_piece past[2] = {pieces[0], {ids[1], m->lent[ids[1] % SLOTS].size - 1, 2}};
-        if (!want && !fail) CHECK(ratev_driver_push(m->handle, &pushed, (const uint8_t *)past, sizeof past) == -RATEV_EINVAL && ratev_driver_push(m->handle, &pushed, (const uint8_t *)pieces, sizeof pieces - 1) == -RATEV_EINVAL, "bad pieces");
-        got = ratev_driver_push(m->handle, &pushed, (const uint8_t *)pieces, sizeof pieces);
-        memset(pieces, 0xEE, sizeof pieces); // the caller's again
+        past.of[1] = (struct ratev_piece){ids[1], m->lent[ids[1] % SLOTS].size - 1, 2};
+        if (!want && !fail) CHECK(ratev_driver_push(m->handle, &pushed, (const uint8_t *)&past, sizeof past.of + tail) == -RATEV_EINVAL && ratev_driver_push(m->handle, &pushed, (const uint8_t *)&data, sizeof data.of + tail - 1) == -RATEV_EINVAL, "bad pieces");
+        got = ratev_driver_push(m->handle, &pushed, (const uint8_t *)&data, sizeof data.of + tail);
+        memset(&data, 0xEE, sizeof data); // the caller's again
         for (int k = 0; k < 2 && !got; k++) {
             op->pieces[k] = (int)(ids[k] % SLOTS);
             m->lent[ids[k] % SLOTS].phase = SENDING;
@@ -663,7 +666,7 @@ static void run(struct act act, int fail) {
         const struct row *row = &ROWS[op->row];
         want = op->state == NONE                      ? -RATEV_ENOENT
              : op->state != DONE                      ? -RATEV_EBUSY
-             : row->opcode == RATEV_RECVFROM || op->row == TIMER || op->row == GATHER ? -RATEV_EINVAL
+             : row->opcode == RATEV_RECVFROM || op->row == TIMER || op->row >= GATHER ? -RATEV_EINVAL
              : row->opcode == RATEV_RECV && op->result > 0 ? op->result
                                                       : 0;
         if (want >= 0 && op->lent < 0 && lent_out(m) == SLOTS) want = -RATEV_ENOMEM;
@@ -773,11 +776,11 @@ static struct key key(void) {
         PUT(d->held_cap);
         PUT(d->lent_cap);
         PUT(d->lent_free);
-        for (int c = 0; c < 4; c++) PUT(d->spares[c]);
+        for (int c = 0; c < 5; c++) PUT(d->spares[c]);
         for (int u = 1; u < SLOTS; u++) {
             const struct op *op = &m->ops[u];
             PUT(op->state == NONE ? 0 : op->state | op->row << 4);
-            PUT(op->state == NONE || op->row != GATHER ? 0 : 1 | op->pieces[0] << 1 | op->pieces[1] << 4);
+            PUT(op->state == NONE || op->row < GATHER ? 0 : 1 | op->pieces[0] << 1 | op->pieces[1] << 4);
             PUT(op->state == NONE ? 0 : (op->lent + 1) | (op->result > 0) << 4 | (op->lent >= 0 && op->bytes != m->lent[op->lent].bytes) << 5);
         }
         for (uint32_t i = 0; i < d->lent_cap; i++) PUT(d->lent[i].phase == UNLENT ? d->lent[i].next & 0x7F : 0x80 | d->lent[i].size);
@@ -848,7 +851,7 @@ int main(int argc, char **argv) {
         list_acts();
         int depth = argc > 2 ? atoi(argv[2]) : 0;
         struct found found = search(depth);
-        for (int c = 0; c < CALLS; c++) CHECK(found.by_call[c] || (c == RETURN_OFF_THREAD && !scope->returns) || (c == PUSH_PIECES && !(scope->rows & VEC)), "%s was never called", CALL_NAMES[c].name);
+        for (int c = 0; c < CALLS; c++) CHECK(found.by_call[c] || (c == RETURN_OFF_THREAD && !scope->returns) || (c == PUSH_PIECES && !(scope->rows & (VEC | VEC_ZC))), "%s was never called", CALL_NAMES[c].name);
         printf("scope %-12s %d driver(s), %d user(s), %d lent, %d returned: %u states, %llu calls (%llu with a fault), ", scope->name, scope->drivers, scope->users,
                scope->lent, scope->returns, found.states, (unsigned long long)found.calls, (unsigned long long)found.faults);
         if (found.closed) printf("every sequence of any length (longest shortest path %d)\n", found.depth);

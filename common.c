@@ -18,31 +18,36 @@
 #include <unistd.h>
 #endif
 
+// Part of every push or take, and inlined there though a rarer path calls it too: left to itself, the
+// compiler stops at the second caller, for 30 to 70 instructions an op.
+#define HOT static inline __attribute__((always_inline))
+
 const struct opcode OPCODES[RATEV_OPCODES] = {
-    [RATEV_NOP] = {NO_DATA, 0, 0, 0},
-    [RATEV_READ] = {OUT_LEN, 0, 0, 0},
-    [RATEV_WRITE] = {IN_LEN, 0, 0, 0},
-    [RATEV_ACCEPT] = {NO_DATA, 0, 0, 0},
-    [RATEV_CONNECT] = {IN_PEER, 0, 0, 0},
-    [RATEV_RECV] = {OUT_LEN, 0, 0, 0},
-    [RATEV_SEND] = {IN_LEN, 0, 0, 0},
-    [RATEV_CLOSE] = {NO_DATA, 1, 0, 0},
-    [RATEV_TIMEOUT] = {IN_TIME, 0, 0, 0},
-    [RATEV_CANCEL] = {KEY, 0, 0, 0},
-    [RATEV_READABLE] = {NO_DATA, 0, 0, 0},
-    [RATEV_SENDTO] = {IN_MSG, 0, 0, sizeof(struct head)},
-    [RATEV_RECVFROM] = {OUT_MSG, 0, sizeof(struct ratev_msg), sizeof(struct head)},
-    [RATEV_SEND_ZC] = {IN_LEN, 0, sizeof(struct ratev_msg), 0},
-    [RATEV_RECV_DGRAM] = {OUT_LEN, 0, sizeof(struct ratev_msg), 0},
-    [RATEV_SENDMSG] = {IN_META, 0, 0, sizeof(struct mhead)},
-    [RATEV_RECVMSG] = {OUT_META, 0, sizeof(struct ratev_dgram), sizeof(struct mhead)},
-    [RATEV_OPENAT] = {IN_PATH, 0, 0, 0},
-    [RATEV_FSYNC] = {NO_DATA, 0, 0, 0},
-    [RATEV_STATX] = {OUT_STAT, 0, 0, 0},
-    [RATEV_FTRUNCATE] = {NO_DATA, 0, 0, 0},
-    [RATEV_SHUTDOWN] = {HOW, 0, 0, 0},
-    [RATEV_POLL] = {EVENTS, 0, 0, 0},
-    [RATEV_SENDV] = {IN_PIECES, 0, 0, 0},
+    [RATEV_NOP] = {NO_DATA, 0, 0, 0, 0},
+    [RATEV_READ] = {OUT_LEN, 0, 0, 0, 0},
+    [RATEV_WRITE] = {IN_LEN, 0, 0, 0, 0},
+    [RATEV_ACCEPT] = {NO_DATA, 0, 0, 0, 0},
+    [RATEV_CONNECT] = {IN_PEER, 0, 0, 0, 0},
+    [RATEV_RECV] = {OUT_LEN, 0, 0, 0, 0},
+    [RATEV_SEND] = {IN_LEN, 0, 0, 0, 0},
+    [RATEV_CLOSE] = {NO_DATA, 1, 0, 0, 0},
+    [RATEV_TIMEOUT] = {IN_TIME, 0, 0, 0, 0},
+    [RATEV_CANCEL] = {KEY, 0, 0, 0, 0},
+    [RATEV_READABLE] = {NO_DATA, 0, 0, 0, 0},
+    [RATEV_SENDTO] = {IN_MSG, 0, 0, 0, sizeof(struct head)},
+    [RATEV_RECVFROM] = {OUT_MSG, 0, 0, sizeof(struct ratev_msg), sizeof(struct head)},
+    [RATEV_SEND_ZC] = {IN_LEN, 0, 0, sizeof(struct ratev_msg), 0},
+    [RATEV_RECV_DGRAM] = {OUT_LEN, 0, 0, sizeof(struct ratev_msg), 0},
+    [RATEV_SENDMSG] = {IN_META, 0, 0, 0, sizeof(struct mhead)},
+    [RATEV_RECVMSG] = {OUT_META, 0, 0, sizeof(struct ratev_dgram), sizeof(struct mhead)},
+    [RATEV_OPENAT] = {IN_PATH, 0, 0, 0, 0},
+    [RATEV_FSYNC] = {NO_DATA, 0, 0, 0, 0},
+    [RATEV_STATX] = {OUT_STAT, 0, 0, 0, 0},
+    [RATEV_FTRUNCATE] = {NO_DATA, 0, 0, 0, 0},
+    [RATEV_SHUTDOWN] = {HOW, 0, 0, 0, 0},
+    [RATEV_POLL] = {EVENTS, 0, 0, 0, 0},
+    [RATEV_SENDV] = {IN_PIECES, 0, 1, 0, 0},
+    [RATEV_SENDMSG_ZC] = {IN_PIECES_META, 0, 1, sizeof(struct ratev_msg), sizeof(struct mhead)},
 };
 _Static_assert(sizeof(struct ratev_stat) <= STAT_ROOM, "STATX's room holds a ratev_stat");
 
@@ -64,6 +69,7 @@ static const struct kind {
     [IN_META] = {INWARD, sizeof(struct ratev_dgram), 0, 0, 0},
     [OUT_META] = {OUTWARD, 0, 0, 0, 0},
     [IN_PIECES] = {INWARD, 0, 0, 0, 0},
+    [IN_PIECES_META] = {INWARD, sizeof(struct ratev_dgram), 0, 0, 0},
     [IN_TIME] = {INWARD, 0, 2 * sizeof(int64_t), 0, 0},
     [OUT_LEN] = {OUTWARD, 0, 0, 0, 1},
     [IN_PATH] = {INWARD, 0, 0, 0, 0},
@@ -757,7 +763,7 @@ int ratev_driver_info(int64_t handle, struct ratev_info *info, size_t size) {
     ensures SHARED_OK(d);
     ensures \result == \null || ((uint32_t)user < d->held_cap && \result == &d->held[(uint32_t)user]);
 */
-static struct held *held_slot(struct shared *d, uint64_t user) {
+HOT struct held *held_slot(struct shared *d, uint64_t user) {
     uint32_t index = (uint32_t)user;
     if (index >= d->held_cap) {
         size_t cap = d->held_cap ? d->held_cap : FIRST_CAP;
@@ -952,7 +958,7 @@ static __attribute__((noinline)) void give_back(struct shared *d, const struct p
     ensures \forall integer i; 0 <= i < d->held_cap && d->held[i].bytes != \null ==> d->held[i] == \old(d->held[i]);
     ensures \forall integer k; 0 <= k < d->lent_cap && k + 1 != \old(held->lent) ==> d->lent[k] == \old(d->lent[k]);
 */
-static uint8_t *release(struct shared *d, struct held *held) {
+HOT uint8_t *release(struct shared *d, struct held *held) {
     /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
             d->held[j].lent <= d->lent_cap; */
     //@ assert held_ok(d, (uint32_t)held->user);
@@ -966,7 +972,7 @@ static uint8_t *release(struct shared *d, struct held *held) {
     // The slot is freed first, so the pool takes the bytes back under the invariant.
     uint8_t *bytes = held->bytes;
     if (held->lent) d->lent[held->lent - 1].phase = LENT;
-    if (held->opcode == RATEV_SENDV) give_back(d, (const struct pieces *)bytes);
+    if (GATHERS(held->opcode)) give_back(d, (const struct pieces *)(bytes + held->msg));
     held->bytes = NULL;
     /*@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre); */
     /*@ assert \forall integer k_; 0 <= k_ < CLASSES ==> d->spares[k_] == \at(d->spares[k_], Pre); */
@@ -1078,7 +1084,7 @@ static int check_user(uint64_t user, enum way way) {
 */
 // Negated as int64_t: Frama-C types an enum constant as its enum's unsigned type, not int.
 #define EINVAL64 (-(int64_t)RATEV_EINVAL)
-static int64_t check_len(const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
+HOT int64_t check_len(const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
     uint32_t head = OPCODES[op->opcode].head;
     enum data kind = OPCODES[op->opcode].data;
     if ((id && !KINDS[kind].plain) || data_len < KINDS[kind].tail) return EINVAL64;
@@ -1147,7 +1153,7 @@ static int check_flags(uint64_t flags) {
         (dgram->peer.family == RATEV_AF_NONE || dgram->peer.family > RATEV_AF_UNIX) ==> \result == -RATEV_EAFNOSUPPORT;
     ensures addressed(kind) && dgram->peer.family == RATEV_AF_UNIX && dgram->peer.len > UNIX_PATH ==> \result == -RATEV_EINVAL;
 */
-static int check_addr(enum data kind, const uint8_t *data, size_t len, struct ratev_dgram *dgram, struct mhead *m) {
+HOT int check_addr(enum data kind, const uint8_t *data, size_t len, size_t payload, struct ratev_dgram *dgram, struct mhead *m) {
     m->head.addr_len = sizeof m->head.addr;
     m->control_len = CONTROL;
     if (kind == IN_PEER || kind == IN_MSG) memcpy(&dgram->peer, data + (kind == IN_MSG ? len : 0), sizeof dgram->peer);
@@ -1155,7 +1161,7 @@ static int check_addr(enum data kind, const uint8_t *data, size_t len, struct ra
     if (kind == IN_META && dgram->peer.family == RATEV_AF_NONE) m->head.addr_len = 0;
     int bad = 0;
     if (kind == IN_PEER || kind == IN_MSG || (kind == IN_META && m->head.addr_len)) bad = to_sockaddr(&dgram->peer, m->head.addr, &m->head.addr_len);
-    if (!bad && kind == IN_META) bad = to_control(dgram, len, m->control, &m->control_len);
+    if (!bad && kind == IN_META) bad = to_control(dgram, payload, m->control, &m->control_len);
     return bad;
 }
 
@@ -1174,7 +1180,7 @@ static int check_addr(enum data kind, const uint8_t *data, size_t len, struct ra
     requires data != \null && kind != IN_PEER ==> \valid_read(data + (0 .. len - 1));
     assigns bytes[0 .. msg + len - 1];
 */
-static void fill(uint8_t *bytes, enum data kind, uint32_t msg, const struct mhead *m, const uint8_t *data, size_t len) {
+HOT void fill(uint8_t *bytes, enum data kind, uint32_t msg, const struct mhead *m, const uint8_t *data, size_t len) {
     int input = kind == IN_MSG || kind == IN_META;
     int32_t addr_len = m->head.addr_len;
     uint32_t control_len = m->control_len;
@@ -1324,7 +1330,7 @@ static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *d
     if (held) {
         // CONNECT holds its sockaddr alone; a datagram op its head, then its payload.
         uint32_t msg = OPCODES[opcode].head;
-        size_t size = kind == IN_PEER ? (size_t)m->head.addr_len : kind == IN_PIECES ? PIECES_SIZE(len / sizeof(struct ratev_piece)) : len;
+        size_t size = kind == IN_PEER ? (size_t)m->head.addr_len : len;
         //@ assert KINDS[kind].plain != 0 ==> msg == 0 && KINDS[kind].room == 0 && kind != IN_PEER;
         unsigned k = class_of(size + msg);
         //@ assert lent != \null ==> lent_ok(d, id % RATEV_MAX_HELD) && msg == 0 && at + size <= lent->size;
@@ -1333,17 +1339,53 @@ static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *d
         if (!bytes) return -RATEV_ENOMEM;
         //@ assert lent == \null ==> buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size + msg <= 1 << (MIN_SHIFT + k);
         //@ assert buf_ok(d, bytes, size + msg);
-        if (kind == IN_PIECES) {
-            int bad = gather(d, data, (uint32_t)(len / sizeof(struct ratev_piece)), (struct pieces *)bytes);
-            if (bad) unpool(d, bytes, k);
-            if (bad) return bad;
-        } else {
-            fill(bytes, kind, msg, m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
-        }
+        fill(bytes, kind, msg, m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
         hold(d, held, (struct held){.user = user, .bytes = bytes, .len = size, .output = KINDS[kind].way == OUTWARD, .msg = msg,
                                     .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .class = k, .opcode = opcode});
         //@ assert holds(d, user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
     }
+    backend_queue(d, op, held);
+    return 0;
+}
+
+// push of an op that gathers: apart, so the others' path never asks about pieces. Errors in push's order.
+static __attribute__((noinline)) int push_pieces(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
+    int64_t len = check_len(op, data, data_len, id);
+    if (len < 0) return (int)len;
+    uint32_t count = (uint32_t)((size_t)len / sizeof(struct ratev_piece));
+    if (!len || (size_t)len % sizeof(struct ratev_piece) || count > RATEV_MAX_PIECES) return -RATEV_EINVAL;
+    int bad = check_user(op->user, NOWHERE);
+    if (bad) return bad;
+    // What a segment divides: the pieces' bytes together. One past its buffer is gather's to refuse.
+    size_t payload = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        struct ratev_piece piece;
+        memcpy(&piece, data + i * sizeof piece, sizeof piece);
+        payload += piece.len;
+    }
+    struct ratev_dgram dgram;
+    struct mhead m;
+    enum data meta = OPCODES[op->opcode].data == IN_PIECES_META ? IN_META : NO_DATA;
+    bad = check_addr(meta, data, (size_t)len, payload, &dgram, &m);
+    if (!bad) bad = check_user(op->user, INWARD);
+    if (bad) return bad;
+    struct held *held = held_slot(d, op->user);
+    if (!held) return -RATEV_ENOMEM;
+    if (held->bytes) return -RATEV_EEXIST;
+    bad = backend_room(d, op);
+    if (bad) return bad;
+    uint32_t msg = OPCODES[op->opcode].head;
+    size_t size = PIECES_SIZE(count);
+    unsigned k = class_of(size + msg);
+    uint8_t *bytes = pooled(d, k);
+    if (!bytes) return -RATEV_ENOMEM;
+    fill(bytes, meta, msg, &m, NULL, 0);
+    bad = gather(d, data, count, (struct pieces *)(bytes + msg));
+    if (bad) {
+        unpool(d, bytes, k);
+        return bad;
+    }
+    hold(d, held, (struct held){.user = op->user, .bytes = bytes, .len = size, .msg = msg, .class = k, .opcode = op->opcode});
     backend_queue(d, op, held);
     return 0;
 }
@@ -1377,12 +1419,12 @@ static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *d
 static int push(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id, size_t at) {
     int bad = check_opcode(d, op);
     if (bad) return bad;
+    if (GATHERS(op->opcode)) return push_pieces(d, op, data, data_len, id);
     enum data kind = OPCODES[op->opcode].data;
     int64_t len = check_len(op, data, data_len, id);
     if (len < 0) return (int)len;
     if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len))) return -RATEV_EINVAL;
     if (kind == HOW && (!op->len || op->len > (RATEV_SHUT_READ | RATEV_SHUT_WRITE))) return -RATEV_EINVAL;
-    if (kind == IN_PIECES && (!len || len % sizeof(struct ratev_piece) || len / sizeof(struct ratev_piece) > RATEV_MAX_PIECES)) return -RATEV_EINVAL;
     if (kind == EVENTS && (!op->len || (op->len & ~POLL_ASKS))) return -RATEV_EINVAL;
     // CONTRACT.md's order: the users the driver keeps before the address, an op with data's
     // user that keys no slot after it.
@@ -1390,7 +1432,7 @@ static int push(struct shared *d, const struct ratev_op *op, const uint8_t *data
     if (bad) return bad;
     struct ratev_dgram dgram;
     struct mhead m;
-    bad = check_addr(kind, data, (size_t)len, &dgram, &m);
+    bad = check_addr(kind, data, (size_t)len, (size_t)len, &dgram, &m);
     if (!bad) bad = check_user(op->user, KINDS[kind].way);
     if (bad) return bad;
     //@ assert KINDS[kind].way == INWARD && kind != IN_PEER && id == 0 ==> KINDS[kind].room == 0 && len <= data_len;
@@ -1417,7 +1459,7 @@ struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t fl
     struct held *held = held_of(d, user);
     if (!held) return NULL;
     //@ assert held_ok(d, (uint32_t)user);
-    let_go(held, result, flags | (ZC_COPIES && held->opcode == RATEV_SEND_ZC ? RATEV_MSG_COPIED : 0));
+    let_go(held, result, flags | (ZC_COPIES && ZERO_COPY(held->opcode) ? RATEV_MSG_COPIED : 0));
     //@ assert held_ok(d, (uint32_t)user);
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)user ==> d->held[j] == \at(d->held[j], Pre); */
     //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
@@ -1477,11 +1519,11 @@ static void write_msg(const struct held *held, void *msg, size_t msg_len) {
     if (!msg || !size || msg_len < size) return;
     // Only of an op that succeeded: a reused head holds another op's sender. Only a RECVFROM
     // and a RECVMSG have a head, and name one; only a RECVMSG has control messages.
-    struct head *head = held->msg ? (struct head *)held->bytes : NULL;
+    struct head *head = held->output && held->msg ? (struct head *)held->bytes : NULL;
     struct ratev_dgram m = {0};
     if (held->result >= 0 && head) from_sockaddr(head->addr, head->addr_len, &m.peer);
     if (held->result >= 0) m.flags = held->flags & (RATEV_MSG_TRUNC | RATEV_MSG_COPIED);
-    if (held->result >= 0 && held->msg == sizeof(struct mhead)) {
+    if (held->result >= 0 && head && held->msg == sizeof(struct mhead)) {
         const struct mhead *mh = (const struct mhead *)held->bytes;
         from_control(mh->control, mh->control_len, &m);
     }

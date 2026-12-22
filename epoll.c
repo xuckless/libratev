@@ -59,11 +59,12 @@ static const enum waits WAITS[RATEV_OPCODES] = {
     [RATEV_RECVMSG] = READING,
     [RATEV_POLL] = POLLING,
     [RATEV_SENDV] = WRITING,
+    [RATEV_SENDMSG_ZC] = WRITING,
 };
 // Datagram ops, whose neighbours on one fd and side go to the kernel together: consecutive
 // sends in one sendmmsg, receives in one recvmmsg, up to BATCH (CONTRACT.md §14, "epoll").
 static const int MMSG[RATEV_OPCODES] = {
-    [RATEV_SENDTO] = 1, [RATEV_RECVFROM] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_SENDMSG] = 1, [RATEV_RECVMSG] = 1,
+    [RATEV_SENDTO] = 1, [RATEV_RECVFROM] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_SENDMSG] = 1, [RATEV_SENDMSG_ZC] = 1, [RATEV_RECVMSG] = 1,
 };
 #define BATCH 64
 // Each fd has a list of waiting ops per enum waits but NEVER, and these events wake it: an error or
@@ -306,8 +307,9 @@ static void msghdr_of(struct op *o, struct msghdr *m, struct iovec *iov) {
     uint32_t head = OPCODES[o->opcode].head;
     struct head *h = head ? (struct head *)o->bytes : NULL;
     struct mhead *mh = head == sizeof *mh ? (struct mhead *)o->bytes : NULL;
-    *iov = (struct iovec){o->bytes + head, o->len};
-    *m = (struct msghdr){.msg_name = h && h->addr_len ? h->addr : NULL, .msg_namelen = h ? (socklen_t)h->addr_len : 0, .msg_iov = iov, .msg_iovlen = 1,
+    struct pieces *p = GATHERS(o->opcode) ? (struct pieces *)(o->bytes + head) : NULL;
+    if (!p) *iov = (struct iovec){o->bytes + head, o->len};
+    *m = (struct msghdr){.msg_name = h && h->addr_len ? h->addr : NULL, .msg_namelen = h ? (socklen_t)h->addr_len : 0, .msg_iov = p ? (struct iovec *)p->slices : iov, .msg_iovlen = p ? p->count : 1,
                          .msg_control = mh && mh->control_len ? mh->control : NULL, .msg_controllen = mh ? mh->control_len : 0};
 }
 
@@ -371,15 +373,10 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
     // SEND_ZC is SEND: a readiness API has no zero-copy send to wait on (MSG_ZEROCOPY's
     // notifications come on the error queue), so every one is sent from a copy.
     case RATEV_SEND_ZC:
-        o->msg_flags = RATEV_MSG_COPIED;
-        return result(send(o->fd, o->bytes, o->len, MSG_DONTWAIT | MSG_NOSIGNAL));
     case RATEV_SEND:
         return result(send(o->fd, o->bytes, o->len, MSG_DONTWAIT | MSG_NOSIGNAL));
-    case RATEV_SENDV: {
-        struct pieces *p = (struct pieces *)o->bytes;
-        struct msghdr m = {.msg_iov = (struct iovec *)p->slices, .msg_iovlen = p->count};
-        return result(sendmsg(o->fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL));
-    }
+    case RATEV_SENDV:
+    case RATEV_SENDMSG_ZC:
     case RATEV_SENDTO:
     case RATEV_SENDMSG: {
         struct msghdr m;
@@ -639,6 +636,7 @@ static void ep_queue(struct shared *s, const struct ratev_op *op, struct held *h
         .len = held ? held->len : 0,
         .fd = op->fd,
         .opcode = op->opcode,
+        .msg_flags = ZERO_COPY(op->opcode) ? RATEV_MSG_COPIED : 0,
         .next = NONE,
         .phase = QUEUED,
     };

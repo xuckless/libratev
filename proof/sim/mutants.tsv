@@ -40,13 +40,13 @@ full_waited_is_done	unix	 || full || waited)	 || full)
 full_polls_own_fd	unix	domain == AF_UNIX && !names ? POLLS : PAUSES	domain == AF_UNIX ? POLLS : PAUSES
 full_escapes_cancel	unix	            shared->held[target].op = NO_FD;\n	
 full_reused_fd	unix	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes	1
-full_waits_after_pause	unix	again->how == WAITS ? WAITS : TRIES	WAITS
+full_waits_after_pause	unix	again->how == WAITS && !COPIES[opcode] ? WAITS : TRIES	WAITS
 # Seeded: SEND_ZC.
 zc_close_uncounted	zc_close	    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);\n    end_close(closer);\n    return next_sqe	    end_close(closer);\n    return next_sqe
 zc_ratev_close_uncounted	zc	    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);\n    // Named, so	    // Named, so
 zc_not_sent_again	zc	int unpinned = 	int unpinned = 0 && 
 zc_sent_again_twice	zc_refused	&& result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED);	&& result == -RATEV_ENOMEM;
-zc_left_in_queue	zc_refused	        if (result) d->sq_local_tail--;\n        else if (held	        if (!result && held
+zc_left_in_queue	zc_refused	        if (result) d->sq_local_tail--;\n        else if (COPIES	        if (!result && COPIES
 zc_not_copied	zc	held->flags |= RATEV_MSG_COPIED;	held->flags |= 0;
 zc_freed_early	zc	            if (held->notifs > 0) held->phase = NOTIFYING;\n	
 zc_never_freed	zc	--zc->notifs == 0 && zc->phase == NOTIFYING	--zc->notifs == 0 && zc->phase == IN_OS
@@ -118,3 +118,6 @@ sendv_waits	gathered_unix	op->opcode != RATEV_SEND && op->opcode != RATEV_SENDV	
 sendv_one_piece	gathered	.msg_iovlen = p->count};	.msg_iovlen = 1};
 sendv_uncut	gathered	[RATEV_POLL] = 1, [RATEV_SENDV] = 1,	[RATEV_POLL] = 1,
 sendv_sigpipe	gathered	[RATEV_SENDV] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0}	[RATEV_SENDV] = {IORING_OP_SENDMSG, 0, 0, 0}
+sendmsg_zc_unsent_again	gathered_zc	, [RATEV_SENDMSG_ZC] = IORING_OP_SENDMSG};	};
+sendmsg_zc_one_piece	gathered_zc	            m->hdr.msg_iovlen = p->count;\n	
+zc_copy_waits	zc_unix	again->how == WAITS && !COPIES[opcode] ? WAITS : TRIES;	again->how == WAITS ? WAITS : TRIES;

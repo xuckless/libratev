@@ -1,7 +1,7 @@
 # name	old	new: one change to common.c that `make scope` must catch (docs/DRIVER_PROOFS.md, "Ownership"; \n is a newline)
 release_keeps	    held->bytes = NULL;\n	
 release_before	    uint8_t *bytes = held->bytes;\n    if (held->lent) d->lent[held->lent - 1].phase = LENT;	    uint8_t *bytes = held->bytes;
-unpool_twice	    unpool(d, bytes, k);\n	    unpool(d, bytes, k);\n    unpool(d, bytes, k);\n
+unpool_twice	\n    unpool(d, bytes, k);\n	\n    unpool(d, bytes, k);\n    unpool(d, bytes, k);\n
 unpool_class	unpool(d, own, held->class);	unpool(d, own, held->class + 1);
 unpool_none	    if (own) unpool(d, own, held->class);\n	
 unpool_full	d->spares[k] == SPARES ||	d->spares[k] > SPARES ||
@@ -44,7 +44,7 @@ poll_reaps_twice	    int got = backend_reap(d, out, cap);	    backend_reap(d, ou
 pieces_free_sending	lent->phase == SENDING || (held	(held
 pieces_push_sending	if (lent && lent->phase != LENT) return	if (lent && lent->phase == HELD) return
 pieces_take_held	        if (l->phase == HELD) return -RATEV_EBUSY;\n	
-pieces_kept	    if (held->opcode == RATEV_SENDV) give_back(d, (const struct pieces *)bytes);\n	
+pieces_kept	    if (GATHERS(held->opcode)) give_back(d, (const struct pieces *)(bytes + held->msg));\n	
 pieces_back_early	if (!--l->sends) l->phase = LENT;	--l->sends; l->phase = LENT;
 pieces_uncounted	l->sends = l->phase == SENDING ? l->sends + 1 : 1;	l->sends = 1;
 pieces_long	piece.at > l->size || piece.len > l->size - piece.at ||	piece.at > l->size ||

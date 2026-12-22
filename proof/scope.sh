@@ -8,7 +8,7 @@
 # Usage, from the repository root: SCOPES="ops ..." proof/scope.sh OUT run|san|mutants
 set -u
 out=$1/scope; what=$2
-SCOPES=${SCOPES:-ops lent returns table drivers pieces}
+SCOPES=${SCOPES:-ops lent returns table drivers pieces pieces_zc}
 SAN='-O1 -fsanitize=address,undefined -fno-sanitize-recover=all'
 # Leaks are scope.c's to find: it frees all it was given.
 export ASAN_OPTIONS=detect_leaks=0

@@ -40,7 +40,7 @@ extern "C" {
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATEV_DRIVER_VERSION_MAJOR 3
-#define RATEV_DRIVER_VERSION_MINOR 1
+#define RATEV_DRIVER_VERSION_MINOR 2
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -142,7 +142,10 @@ enum ratev_opcode {
     RATEV_SENDV = 23,     // fd, data (1 to RATEV_MAX_PIECES struct ratev_piece): SEND of bytes that lie in several
                           // lent buffers, one after the other, by one call of the OS: a head and its
                           // body (3.1). A datagram socket sends them as one datagram
-    RATEV_OPCODES = 24,
+    RATEV_SENDMSG_ZC = 24, // fd, data (pieces as SENDV's, then a struct ratev_dgram as SENDMSG's): SENDMSG from
+                          // lent buffers, without the OS's copy where it can, as SEND_ZC (3.2). Pays off
+                          // from about 8 KB, so for a GSO batch (`segment`). take_msg says RATEV_MSG_COPIED
+    RATEV_OPCODES = 25,
 };
 
 // The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the

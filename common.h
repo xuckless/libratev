@@ -19,6 +19,7 @@ enum data {
     IN_META,   // input: the payload, then a ratev_dgram; held as a struct mhead, then the payload (SENDMSG)
     OUT_META,  // output: a struct mhead, then a buffer of op->len bytes (RECVMSG)
     IN_PIECES, // input: ratev_pieces, of lent buffers; held as a struct pieces (SENDV)
+    IN_PIECES_META, // input: ratev_pieces, then a ratev_dgram; held as a struct mhead, then a struct pieces (SENDMSG_ZC)
     IN_TIME,   // exactly 16 input bytes: int64_t seconds, nanoseconds (TIMEOUT)
     OUT_LEN,   // output: a buffer of op->len bytes
     IN_PATH,   // input: a path ending in its only NUL, and op->len its RATEV_O_* flags (OPENAT)
@@ -35,10 +36,14 @@ enum data {
 // own table.
 extern const struct opcode {
     enum data data;
-    int closes;
+    uint16_t closes;
+    uint16_t gathers; // its bytes are a struct pieces'
     uint32_t reports;
     uint32_t head;
 } OPCODES[RATEV_OPCODES];
+#define GATHERS(opcode) OPCODES[opcode].gathers
+// Whether the OS may keep an op's bytes after it completes.
+#define ZERO_COPY(opcode) ((opcode) == RATEV_SEND_ZC || (opcode) == RATEV_SENDMSG_ZC)
 
 // The user value the driver keeps for its own wake. reap never returns it, and push
 // refuses it.

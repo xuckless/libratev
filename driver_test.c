@@ -85,6 +85,15 @@ static void run(int64_t d, struct call *calls, int n, int32_t *results, int32_t 
         }
         left -= got;
     }
+    // A zero-copy send's data stays the OS's until its notification, which ends a wait.
+    for (int i = 0; i < n; i++) {
+        for (int tries = 0; taken[i] == -RATEV_EBUSY && tries < 100; tries++) {
+            struct ratev_done none;
+            ratev_driver_wait_min(d, 1, 0, 100000000);
+            CHECK("a notification is no completion", ratev_driver_reap(d, &none, 1), 0);
+            taken[i] = ratev_driver_take_msg(d, (uint64_t)i + 1, NULL, 0, calls[i].msg, sizeof *calls[i].msg);
+        }
+    }
 }
 
 // Waits and reaps until every user in 1 ..= n has completed, or with `any` one of them,
@@ -214,15 +223,15 @@ static void bad_numbers(int64_t d) {
     static uint8_t bytes[sizeof(struct ratev_dgram)];
     struct ratev_addr to = {.family = RATEV_AF_INET, .port = 9, .bytes = {127, 0, 0, 1}};
     memcpy(bytes, &to, sizeof to);
-    struct ratev_piece piece = {.len = 1};
+    struct { struct ratev_piece piece; struct ratev_dgram meta; } gathers = {.piece = {.len = 1}, .meta = {.peer = to}};
     uint8_t *ptr;
-    CHECK("alloc", ratev_buf_alloc(d, 1, &piece.id, &ptr), 0);
+    CHECK("alloc", ratev_buf_alloc(d, 1, &gathers.piece.id, &ptr), 0);
     for (uint32_t opcode = 0; opcode < RATEV_OPCODES; opcode++) {
         if (opcode == RATEV_NOP || opcode == RATEV_TIMEOUT || opcode == RATEV_CANCEL || opcode == RATEV_OPENAT) continue;
         size_t len = opcode == RATEV_CONNECT || opcode == RATEV_SENDTO ? sizeof to : opcode == RATEV_SENDMSG ? sizeof bytes : 1;
         for (size_t i = 0; i < sizeof fds / sizeof *fds; i++) {
             struct call call = {.op = {.opcode = opcode, .fd = fds[i], .len = 1}, .in = bytes, .in_len = len};
-            if (opcode == RATEV_SENDV) call.in = &piece, call.in_len = sizeof piece;
+            if (opcode == RATEV_SENDV || opcode == RATEV_SENDMSG_ZC) call.in = &gathers, call.in_len = opcode == RATEV_SENDV ? sizeof gathers.piece : sizeof gathers;
             int32_t result, taken;
             run(d, &call, 1, &result, &taken);
             char name[64];
@@ -235,7 +244,7 @@ static void bad_numbers(int64_t d) {
 #endif
         }
     }
-    CHECK("free", ratev_buf_free(d, piece.id), 0);
+    CHECK("free", ratev_buf_free(d, gathers.piece.id), 0);
 }
 
 // A CANCEL that names a user the driver keeps finds nothing, the op with data whose tagged user it
@@ -868,11 +877,29 @@ static void datagrams(int64_t d) {
 #define SOURCE4(ok) (ok)
 #endif
 
+// The data of a send of `len` bytes with `meta`, into `in`: of a SENDMSG, or with `zc` of a SENDMSG_ZC of
+// them as two pieces of a new lent buffer, *id. Gives data_len.
+static size_t sends(int64_t d, int zc, const char *bytes, size_t len, const struct ratev_dgram *meta, uint8_t *in, uint64_t *id) {
+    size_t n = len;
+    uint8_t *ptr;
+    if (zc) {
+        CHECK("sendmsg_zc's buffer", ratev_buf_alloc(d, len, id, &ptr), 0);
+        memcpy(ptr, bytes, len);
+        struct ratev_piece pieces[2] = {{*id, 0, len / 3}, {*id, len / 3, len - len / 3}};
+        memcpy(in, pieces, n = sizeof pieces);
+    } else {
+        memcpy(in, bytes, len);
+    }
+    memcpy(in + n, meta, sizeof *meta);
+    return n + sizeof *meta;
+}
+
 // SENDMSG and RECVMSG on UDP and UDP over IPv6: two bound sockets, `a` sending to `b`. The rows
 // run in order on each family: options set on b, sends with their metadata and what b's
 // RECVMSG gets of each, GSO without GRO and with it, truncation, a connected socket. Then
-// four receives and four sends in one wait, and a RECVMSG cancelled with nothing to receive.
-static void datagram_meta(int64_t d) {
+// four receives and four sends in one wait, and a RECVMSG cancelled with nothing to receive. With `zc`,
+// every send is a SENDMSG_ZC of its bytes in two pieces; 2: which can't be pinned, so they go as a copy.
+static void datagram_meta(int64_t d, int zc) {
     enum act { OPT, SEND, RECV, CONNECT };
     static const struct {
         const char *name;
@@ -916,6 +943,8 @@ static void datagram_meta(int64_t d) {
         uint16_t family;
     } families[] = {{"udp", RATEV_AF_INET}, {"udp6", RATEV_AF_INET6}};
     static const uint8_t ZERO[RATEV_PATH_MAX];
+    const uint32_t SENDS = zc ? RATEV_SENDMSG_ZC : RATEV_SENDMSG;
+    static uint8_t in[70000 + sizeof(struct ratev_dgram)];
     for (size_t f = 0; f < sizeof families / sizeof *families; f++) {
         struct ratev_addr at[2] = {address(families[f].family, NULL), address(families[f].family, NULL)};
         int fds[2];
@@ -940,25 +969,28 @@ static void datagram_meta(int64_t d) {
             }
             // A receive waits for what its send sent: none if that send failed (and was reported).
             if (receives && (rows[i].result < 0 || !sent)) continue;
-            uint8_t in[64 + sizeof(struct ratev_dgram)], out[64] = {0};
+            uint8_t out[64] = {0};
+            uint64_t id = 0;
+            struct ratev_msg sent_msg;
             struct ratev_dgram meta = {.peer = at[1], .segment = rows[i].segment, .tos = rows[i].tos}, got;
             if (connected) meta.peer.family = RATEV_AF_NONE;
             if (rows[i].source) meta.local = at[0];
-            if (!receives) memcpy(in, rows[i].bytes, rows[i].len);
-            if (!receives) memcpy(in + rows[i].len, &meta, sizeof meta);
+            size_t in_len = receives ? 0 : sends(d, zc, rows[i].bytes, rows[i].len, &meta, in, &id);
             memset(&got, 0xff, sizeof got);
-            struct call call = {.op = {.fd = fds[receives], .opcode = receives ? RATEV_RECVMSG : RATEV_SENDMSG, .len = rows[i].len},
-                                .in = receives ? NULL : in, .in_len = receives ? 0 : rows[i].len + sizeof meta,
-                                .out = out, .out_len = sizeof out, .dgram = &got};
+            struct call call = {.op = {.fd = fds[receives], .opcode = receives ? RATEV_RECVMSG : SENDS, .len = rows[i].len},
+                                .in = receives ? NULL : in, .in_len = in_len,
+                                .out = out, .out_len = sizeof out, .dgram = receives ? &got : NULL, .msg = &sent_msg};
             if (!receives && rows[i].result < 0) {
-                struct ratev_op op = {.user = 1, .opcode = RATEV_SENDMSG, .fd = fds[0]};
+                struct ratev_op op = {.user = 1, .opcode = SENDS, .fd = fds[0]};
                 CHECK(name, ratev_driver_push(d, &op, call.in, call.in_len), rows[i].result);
+                if (zc) CHECK(name, ratev_buf_free(d, id), 0);
                 continue;
             }
             int32_t result = 1 << 30, taken = 1 << 30;
             run(d, &call, 1, &result, &taken);
             CHECK(name, result, rows[i].source && families[f].family == RATEV_AF_INET ? SOURCE4(rows[i].result) : rows[i].result);
             sent = !receives ? result >= 0 : sent;
+            if (!receives && zc) CHECK(name, taken || (result >= 0 && zc == 2 && sent_msg.flags != RATEV_MSG_COPIED) || (sent_msg.flags & ~RATEV_MSG_COPIED) || sent_msg.from.family || ratev_buf_free(d, id), 0);
             if (!receives) continue;
             CHECK(name, taken, rows[i].result);
             CHECK(name, memcmp(out, rows[i].bytes, strlen(rows[i].bytes)), 0);
@@ -977,17 +1009,15 @@ static void datagram_meta(int64_t d) {
         // datagram, whole ([epoll] one recvmmsg once the socket is readable, one sendmmsg).
         enum { N = 4 }; // 2N fill the driver's queue of 8
         struct call calls[2 * N];
-        uint8_t ins[N][4 + sizeof(struct ratev_dgram)], outs[N][8];
+        uint8_t ins[N][2 * sizeof(struct ratev_piece) + sizeof(struct ratev_dgram)], outs[N][8];
+        uint64_t ids[N] = {0};
         // a is connected to b by now: named none, as the BSDs refuse a named peer (-EISCONN).
         struct ratev_dgram metas[N], meta = {.peer = {.family = RATEV_AF_NONE}};
         int32_t results[2 * N], taken[2 * N];
         for (int k = 0; k < N; k++) {
-            memcpy(ins[k], "dg", 2);
-            ins[k][2] = (uint8_t)('0' + k);
-            ins[k][3] = '!';
-            memcpy(ins[k] + 4, &meta, sizeof meta);
+            size_t in_len = sends(d, zc, (const char[]){'d', 'g', (char)('0' + k), '!'}, 4, &meta, ins[k], &ids[k]);
             calls[k] = (struct call){.op = {.opcode = RATEV_RECVMSG, .fd = fds[1], .len = 8}, .out = outs[k], .out_len = 8, .dgram = &metas[k]};
-            calls[N + k] = (struct call){.op = {.opcode = RATEV_SENDMSG, .fd = fds[0]}, .in = ins[k], .in_len = sizeof ins[k]};
+            calls[N + k] = (struct call){.op = {.opcode = SENDS, .fd = fds[0]}, .in = ins[k], .in_len = in_len};
         }
         run(d, calls, 2 * N, results, taken);
         unsigned seen = 0;
@@ -999,6 +1029,7 @@ static void datagram_meta(int64_t d) {
             seen |= 1u << (outs[k][2] - '0');
         }
         CHECK("a batch of receives: each once", seen, (1u << N) - 1);
+        for (int k = 0; k < N && zc; k++) CHECK("a batch of sends: its buffers", ratev_buf_free(d, ids[k]), 0);
         // Nothing to receive: the RECVMSG waits until cancelled, then gives no metadata.
         struct ratev_dgram none;
         memset(&none, 0xff, sizeof none);
@@ -1012,7 +1043,8 @@ static void datagram_meta(int64_t d) {
         for (int k = 0; k < 2; k++) CHECK("close a datagram socket", ratev_close(fds[k]), 0);
     }
     // Refused: at push, before any socket; options on what can't take them.
-    static uint8_t big[70000 + sizeof(struct ratev_dgram)];
+    static const char big[70000];
+    uint64_t id = 0;
     static const struct {
         const char *name;
         struct ratev_dgram meta;
@@ -1025,12 +1057,14 @@ static void datagram_meta(int64_t d) {
         {"sendmsg with a GSO segment above 65535", {.peer = {.family = RATEV_AF_INET}, .segment = 65536}, 70000, GSO(-RATEV_EINVAL)},
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
-        memcpy(big + bad[i].payload, &bad[i].meta, sizeof bad[i].meta);
-        struct ratev_op op = {.user = 1, .opcode = RATEV_SENDMSG, .fd = pipe_fds[1]};
-        CHECK(bad[i].name, ratev_driver_push(d, &op, big, bad[i].payload + sizeof bad[i].meta), bad[i].want);
+        size_t in_len = sends(d, zc, big, bad[i].payload, &bad[i].meta, in, &id);
+        struct ratev_op op = {.user = 1, .opcode = SENDS, .fd = pipe_fds[1]};
+        CHECK(bad[i].name, ratev_driver_push(d, &op, in, in_len), bad[i].want);
+        if (zc) CHECK(bad[i].name, ratev_buf_free(d, id), 0);
     }
-    struct ratev_op op = {.user = 1, .opcode = RATEV_SENDMSG, .fd = pipe_fds[1]};
-    CHECK("sendmsg with no room for its metadata", ratev_driver_push(d, &op, big, sizeof(struct ratev_dgram) - 1), -RATEV_EINVAL);
+    struct ratev_op op = {.user = 1, .opcode = SENDS, .fd = pipe_fds[1]};
+    CHECK("sendmsg with no room for its metadata", ratev_driver_push(d, &op, in, sizeof(struct ratev_dgram) - 1), -RATEV_EINVAL);
+    if (zc) CHECK("sendmsg_zc of no piece", ratev_driver_push(d, &op, in, sizeof(struct ratev_dgram)), -RATEV_EINVAL);
     op = (struct ratev_op){.user = 1, .opcode = RATEV_RECVMSG, .len = RATEV_MAX_DATAGRAM_MSG + 1};
     CHECK("recvmsg too large", ratev_driver_push(d, &op, NULL, 0), -RATEV_EINVAL);
     CHECK("no option 0", ratev_set_option(pipe_fds[1], 0, 1), -RATEV_EINVAL);
@@ -3685,7 +3719,12 @@ int main(void) {
     cut_full_peer(d);
     quiet_waits(d);
     datagrams(d);
-    datagram_meta(d);
+    datagram_meta(d, 0);
+    datagram_meta(d, 1);
+    if (t_memlock_zero(1)) {
+        datagram_meta(d, 2);
+        t_memlock_zero(0);
+    }
     bad_addresses(d);
     files(d);
     file_rejects(d);

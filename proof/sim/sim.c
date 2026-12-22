@@ -143,6 +143,8 @@ static const struct scenario {
     {"lent", OP(SEND_ZC) | OP(RECV) | OP(SEND), LENDS | CANCELS_OPS | SHUTS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
     {"gathered", OP(SENDV) | OP(CLOSE), CANCELS_OPS | REUSES_FDS | SHUTS | VARIES, {STREAM}, WAITS(PLAIN), 2, 0, 2, 1, 4, NULL, 0, 0},
     {"gathered_unix", OP(SENDV), CANCELS_OPS | CLOSES_FDS | UNIX, {DGRAM}, WAITS(PLAIN), 2, 0, 0, 0, 4, NULL, 0, 0},
+    {"gathered_zc", OP(SENDMSG_ZC) | OP(CLOSE), CANCELS_OPS | REUSES_FDS | SHUTS, {DGRAM}, WAITS(PLAIN), 2, 0, 3, 1, 4, NULL, 0, 0},
+    {"zc_unix", OP(SEND_ZC) | OP(SENDMSG_ZC), CANCELS_OPS | CLOSES_FDS | UNIX, {DGRAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
     {"twins", OP(RECV) | OP(TIMEOUT), TWINS | CANCELS_OPS | CANCELS_KEPT, {STREAM}, WAITS(PLAIN), 3, 1, 0, 0, 4, NULL, 0, 0},
     {"drains", OP(RECV) | OP(SEND) | OP(TIMEOUT) | OP(CONNECT) | OP(READABLE), DRAINS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
 };
@@ -494,7 +496,7 @@ static int interrupted(int32_t res) {
 // that found no room after a pause, or a poll.
 static int goes_again(const struct op *o, int32_t res) {
     if (o->paused) return res != -ECANCELED;
-    return has_data(o->opcode) && (interrupted(res) || res == -EAGAIN || (o->opcode == RATEV_SEND_ZC && res == -ENOMEM && !o->copied));
+    return has_data(o->opcode) && (interrupted(res) || res == -EAGAIN || (ZERO_COPY(o->opcode) && res == -ENOMEM && !o->copied));
 }
 
 // Whether the kernel has a request of op k's, but one that only keeps its bytes.
@@ -526,8 +528,8 @@ static int owner_of(const struct io_uring_sqe *s) {
             o->late |= o->cut;
             return k;
         }
-        int again = o->phase == INFLIGHT, zc = again && o->opcode == RATEV_SEND_ZC;
-        if ((again ? tagged : o->phase == QUEUED) && o->user == user && has_data(o->opcode) == tagged && (zc ? IORING_OP_SEND : OPS[o->opcode].op) == s->opcode) {
+        int again = o->phase == INFLIGHT, zc = again && ZERO_COPY(o->opcode);
+        if ((again ? tagged : o->phase == QUEUED) && o->user == user && has_data(o->opcode) == tagged && (zc ? COPIES[o->opcode] : OPS[o->opcode].op) == s->opcode) {
             CHECK(o->buf == NONE || s->addr == (uintptr_t)(W.bufs[o->buf].ptr + o->at), "op #%d is at another place of its lent buffer", k);
             CHECK(!OPS[o->opcode].position || o->fd < 0 || s->off == 7, "op #%d's file position is %lld", k, (long long)s->off);
             CHECK(o->opcode != RATEV_OPENAT || s->open_flags == (O_WRONLY | O_CLOEXEC), "op #%d opens with flags %x", k, s->open_flags);
@@ -577,7 +579,7 @@ static void push_op(uint32_t opcode, int fd, uint64_t user, uint64_t target_user
     int k = 0;
     while (W.ops[k].phase != FREE) k++;
     struct ratev_op op = {.user = user ? user : UINT64_C(1) << 32 | (uint32_t)(k + 1), .addr = target_user, .len = 2, .offset = 7, .opcode = opcode, .fd = fd};
-    struct { _Alignas(8) uint8_t b[2 + sizeof(struct ratev_dgram)]; } data;
+    struct { _Alignas(8) uint8_t b[2 * sizeof(struct ratev_piece) + sizeof(struct ratev_dgram)]; } data;
     memset(&data, 0, sizeof data);
     size_t len = 0;
     data.b[0] = SENT(k, 0), data.b[1] = SENT(k, 1);
@@ -591,8 +593,12 @@ static void push_op(uint32_t opcode, int fd, uint64_t user, uint64_t target_user
     case IN_TIME: len = 16; memcpy(data.b, (const int64_t[2]){0, 1000}, len); break;
     case IN_PATH: len = 2; memcpy(data.b, "f", 2); op.len = RATEV_O_WRITE; break;
     case IN_PIECES:
+    case IN_PIECES_META:
         len = 2 * sizeof(struct ratev_piece);
         for (int i = 0; i < 2; i++) memcpy(data.b + (size_t)i * sizeof(struct ratev_piece), &(struct ratev_piece){W.gathered[i].id, (uint64_t)k, 1}, sizeof(struct ratev_piece));
+        if (opcode == RATEV_SENDV) break;
+        memcpy(data.b + len, &(struct ratev_dgram){.peer = addr, .tos = 1}, sizeof(struct ratev_dgram));
+        len += sizeof(struct ratev_dgram);
         break;
     case OUT_STAT: op.len = 0; break;
     case EVENTS: op.len = opcode == RATEV_POLL ? POLL_MASK : op.len; break;
@@ -1072,7 +1078,7 @@ static void begin(void) {
     CHECK(W.driver > 0, "open gives %lld", (long long)W.driver);
     struct ratev_info info;
     if (sc->may & GAUGED) CHECK(ratev_driver_info(W.driver, &info, sizeof info) == sizeof info, "info fails");
-    for (int i = 0; i < 2 && sc->ops & OP(SENDV); i++) {
+    for (int i = 0; i < 2 && sc->ops & (OP(SENDV) | OP(SENDMSG_ZC)); i++) {
         CHECK(ratev_buf_alloc(W.driver, SLOTS, &W.gathered[i].id, &W.gathered[i].ptr) == 0, "buf_alloc fails");
         for (int k = 0; k < SLOTS; k++) W.gathered[i].ptr[k] = SENT(k, i);
     }

@@ -185,10 +185,11 @@ static void sends(struct req *r, int32_t *res) {
     CHECK(*res != -EPIPE || quiet, "%s raises SIGPIPE", op_name(r));
     const uint8_t *bytes = (const uint8_t *)(uintptr_t)r->sqe.addr;
     uint32_t len = r->sqe.len;
-    if (r->sqe.opcode == IORING_OP_SENDMSG) {
+    if (r->sqe.opcode == IORING_OP_SENDMSG || r->sqe.opcode == IORING_OP_SENDMSG_ZC) {
         const struct msghdr *m = (const struct msghdr *)bytes;
-        if (W.ops[r->op].opcode == RATEV_SENDV) {
-            CHECK(block_of(m->msg_iov) == r->block && m->msg_iovlen == 2 && !m->msg_name && !m->msg_control, "%s's iovecs", op_name(r));
+        int meta = W.ops[r->op].opcode == RATEV_SENDMSG_ZC;
+        if (meta || W.ops[r->op].opcode == RATEV_SENDV) {
+            CHECK(block_of(m->msg_iov) == r->block && m->msg_iovlen == 2 && block_of(m->msg_name) == (meta ? r->block : NONE) && block_of(m->msg_control) == (meta ? r->block : NONE), "%s's iovecs", op_name(r));
             for (int i = 0; i < 2; i++) {
                 CHECK(m->msg_iov[i].iov_base == W.gathered[i].ptr + r->op && m->msg_iov[i].iov_len == 1, "%s's piece %d is of other bytes", op_name(r), i);
                 CHECK(W.gathered[i].ptr[r->op] == SENT(r->op, i), "%s sends other bytes than those pushed", op_name(r));
@@ -280,7 +281,7 @@ static void polls(struct req *r, int32_t *res) {
 
 static void (*const EFFECTS[IORING_OP_LAST])(struct req *, int32_t *) = {
     [IORING_OP_READ] = receives, [IORING_OP_RECV] = receives, [IORING_OP_RECVMSG] = receives,
-    [IORING_OP_WRITE] = sends, [IORING_OP_SEND] = sends, [IORING_OP_SEND_ZC] = sends, [IORING_OP_SENDMSG] = sends,
+    [IORING_OP_WRITE] = sends, [IORING_OP_SEND] = sends, [IORING_OP_SEND_ZC] = sends, [IORING_OP_SENDMSG_ZC] = sends, [IORING_OP_SENDMSG] = sends,
     [IORING_OP_ACCEPT] = opens, [IORING_OP_OPENAT] = opens, [IORING_OP_CLOSE] = closes, [IORING_OP_STATX] = stats,
     [IORING_OP_SHUTDOWN] = shuts, [IORING_OP_POLL_ADD] = polls,
 };
@@ -313,7 +314,7 @@ struct kstep { int8_t req; const struct outcome *row; }; // row NULL: a POSTING 
 
 static int fits(const struct req *r, const struct outcome *o) {
     if (!(o->from & IN(r->state)) || (o->kind == FAULT && !W.faults) || (o->kind == VARIANT && !W.varies)) return 0;
-    if (o->op != r->sqe.opcode && (o->op != ANY || r->sqe.opcode == IORING_OP_SEND_ZC)) return 0;
+    if (o->op != ROW_OP(r->sqe.opcode) && (o->op != ANY || ROW_OP(r->sqe.opcode) == IORING_OP_SEND_ZC)) return 0;
     if (o->res == -EINTR && o->from != IN(SIGNALLED) && (where_of(&r->sqe) != WORKER || r->op == NONE)) return 0;
     if (r->op == NONE && r->sqe.opcode == IORING_OP_READ) return o->res == FULL && W.events;
     if (o->res == -EAGAIN && r->sqe.opcode != IORING_OP_ACCEPT) return only_tries(&r->sqe);

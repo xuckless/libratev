@@ -158,6 +158,7 @@ static const int32_t AT_END[RATEV_OPCODES] = {
     [RATEV_SHUTDOWN] = END_FAILS,
     [RATEV_POLL] = RATEV_POLL_READ,
     [RATEV_SENDV] = END_FAILS,
+    [RATEV_SENDMSG_ZC] = END_FAILS,
 };
 _Static_assert(sizeof(struct slice) == sizeof(WSABUF) && offsetof(struct slice, bytes) == offsetof(WSABUF, buf) && offsetof(struct slice, len) == offsetof(WSABUF, len),
                "a slice is a WSABUF");
@@ -739,31 +740,30 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
     case RATEV_RECV:
     case RATEV_RECV_DGRAM:
     case RATEV_SEND:
-    case RATEV_SEND_ZC: {
+    case RATEV_SEND_ZC:
+    case RATEV_SENDV: {
         if ((r = bind_port(h))) return r;
         io->buf = (WSABUF){(ULONG)io->len, (char *)io->bytes};
-        int sends = io->opcode == RATEV_SEND || io->opcode == RATEV_SEND_ZC;
-        return wsa_started(io->opcode, (sends ? WSASend(s, &io->buf, 1, NULL, 0, &io->ov, NULL)
+        struct pieces *p = io->opcode == RATEV_SENDV ? (struct pieces *)io->bytes : NULL;
+        int sends = io->opcode != RATEV_RECV && io->opcode != RATEV_RECV_DGRAM;
+        return wsa_started(io->opcode, (sends ? WSASend(s, p ? (WSABUF *)p->slices : &io->buf, p ? p->count : 1, NULL, 0, &io->ov, NULL)
                                               : WSARecv(s, &io->buf, 1, NULL, &io->flags, &io->ov, NULL)) == 0);
-    }
-    case RATEV_SENDV: {
-        struct pieces *p = (struct pieces *)io->bytes;
-        if ((r = bind_port(h))) return r;
-        return wsa_started(io->opcode, WSASend(s, (WSABUF *)p->slices, p->count, NULL, 0, &io->ov, NULL) == 0);
     }
     // SENDMSG and RECVMSG are SENDTO and RECVFROM: to_control refused any metadata at push, and
     // a SENDMSG to a connected socket's peer names none.
     case RATEV_SENDTO:
     case RATEV_RECVFROM:
     case RATEV_SENDMSG:
-    case RATEV_RECVMSG: {
+    case RATEV_RECVMSG:
+    case RATEV_SENDMSG_ZC: {
         // The head's sockaddr and its length stay put until the packet comes.
         struct head *head = (struct head *)io->bytes;
         if ((r = bind_port(h))) return r;
         io->buf = (WSABUF){(ULONG)io->len, (char *)io->bytes + OPCODES[io->opcode].head};
         struct sockaddr *addr = head->addr_len ? (struct sockaddr *)head->addr : NULL;
-        int sends = io->opcode == RATEV_SENDTO || io->opcode == RATEV_SENDMSG;
-        return wsa_started(io->opcode, (sends ? WSASendTo(s, &io->buf, 1, NULL, 0, addr, head->addr_len, &io->ov, NULL)
+        struct pieces *p = io->opcode == RATEV_SENDMSG_ZC ? (struct pieces *)(io->bytes + OPCODES[io->opcode].head) : NULL;
+        int sends = io->opcode != RATEV_RECVFROM && io->opcode != RATEV_RECVMSG;
+        return wsa_started(io->opcode, (sends ? WSASendTo(s, p ? (WSABUF *)p->slices : &io->buf, p ? p->count : 1, NULL, 0, addr, head->addr_len, &io->ov, NULL)
                                               : WSARecvFrom(s, &io->buf, 1, NULL, &io->flags, addr, (INT *)&head->addr_len, &io->ov, NULL)) == 0);
     }
     case RATEV_CONNECT: {

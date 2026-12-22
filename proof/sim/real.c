@@ -122,7 +122,7 @@ static void completed(struct req *r, int32_t res, uint32_t flags) {
     if (!r->busy) DIE("%s completes twice: %d, flags %x", name(r), res, flags);
     for (size_t o = 0; o < ROWS(OUTCOMES); o++) {
         const struct outcome *row = &OUTCOMES[o];
-        if ((row->op != r->op && (row->op != ANY || r->op == IORING_OP_SEND_ZC)) || !(row->from & r->states)) continue;
+        if ((row->op != ROW_OP(r->op) && (row->op != ANY || ROW_OP(r->op) == IORING_OP_SEND_ZC)) || !(row->from & r->states)) continue;
         if (row->flags != flags || (!(flags & IORING_CQE_F_NOTIF) && !is(row, r, res))) continue;
         outcomes_seen[o]++;
         next |= IN(row->next == POSTING && r->op == IORING_OP_CLOSE ? GONE : row->next);
@@ -187,6 +187,7 @@ static const struct { uint8_t op; uint32_t files; } ASKS[] = {
     {IORING_OP_RECV, 1u << TCP | 1u << UNIX | 1u << UDP},
     {IORING_OP_SEND, 1u << TCP | 1u << UNIX | 1u << UDP},
     {IORING_OP_SEND_ZC, 1u << TCP | 1u << UDP},
+    {IORING_OP_SENDMSG_ZC, 1u << TCP | 1u << UDP},
     {IORING_OP_RECVMSG, 1u << UDP | 1u << UNIX},
     {IORING_OP_SENDMSG, 1u << UDP | 1u << UNIX | 1u << FULL_DGRAM},
     {IORING_OP_POLL_ADD, 1u << TCP | 1u << UNIX | 1u << PIPE_IN | 1u << PIPE_OUT | 1u << LISTEN},
@@ -287,7 +288,7 @@ static void ask(int user) {
     case IORING_OP_WRITE: s->rw_flags = 0x100 /* RWF_NOSIGNAL */; s->off = (uint64_t)-1; break;
     case IORING_OP_SEND: case IORING_OP_SEND_ZC: s->msg_flags = MSG_NOSIGNAL; break;
     case IORING_OP_RECV: r->trunc = k == UDP && pick(2); s->msg_flags = r->trunc ? MSG_TRUNC : 0; break;
-    case IORING_OP_SENDMSG: case IORING_OP_RECVMSG:
+    case IORING_OP_SENDMSG: case IORING_OP_SENDMSG_ZC: case IORING_OP_RECVMSG:
         r->mem.msg.iov = (struct iovec){r->mem.msg.data, BYTES};
         r->mem.msg.hdr = (struct msghdr){.msg_iov = &r->mem.msg.iov, .msg_iovlen = 1};
         if (r->op == IORING_OP_RECVMSG) r->mem.msg.hdr.msg_name = &r->mem.msg.name, r->mem.msg.hdr.msg_namelen = sizeof r->mem.msg.name;

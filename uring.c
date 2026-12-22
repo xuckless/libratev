@@ -79,6 +79,7 @@ static const struct {
     // READABLE, with op->len's events.
     [RATEV_POLL] = {IORING_OP_POLL_ADD, 0, 0, 0},
     [RATEV_SENDV] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
+    [RATEV_SENDMSG_ZC] = {IORING_OP_SENDMSG_ZC, MSG_NOSIGNAL, 0, 0}, // 6.1; its CQEs are SEND_ZC's
 };
 _Static_assert(RATEV_POLL_READ == POLLIN && RATEV_POLL_WRITE == POLLOUT && RATEV_POLL_PEER_HUP == POLLRDHUP &&
                    RATEV_POLL_ERROR == POLLERR && RATEV_POLL_HUP == POLLHUP,
@@ -403,7 +404,7 @@ static struct io_uring_sqe *next_sqe(struct ratev_driver *d) {
 static const uint8_t ON_FD[RATEV_OPCODES] = {
     [RATEV_READ] = 1, [RATEV_WRITE] = 1, [RATEV_CONNECT] = 1, [RATEV_RECV] = 1, [RATEV_SEND] = 1, [RATEV_READABLE] = 1,
     [RATEV_SENDTO] = 1, [RATEV_RECVFROM] = 1, [RATEV_SEND_ZC] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_SENDMSG] = 1,
-    [RATEV_RECVMSG] = 1, [RATEV_STATX] = 1, [RATEV_POLL] = 1, [RATEV_SENDV] = 1,
+    [RATEV_RECVMSG] = 1, [RATEV_STATX] = 1, [RATEV_POLL] = 1, [RATEV_SENDV] = 1, [RATEV_SENDMSG_ZC] = 1,
 };
 
 static uint32_t *bucket_of(struct ratev_driver *d, uint64_t user) {
@@ -561,13 +562,18 @@ static inline __attribute__((always_inline)) void prepare(struct ratev_driver *d
         break;
     // The head's msghdr names its sockaddr and the payload after it.
     // SENDMSG's and RECVMSG's name their control messages too.
-    case IN_MSG: case OUT_MSG: case IN_META: case OUT_META: {
+    case IN_MSG: case OUT_MSG: case IN_META: case OUT_META: case IN_PIECES_META: {
         struct head *head = (struct head *)held->bytes;
         struct msg *m = (struct msg *)head->os;
         struct mhead *mh = held->msg == sizeof *mh ? (struct mhead *)held->bytes : NULL;
         m->iov = (struct iovec){held->bytes + held->msg, held->len};
         m->hdr = (struct msghdr){.msg_name = head->addr_len ? head->addr : NULL, .msg_namelen = (socklen_t)head->addr_len, .msg_iov = &m->iov, .msg_iovlen = 1,
                                  .msg_control = mh && mh->control_len ? mh->control : NULL, .msg_controllen = mh ? mh->control_len : 0};
+        if (GATHERS(op->opcode)) {
+            struct pieces *p = (struct pieces *)(held->bytes + held->msg);
+            m->hdr.msg_iov = (struct iovec *)p->slices;
+            m->hdr.msg_iovlen = p->count;
+        }
         sqe->addr = (uint64_t)(uintptr_t)&m->hdr;
         sqe->len = 1;
         break;
@@ -729,7 +735,10 @@ int backend_wait(struct shared *shared, uint32_t min_complete, uint32_t min_usec
     return first + rest;
 }
 
-// Submits the op with data `held` of `user` again, from the same bytes, a SEND_ZC as a plain SEND: 0
+// What sends a zero-copy op's bytes from a copy.
+static const uint8_t COPIES[RATEV_OPCODES] = {[RATEV_SEND_ZC] = IORING_OP_SEND, [RATEV_SENDMSG_ZC] = IORING_OP_SENDMSG};
+
+// Submits the op with data `held` of `user` again, from the same bytes, a zero-copy one from a copy: 0
 // if it went, else the op's result. -ECANCELED if its fd was closed, or it was cancelled, while no op
 // of it was in the kernel for that to find: the number may name another file by now. -ENOMEM if the
 // kernel didn't take it. Submitted with closes stopped, so none comes between the check and the
@@ -740,20 +749,21 @@ static __attribute__((cold, noinline)) int32_t resend(struct ratev_driver *d, ui
     struct io_uring_sqe *sqe = next_sqe(d);
     if (!sqe) return -RATEV_ENOMEM;
     struct again *again = &d->again[(uint32_t)user];
-    uint32_t opcode = held->opcode == RATEV_SEND_ZC ? RATEV_SEND : held->opcode;
+    uint32_t opcode = held->opcode;
     struct __kernel_timespec at;
     int32_t result = -RATEV_ECANCELED;
     lock_table();
     stop_closes();
     // An OPENAT has no fd for a close to take.
     if (opcode == RATEV_OPENAT || (!is_closing((int)held->op) && __atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes)) {
-        again->how = full ? how_on((int)held->op, held) : again->how == WAITS ? WAITS : TRIES;
+        again->how = full ? how_on((int)held->op, held) : again->how == WAITS && !COPIES[opcode] ? WAITS : TRIES;
         switch (again->how) {
         case WAITS:
         case TRIES:
             prepare(d, sqe, &(struct ratev_op){.user = user, .opcode = opcode, .fd = (int32_t)held->op, .len = again->len, .offset = again->offset}, held, again->how);
             // An interrupted connect goes on by itself: only one that blocks waits for that to end.
             if (opcode == RATEV_CONNECT) sqe->flags = IOSQE_ASYNC;
+            if (COPIES[opcode]) sqe->opcode = COPIES[opcode];
             break;
         case POLLS:
             *sqe = (struct io_uring_sqe){.opcode = IORING_OP_POLL_ADD, .fd = (int32_t)held->op, .poll32_events = POLLOUT, .user_data = user | DATA_TAG};
@@ -771,7 +781,7 @@ static __attribute__((cold, noinline)) int32_t resend(struct ratev_driver *d, ui
         // The queue goes in order, so anything left has this op last: it is taken back.
         result = d->sq_local_tail == __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE) ? 0 : -RATEV_ENOMEM;
         if (result) d->sq_local_tail--;
-        else if (held->opcode == RATEV_SEND_ZC) held->flags |= RATEV_MSG_COPIED;
+        else if (COPIES[opcode]) held->flags |= RATEV_MSG_COPIED;
         if (!result) d->waiting += again->how >= POLLS, d->pausing += again->how == PAUSES;
     }
     let_closes();
@@ -781,13 +791,14 @@ static __attribute__((cold, noinline)) int32_t resend(struct ratev_driver *d, ui
 
 // The ops whose completion says more than its result, or needs one made of what the kernel wrote.
 static const uint8_t REPORTS[RATEV_OPCODES] = {
-    [RATEV_SEND_ZC] = 1, [RATEV_RECVFROM] = 1, [RATEV_RECVMSG] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_STATX] = 1,
+    [RATEV_SEND_ZC] = 1, [RATEV_SENDMSG_ZC] = 1, [RATEV_RECVFROM] = 1, [RATEV_RECVMSG] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_STATX] = 1,
 };
 
 // Such an op's result, from the kernel's, and its flags for take_msg.
 static __attribute__((noinline)) int32_t report(struct held *held, int32_t result, uint32_t *flags) {
     switch (held->opcode) {
-    case RATEV_SEND_ZC: *flags = held->flags & RATEV_MSG_COPIED; break;
+    case RATEV_SEND_ZC:
+    case RATEV_SENDMSG_ZC: *flags = held->flags & RATEV_MSG_COPIED; break;
     // Its sender and truncation, and a RECVMSG's control messages, from the msghdr the kernel wrote back.
     case RATEV_RECVFROM:
     case RATEV_RECVMSG: {
@@ -856,7 +867,7 @@ int backend_reap(struct shared *shared, struct ratev_done *out, size_t cap) {
             // ends with a signal both when a cancel sends it one, and when the kernel woke the worker for
             // a reason of its own: resend tells which. Nothing was done yet, so it goes again
             // (CONTRACT.md §8, "Interrupted ops").
-            int unpinned = held->opcode == RATEV_SEND_ZC && result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED);
+            int unpinned = COPIES[held->opcode] && result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED);
             // A datagram that found no room, and one that waited for some here, aren't done either.
             enum how how = d->again[(uint32_t)user].how;
             int full = how == TRIES && result == -RATEV_EAGAIN, waited = how >= POLLS && result != -RATEV_ECANCELED;

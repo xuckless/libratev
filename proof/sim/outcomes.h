@@ -53,6 +53,7 @@ static const struct kop {
     [IORING_OP_SENDMSG] = {"SENDMSG", WAITING, POLLED, 1, ADDR},
     [IORING_OP_RECVMSG] = {"RECVMSG", WAITING, POLLED, 1, ADDR},
     [IORING_OP_SEND_ZC] = {"SEND_ZC", WAITING, POLLED, 1, ADDR},
+    [IORING_OP_SENDMSG_ZC] = {"SENDMSG_ZC", WAITING, POLLED, 1, ADDR},
     [IORING_OP_OPENAT] = {"OPENAT", COMING, WORKER, 0, ADDR},
     [IORING_OP_FSYNC] = {"FSYNC", COMING, WORKER, 1, NO_MEM},
     [IORING_OP_STATX] = {"STATX", COMING, WORKER, 1, OFF},
@@ -65,6 +66,8 @@ static const struct kop {
 enum { FULL = 0x10000, SHORT, LONG, NEW_FD, MASK };
 #define ERESTARTSYS 512 // the kernel's own: EINTR, where a system call returns it
 #define ANY 255 // every opcode but SEND_ZC, whose rows are its own
+// The rows' opcode for an SQE's: a SENDMSG_ZC ends as a SEND_ZC does (one function in the kernel's net.c).
+#define ROW_OP(op) ((op) == IORING_OP_SENDMSG_ZC ? IORING_OP_SEND_ZC : (op))
 
 // Whether every scenario tries a row, or only as one of its `faults`, or only if it VARIES: another
 // count, where the driver does nothing else with it.
