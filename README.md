@@ -35,6 +35,7 @@ probe, and 151 mutants of the code and the contracts must each fail their proof.
 | Part | State |
 |---|---|
 | `common.c`: handles, owner threads, the fd bitmap, push's checks, held data, the buffer pool, take, lent buffers, close | **proved**: 44 functions, contracts and every memory access, overflow and cast (`-wp-rte`) |
+| One owner per block (no block of the pool in two places, freed twice, or lost), of the real `common.c` with what WP trusts (`realloc`'s growth, failed allocations, drain, fork) | **checked, not proved**: every sequence of calls, of any length, in a tiny scope: up to 2 drivers, 2 users or 4 lent buffers ([bounds](docs/DRIVER_PROOFS.md#ownership-every-sequence-in-a-small-scope)), 39 mutants caught |
 | `socket.c`: addresses and control messages to and from the OS's (glibc's layouts) | **proved**: 6 functions, glibc's `__cmsg_nxthdr` among them |
 | `held_slot`, `lent_room` (they `realloc`), `take_returns`' frame | **trusted**, with the reason, and in the Eva run |
 | `open`, the `push` wrappers, `drain`, the locks, the socket helpers, `posix.c`, `version.c` | **Eva** only: no contract, every alarm explained |
@@ -94,7 +95,7 @@ them and `make test` runs each against [examples/smoke.c](examples/smoke.c): eig
 - [DEQUE.md](docs/DEQUE.md): the work-stealing deque of ids for a runtime's run queues: API, proofs, numbers
 
 The proofs and checks, all in the Makefile: `make prove`, `make prove-vacuity`, `make mutants` (in the
-`framac/frama-c:33.0` image: `proof/box.sh make prove prove-vacuity mutants`), `make eva`, `make sim`, `make genmc`, `make fuzz`.
+`framac/frama-c:33.0` image: `proof/box.sh make prove prove-vacuity mutants`), `make eva`, `make scope`, `make sim`, `make genmc`, `make fuzz`.
 
 ## Status
 

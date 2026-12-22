@@ -167,6 +167,8 @@ uint32_t *closes_of(int fd);
 #define CLASSES 21
 #define SPARE_BYTES (4u << 20)
 #define SPARES 256
+// The entries a held or lent table starts with: it doubles from there (held_slot, lent_room).
+#define FIRST_CAP 64
 
 // An op with data's held bytes: the OS has them (IN_OS); its completion was reaped but the OS
 // still reads them (NOTIFYING: a SEND_ZC until its notification); or the OS let go (FREED),

@@ -84,6 +84,15 @@ jobs:
       - name: make prove-vacuity
         run: make prove-vacuity
 
+  # Every sequence of calls in a tiny scope over the real common.c (proof/scope.c), and its mutants.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: make scope
+        run: make scope
+
   # The kqueue backend (kqueue.c).
   macos:
     runs-on: macos-latest

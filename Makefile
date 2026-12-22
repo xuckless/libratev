@@ -10,6 +10,7 @@
 #   make mutants          check that each mutant of proof/mutants.tsv fails its proof
 #   (the three in the framac/frama-c:33.0 image: proof/box.sh make prove prove-vacuity mutants)
 #   make eva              run Frama-C/Eva over the files with no kernel ring (proof/eva.c)
+#   make scope            run every sequence of calls in a tiny scope over common.c, and its mutants
 #   make sim              explore uring.c against a simulated io_uring, and its mutants (proof/sim)
 #   make sim-names        the same, checking that states the explorer takes for one behave as one
 #   make sim-real         check the simulated kernel's table against this machine's
@@ -209,6 +210,14 @@ eva: | $(OUT)
 	sed -n '/ANALYSIS SUMMARY/,/have been proven/p' $(OUT)/eva.log
 	grep -Eq '^  $(EVA_ALARMS) alarms generated' $(OUT)/eva.log || { echo "eva: not $(EVA_ALARMS) alarms: triage the change"; exit 1; }
 
+# Every sequence of calls in a tiny scope over the real common.c, with one owner checked for each
+# block after every call (proof/scope.c): each of SCOPES to its end, then shallower under ASan and
+# UBSan, then the mutants it must catch.
+scope: | $(OUT)
+	proof/scope.sh $(OUT) run
+	CC=$(FUZZ_CC) proof/scope.sh $(OUT) san
+	CC=$(FUZZ_CC) proof/scope.sh $(OUT) mutants
+
 # The real uring.c, common.c and posix.c over a simulated kernel (docs/DRIVER_PROOFS.md, "The
 # simulated kernel"): every sequence of calls and of the kernel's choices up to each scenario's bounds,
 # then each row of proof/sim/mutants.tsv must fail. SIM_PAR at once, each up to 500 MB.
@@ -238,4 +247,4 @@ $(OUT):
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all install examples test fuzz prove prove-vacuity mutants eva sim sim-names sim-real genmc clean
+.PHONY: all install examples test fuzz prove prove-vacuity mutants eva scope sim sim-names sim-real genmc clean

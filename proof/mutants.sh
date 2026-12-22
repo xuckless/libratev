@@ -16,11 +16,7 @@ while IFS='	' read -r name fct expect old new; do
     case "$name" in ''|'#'*) continue;; esac
     m=$out/$name; mkdir -p "$m"
     cp -r ./*.c ./*.h ./Makefile ./proof "$m"/
-    OLD=$old NEW=$new perl -0777 -e '
-        ($o, $n) = map { s/\\n/\n/gr } @ENV{qw(OLD NEW)};
-        for $f (@ARGV) { open F, "<", $f or die; $t{$f} = <F>; $c += () = $t{$f} =~ /\Q$o\E/g; $in = $f if $t{$f} =~ /\Q$o\E/ }
-        die "pattern found $c times\n" if $c != 1;
-        $t{$in} =~ s/\Q$o\E/$n/; open F, ">", $in or die; print F $t{$in}' "$m/common.c" "$m/socket.c" "$m/deque.c" $(find "$m/proof/include" -name '*.h') ||
+    sh proof/edit.sh "$old" "$new" "$m/common.c" "$m/socket.c" "$m/deque.c" $(find "$m/proof/include" -name '*.h') ||
         { echo "$name: bad pattern"; bad=1; rm -rf "$m"; continue; }
     # Every run's list empty but the row's: the run is named by the prefix, Typed with none.
     run=PROVE_FCT

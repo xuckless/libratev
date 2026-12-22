@@ -61,14 +61,14 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | `enqueue` | proved (split) | Stage 1. |
 | `pooled`, `unpool`, `lend`, `lend_out`, `unlend`, `ratev_buf_free`, `ratev_driver_take_buf`, `ratev_driver_take_buf_msg`, `free_returns`, `shut`, `destroy`, `ratev_driver_close` | proved (Typed) | Stages 2 and 3. |
 | `free_lent`, `ratev_buf_alloc`, `take_buf_held`, `drain_closed` | proved (split) | Stage 3. |
-| `held_slot`, `lent_room` | trusted, Eva | They grow a table with `realloc`, which WP doesn't follow. |
-| `take_returns` | trusted, Eva | Its drain is `free_returns`', proved; what keeps every other driver's invariant is a frame Alt-Ergo couldn't follow in time. Other threads' pushes are GenMC's (`returns.c`). |
+| `held_slot`, `lent_room` | trusted, Eva, checked in a small scope | They grow a table with `realloc`, which WP doesn't follow. [`make scope`](#ownership-every-sequence-in-a-small-scope) runs them, growth and failure. |
+| `take_returns` | trusted, Eva, checked in a small scope | Its drain is `free_returns`', proved; what keeps every other driver's invariant is a frame Alt-Ergo couldn't follow in time. Other threads' pushes are GenMC's (`returns.c`). |
 | `ratev_buf_return` | Eva, GenMC | Another thread's push onto a driver's return stack: a compare-and-swap loop, which WP's sequential model can't follow. |
 | `ratev_driver_open` | Eva | Its table stores were never put under contract: the proved functions assume what open sets up (`table_ok`). |
 | `ratev_driver_push`, `ratev_driver_push_buf`, `ratev_driver_push_buf_at` | Eva | `owned`, then `push`: both proved, the wrappers not. |
 | `push_now`, `ratev_driver_drain` | Eva | Drain loops over waits and reaps of the backend, which have no contract. |
 | `watch_forks` | Eva | One call to `pthread_atfork`. |
-| `forked` | none | A fork handler: driver_test's `forks`. |
+| `forked` | none, checked in a small scope | A fork handler: driver_test's `forks`, and `make scope`. |
 | `lock_table`, `unlock_table` | Eva | A pthread mutex (an SRW lock on Windows): threads are TSan's, GenMC's and the tests'. |
 
 ### socket.c
@@ -446,6 +446,58 @@ would need a model of each first, so neither is in the run. Their hooks into `co
 contracts, the ring's atomics are GenMC's (`ring.c`, `wake.c`), and both run under the tests and the fuzzer with
 ASan and UBSan. `kqueue.c` and `iocp.c` are other OSes', as are `socket.c`'s and `posix.c`'s branches for them.
 
+## Ownership: every sequence in a small scope
+
+No proof here says that a block has one owner ([What is left](#what-is-left), 2: open). `make scope` checks it, of the
+parts WP trusts too. It is **not a proof**: it says nothing
+beyond the scope below. `proof/scope.c` compiles the real `common.c` against a backend that is a list of ops, and runs
+**every** sequence of calls, breadth first. After each call it walks the driver's tables and checks that
+
+- every live `malloc` block has exactly one owner: the handle table, a held slot, a lent entry, a spare's place, a
+  return stack's node; or, once its driver closed or the process forked, none, if it was the OS's or a caller's then;
+- every op the OS has still has its slot, with the same bytes, and an input's bytes are as push left them;
+- `SHARED_OK`, but for what only WP can say (validity, separation), and more: the whole free list, the pool's byte
+  count, the return stack's ids in order;
+- the call's result, the lent ids and the pointers are what the contract says, from a model of it kept beside; no id is
+  given out twice.
+
+The calls: open, close and reopen; fork, going on in the child; push, `push_buf` and `push_buf_at` of SEND, RECV,
+SEND_ZC and RECVFROM; the OS completing an op, with success or an error, and a SEND_ZC's completion and notification in
+either order, with their reap; `take`, `take_msg`, `take_buf`, `take_buf_msg`; `buf_alloc` in two pool classes;
+`buf_free` and `buf_return` of live, stale and doubled ids, `buf_return` from another thread too (between calls, not
+during one: races are GenMC's); drain, while all ops end, one at a time, or none before the deadline. Each call is run
+again with each of its allocations failing, and with the queue full. In each new state it also makes the calls that must be
+refused: another thread's, a closed handle's, a forged id's, another driver's id, another user of a held slot.
+
+**The scope.** Two states that differ only in block addresses and serials are one state, so a search can end. These did:
+each covers every sequence of calls **of any length** within its bounds.
+
+| Scope | Drivers | Users | Ops | Buffers lent at once | Returned by another thread, not yet freed | States | Calls |
+|---|---|---|---|---|---|---|---|
+| `ops` | 1 | 2 | SEND, RECV, SEND_ZC, RECVFROM | 1 | 1 | 85,146 | 5.3 M |
+| `lent` | 1 | 2 | SEND, RECV, SEND_ZC | 2 | 1 | 1,677,207 | 127.0 M |
+| `returns` | 1 | 1 | SEND, RECV, SEND_ZC | 2 | 3 | 935,652 | 51.5 M |
+| `table` | 1 | 1 | RECV, SEND_ZC | 4, a full table, and one refused | 0 | 1,655,079 | 101.0 M |
+| `drivers` | 2 | 1 each | RECV | 1 each | 1 each | 1,062,878 | 61.5 M |
+
+That is 5.4 million states and 346 million calls, in two to three minutes on five cores (the ASan
+stage and the mutants take one to three more). No state needs more than 24 calls to reach. The tables are smaller than the driver's, so that growth, a full table and a full pool are within a few calls: they start at 1 entry (`FIRST_CAP`, 64),
+hold at most 4 (`RATEV_MAX_HELD`, 2^20), and the pool keeps 2 blocks a class (`SPARES`, 256) and 384 bytes
+(`SPARE_BYTES`, 4 MiB). One fault a call, never two. `make scope` then runs each scope 9 calls deep under ASan and
+UBSan, where a read of a freed block shows even if no table does.
+
+What makes merging states sound: `scrub()` overwrites every field no call may read, so a read of one changes a result;
+and each slot's next serial is checked to be above all it gave, so only an id's being live or dead matters.
+
+**Mutants.** 39 changes to `common.c` (`proof/scope_mutants.tsv`), all caught within 7 calls: a slot not cleared, a block
+put in the pool twice or in the wrong class, bytes lent without a release, a freed buffer's held slot left, growth that
+doesn't zero, a failed growth taken for a slot, a full table grown, nodes lost, close freeing what the OS has. Two
+survived the first version, and each was a hole in the checker: it never asked for a buffer past a full table, and did
+not notice close freeing the bytes of an op the OS had.
+
+**Found.** One bug, in `forked()` before it landed: it dropped a driver without keeping its last serial, so the child's
+next driver on that slot gave out the parent's ids again, and a lease from before the fork could free another's buffer.
+
 ## How the proofs were checked
 
 A proof can pass for the wrong reason. Each claim above passed three checks:
@@ -740,8 +792,10 @@ In the order it will be done:
    before it lends its bytes (above), so no step puts a block in two places. Stating that as an invariant takes a
    pairwise `\separated` over the held table, the lent table and the spare stacks, a quantifier over two indexes in
    every goal; the whole-list invariants of stage 3 (`lend`, above), which quantify over one index, already made
-   goals of functions that never touch the list time out at 60 s. So it is not tried. A route that might fit is a
-   ghost owner per block, written by the few functions that move one, so each goal reads one owner, not every pair.
+   goals of functions that never touch the list time out at 60 s.
+   **Open, with an attempt kept.** [`make scope`](#ownership-every-sequence-in-a-small-scope) checks it up to a bound. A proof
+   by a ghost owner per block, written by the few functions that move one, so that each goal reads one owner and not
+   every pair, is on the branch `ownership-proof`, unmerged: every goal proved on 2.7, but its mutants were not rerun there.
 
 Not planned for WP: `uring.c`, `epoll.c`, `kqueue.c` and `iocp.c` talk to the kernel through structs that would need
 modelling first (`uring.c` is explored instead, [below](#the-simulated-kernel)), and the concurrent parts are a model checker's (GenMC, [below](#concurrency-the-lock-free-code-under-genmc)), not WP's.

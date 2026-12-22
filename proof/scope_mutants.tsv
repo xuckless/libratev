@@ -1,0 +1,40 @@
+# name	old	new: one change to common.c that `make scope` must catch (docs/DRIVER_PROOFS.md, "Ownership"; \n is a newline)
+release_keeps	    held->bytes = NULL;\n	
+release_before	    uint8_t *bytes = held->bytes;\n    if (held->lent) d->lent[held->lent - 1].phase = LENT;	    uint8_t *bytes = held->bytes;
+unpool_twice	    unpool(d, bytes, k);\n	    unpool(d, bytes, k);\n    unpool(d, bytes, k);\n
+unpool_class	unpool(d, own, held->class);	unpool(d, own, held->class + 1);
+unpool_none	    if (own) unpool(d, own, held->class);\n	
+unpool_full	d->spares[k] == SPARES ||	d->spares[k] > SPARES ||
+unpool_count	    d->spare_bytes += size;\n	
+pooled_keeps	--d->spares[k]];	d->spares[k] - 1];
+lend_held	uint8_t *own = release(d, held);\n    uint32_t index	uint8_t *own = held->lent ? release(d, held) : held->bytes;\n    uint32_t index
+lend_serial	    d->lent_serial = d->lent_serial % LENT_SERIALS + 1;\n	
+lend_next	    d->lent_free = next != LENT_NONE && d->lent[next].phase == UNLENT ? next : LENT_NONE;	    d->lent_free = LENT_NONE;
+unlend_lost	    d->lent_free = index;\n	
+free_held_slot	    if (held) release(d, held);\n	
+free_busy	    if (held && held->phase != FREED) return -RATEV_EBUSY;\n	
+free_stale	&& l->serial == ID_SERIAL(id) ?	?
+free_slot	|| ID_SLOT(id) != d->slot) return	) return
+take_notifying	if (held->phase != FREED) return -RATEV_EBUSY;\n    //@ assert held_ok(d, (uint32_t)user) && \separated	if (held->phase == IN_OS) return -RATEV_EBUSY;\n    //@ assert held_ok(d, (uint32_t)user) && \separated
+push_over	    if (held && held->bytes) return -RATEV_EEXIST;\n	
+push_held_buf	    if (lent && lent->phase == HELD) return -RATEV_EBUSY;\n	
+push_long	    if (lent && (at > lent->size || len > lent->size - at)) return -RATEV_EINVAL;\n	
+push_at_long	|| len > lent->size - at)	|| len > lent->size)
+hold_no_lent	        d->lent[h.lent - 1].phase = HELD;\n	
+held_zero	        memset(grown + d->held_cap, 0, (cap - d->held_cap) * sizeof *grown);\n	
+held_cap	        d->held_cap = cap;\n	
+held_fail	        if (!grown) return NULL;\n        memset	        if (!grown) return d->held;\n        memset
+lent_cap	    d->lent_cap = cap;\n	
+lent_last	.next = i + 1 < cap ?	.next = i < cap ?
+lent_head	    d->lent_free = (uint32_t)d->lent_cap;\n	    d->lent_free = 0;\n
+lent_full	cap <= RATEV_MAX_HELD ? realloc	cap ? realloc
+returns_one	        r = next;\n	        r = NULL;\n
+returns_node	        free_node(r);\n        r = next;	        r = next;
+returns_kept	__atomic_exchange_n(&table[d->slot].returns, then, __ATOMIC_ACQUIRE)	__atomic_load_n(&table[d->slot].returns, __ATOMIC_ACQUIRE)
+close_os	if (h->bytes && h->phase == FREED) {	if (h->bytes) {
+close_leak	if (h->bytes && h->phase == FREED) {	if (0) {
+close_spares	for (uint32_t j = 0; j < d->spares[k]; j++) {	for (uint32_t j = 1; j < d->spares[k]; j++) {
+returns_never	    take_returns(d, NULL);\n	
+close_serial	    uint32_t slot = d->slot;\n    lent_serials[slot] = d->lent_serial;\n	    uint32_t slot = d->slot;\n
+drain_running	if (d->held[i].phase == FREED) {	if (d->held[i].phase != IN_OS) {
+fork_serial	that the parent has lent.\n        lent_serials[slot] = d->lent_serial;	that the parent has lent.

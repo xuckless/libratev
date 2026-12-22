@@ -610,7 +610,7 @@ int ratev_driver_notify(int64_t handle) {
 static struct held *held_slot(struct shared *d, uint64_t user) {
     uint32_t index = (uint32_t)user;
     if (index >= d->held_cap) {
-        size_t cap = d->held_cap ? d->held_cap : 64;
+        size_t cap = d->held_cap ? d->held_cap : FIRST_CAP;
         while (cap <= index) cap *= 2;
         struct held *grown = realloc(d->held, cap * sizeof *grown);
         if (!grown) return NULL;
@@ -716,7 +716,7 @@ static struct lent *lent_of(struct shared *d, uint64_t id) {
 */
 static int lent_room(struct shared *d) {
     if (d->lent_free != LENT_NONE) return 0;
-    size_t cap = d->lent_cap ? 2 * d->lent_cap : 64;
+    size_t cap = d->lent_cap ? 2 * d->lent_cap : FIRST_CAP;
     struct lent *grown = cap <= RATEV_MAX_HELD ? realloc(d->lent, cap * sizeof *grown) : NULL;
     if (!grown) return -RATEV_ENOMEM;
     for (size_t i = d->lent_cap; i < cap; i++) {
