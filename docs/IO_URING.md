@@ -49,6 +49,16 @@ Before is main at 9a8b0b7, after is 2.7 on it. 2.6 itself, in the same rounds: 6
 
 **Since then (3.0).** The fixes of d7f1d72 (no busy wait, no result of a signal's, no lost Unix datagram) and the list that makes a CLOSE fast ([NERFS.md](NERFS.md) #33, #34) took some of it back. Same bench and batch, user cycles per op, medians, before those changes and at 3d8dbd8: NOP 66 → 69, RECV 141 → 160, SEND 151 → 174, POLL 66 → 97. Of that, the CLOSE's list is 8 a RECV or SEND and 25 a POLL.
 
+**Won back (2026-12-22).** Growing the tables, and the results that need more than the CQE says, now stand apart from the path that every op takes, and an op's record is written once, in place. Medians of 5 interleaved rounds, user cycles per op at 32 a batch, before d7f1d72 → before this → now:
+
+| | NOP | RECV | RECV, lent | SEND | SEND, lent | POLL |
+|---|---|---|---|---|---|---|
+| before d7f1d72 (1acb00c) | 63.9 | 138.3 | 142.0 | 149.5 | 145.1 | 64.9 |
+| before this (9fa07d2) | 67.9 | 160.1 | 163.0 | 175.8 | 166.4 | 97.6 |
+| now | 65.8 | 145.6 | 144.7 | 154.2 | 153.2 | 92.2 |
+
+What is left, 2–6% (a POLL 42%), pays for the fast CLOSE and the correct waits. Tried and dropped: a way past `check_addr` for plain bytes, which gained nothing.
+
 **What it was.** Push handed the datagram head room, `struct mhead` (512 bytes), to `fill` by value: every op with data copied 512 bytes, which only SENDMSG and RECVMSG read. And `enqueue` took the op by value: the copy loads the fd and opcode, two stores of the caller a moment before, as one word, which can't be forwarded from either. Both go by pointer now. The profile is flat after it (`push` 23%, `take` 13%, `owned` 13%, `reap` 11% of a lent RECV). The rounds below this table's were taken on 2.6, before the fixes between it and 2.7.
 
 **Measured and rejected:**

@@ -52,6 +52,7 @@ or harness is dropped meanwhile.
 
 | Since | Functions | What has run |
 |---|---|---|
+| Leaner hot path | `common.c`: `reaped`, `check_len` (reads its row in place), `free_returns` (kept apart); `common.h`: `let_go`, new, which `reaped`'s mutants now change. `uring.c`: `backend_room`, `backend_queue`, `backend_reap`, `list`, `next_sqe`; new there: `grow`, `fresh_sqe`, `report` | `make prove` of `let_go`, `reaped`, `check_len` and `held_of` (96 of 96 goals). For `uring.c`, `make sim` and its mutants. |
 | The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
 | `make scope` (f1ca553) | `common.c`: `held_slot`, `lent_room`, whose contracts are trusted | Their tables' first size got a name, `FIRST_CAP`; no code changed. |
 | Closes side by side | `common.c`: `any_driver_fd`, `mark_driver_fds`, `keep_driver_fd` (atomic accesses), `check_opcode` (no lock), `ratev_driver_open`, `ratev_driver_close`; new there: `open_clear` | The contracts are unchanged; `check_opcode`'s and close's still allow the lock to be assigned. `make genmc`'s new harness, `closes`, and its mutants ran; the others did not. |
@@ -574,8 +575,8 @@ clause at the point it must hold, so its failing is the clause's.
 | `held_bound` | `held_of` | `index <= cap` | two memory accesses, ensures (10/13) |
 | `held_free` | `held_of` | accept a free slot (NULL bytes) | ensures (9/10) |
 | `release_phase` | `release` | a lent buffer back to UNLENT, not LENT | ensures, an assert (48/50) |
-| `reaped_phase` | `reaped` | mark the op IN_OS, not FREED | ensures (34/35) |
-| `reaped_result` | `reaped` | record `result + 1` | ensures, a signed overflow (34/36) |
+| `reaped_phase` | `let_go` | mark the op IN_OS, not FREED | ensures (34/35) |
+| `reaped_result` | `let_go` | record `result + 1` | ensures, a signed overflow (34/36) |
 | `arrived_cap` | `arrived` | don't cap at the buffer's length | ensures (8/10) |
 | `arrived_output` | `arrived` | count an input op's result | ensures (11/12) |
 | `class_off_by_one` | `class_of` | one class higher | ensures (13/14) |

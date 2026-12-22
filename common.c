@@ -1069,11 +1069,11 @@ static int check_user(uint64_t user, enum way way) {
 #define EINVAL64 (-(int64_t)RATEV_EINVAL)
 static int64_t check_len(const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
     uint32_t head = OPCODES[op->opcode].head;
-    const struct kind *k = &KINDS[OPCODES[op->opcode].data];
-    if ((id && !k->plain) || data_len < k->tail) return EINVAL64;
-    size_t len = id ? data_len : k->room ? k->room : k->way == OUTWARD ? op->len : k->way == INWARD ? data_len - k->tail : 0;
-    if (len > RATEV_MAX_DATA - head || (k->exact && len != k->exact)) return EINVAL64;
-    return !id && k->way == INWARD && data_len && !data ? EINVAL64 : (int64_t)len;
+    enum data kind = OPCODES[op->opcode].data;
+    if ((id && !KINDS[kind].plain) || data_len < KINDS[kind].tail) return EINVAL64;
+    size_t len = id ? data_len : KINDS[kind].room ? KINDS[kind].room : KINDS[kind].way == OUTWARD ? op->len : KINDS[kind].way == INWARD ? data_len - KINDS[kind].tail : 0;
+    if (len > RATEV_MAX_DATA - head || (KINDS[kind].exact && len != KINDS[kind].exact)) return EINVAL64;
+    return !id && KINDS[kind].way == INWARD && data_len && !data ? EINVAL64 : (int64_t)len;
 }
 
 /*@ predicate path_ok(uint8_t *path, integer len) =

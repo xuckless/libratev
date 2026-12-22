@@ -214,7 +214,7 @@ Groups:
 
 - **What:** on io_uring, the driver keeps a list, per fd number, of the ops with data and the polls in flight, and a CLOSE cancels each by its user. A READABLE or a POLL has a record of its own for that, found by a hash of its user for a CANCEL.
 - **Protects against:** a CLOSE whose cost grows with every op the ring has pending: the kernel's cancel by fd goes through all of them. One ring, one RECV per fd, µs a CLOSE at 16,384 / 65,536 / 262,144 / 524,288 / 1,000,000 pending: 506 / 3,217 / 49,346 / 102,208 / 190,694 with the cancel by fd, 5.9 / 25 / 107 / 207 / 375 with the list; POLLs much the same.
-- **Cost:** user cycles per op, push to take, 32 a batch: recv 153 → 161, send 167 → 175, a POLL 73 → 97. *Memory:* 12 bytes per fd number up to the highest used, 16 more per held slot, 36 to 72 per poll in flight.
+- **Cost:** user cycles per op, push to take, 32 a batch: recv 153 → 161, send 167 → 175, a POLL 73 → 97. The path around it was then made leaner ([IO_URING.md](IO_URING.md), "Won back"): a recv costs 146 now, a send 154, a POLL 92. *Memory:* 12 bytes per fd number up to the highest used, 16 more per held slot, 36 to 72 per poll in flight.
 - **Still not constant:** the kernel looks a cancel up in a hash of at most 256 buckets, so past some 10,000 pending ops on one ring a CLOSE grows with them, some 500 times slower than before. More rings divide it.
 - **Where:** `list`, `unlist`, `cut_off` in `uring.c`.
 - **To reverse:** a kernel whose cancel by fd is a lookup.

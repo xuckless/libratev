@@ -122,7 +122,7 @@ fuzz: $(OUT)/driver_fuzz
 # remembered. PROVE_FCT is each function whose contract WP checks; the rest of common.c is
 # trusted (docs/DRIVER_PROOFS.md names each part and why).
 PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
-	release reaped ratev_driver_notify ratev_buf_bytes ratev_driver_take ratev_driver_take_msg take_held pooled unpool \
+	release let_go reaped ratev_driver_notify ratev_buf_bytes ratev_driver_take ratev_driver_take_msg take_held pooled unpool \
 	unlend ratev_buf_free lend lend_out ratev_driver_take_buf ratev_driver_take_buf_msg free_returns shut destroy ratev_driver_close \
 	check_opcode check_user check_len check_path check_flags push hold \
 	ratev_driver_wait_min ratev_driver_wait ratev_driver_reap ratev_driver_poll write_info ratev_driver_info

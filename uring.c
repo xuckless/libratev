@@ -385,12 +385,16 @@ static uint32_t free_sqes(struct ratev_driver *d) {
     return d->sq_entries - (d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE));
 }
 
-// Takes the next SQE, or NULL if the queue is full.
-static struct io_uring_sqe *next_sqe(struct ratev_driver *d) {
-    if (!free_sqes(d)) return NULL;
+// The next SQE, zeroed: one is free.
+static inline struct io_uring_sqe *fresh_sqe(struct ratev_driver *d) {
     struct io_uring_sqe *sqe = &d->sqes[d->sq_local_tail & d->sq_mask];
     memset(sqe, 0, sizeof *sqe);
     return sqe;
+}
+
+// Or NULL if the queue is full.
+static struct io_uring_sqe *next_sqe(struct ratev_driver *d) {
+    return free_sqes(d) ? fresh_sqe(d) : NULL;
 }
 
 // A CLOSE takes two SQEs: the cancel that cuts its fd's ops off, then the close.
@@ -487,8 +491,9 @@ static __attribute__((cold, noinline)) int grow(struct ratev_driver *d, const st
 int backend_room(struct shared *shared, const struct ratev_op *op) {
     struct ratev_driver *d = (struct ratev_driver *)shared;
     if (free_sqes(d) <= (uint32_t)OPCODES[op->opcode].closes) return -RATEV_EBUSY;
-    int polls = OPS[op->opcode].op == IORING_OP_POLL_ADD && d->polls_free == END;
-    return d->again_cap < shared->held_cap || (uint32_t)op->fd >= d->fds_cap || polls ? grow(d, op) : 0;
+    int fds = (uint32_t)op->fd >= d->fds_cap && (uint32_t)op->fd < KEPT_FDS && ON_FD[op->opcode];
+    int polls = d->polls_free == END && OPS[op->opcode].op == IORING_OP_POLL_ADD;
+    return d->again_cap < shared->held_cap || fds || polls ? grow(d, op) : 0;
 }
 
 // How `op` goes first. SENDTO and SENDMSG are datagrams; a SEND's socket is asked once, until the
@@ -625,8 +630,7 @@ static __attribute__((cold, noinline)) struct io_uring_sqe *cut_off(struct ratev
 
 void backend_queue(struct shared *shared, const struct ratev_op *op, struct held *held) {
     struct ratev_driver *d = (struct ratev_driver *)shared;
-    struct io_uring_sqe *sqe = next_sqe(d);
-    if (OPCODES[op->opcode].closes) sqe = cut_off(d, op->fd);
+    struct io_uring_sqe *sqe = OPCODES[op->opcode].closes ? cut_off(d, op->fd) : fresh_sqe(d); // room found it free
     enum how how = WAITS;
     int fd = ON_FD[op->opcode] ? op->fd : -1;
     uint32_t closes = fd >= 0 ? __atomic_load_n(closes_of(fd), __ATOMIC_RELAXED) : 0;

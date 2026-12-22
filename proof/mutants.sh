@@ -1,7 +1,7 @@
 #!/bin/sh
 # Mutation check of the WP proofs (docs/DRIVER_PROOFS.md, "Mutants"). Each row of TABLE
 # (name, function, expected verdict, old, new; tab-separated, \n a newline in old and new) is
-# one change to common.c, socket.c, deque.c or a proof header (the one file the old text is in): OUT/name
+# one change to common.c, common.h, socket.c, deque.c or a proof header (the one file the old text is in): OUT/name
 # gets a copy of the sources with it, and `make prove` of that one function, in the Bytes model if it is
 # written bytes:function, split if split:function, socket.c's run if socket:function, deque.c's if
 # deque:function. killed: some goal failed, as it
@@ -16,7 +16,7 @@ while IFS='	' read -r name fct expect old new; do
     case "$name" in ''|'#'*) continue;; esac
     m=$out/$name; mkdir -p "$m"
     cp -r ./*.c ./*.h ./Makefile ./proof "$m"/
-    sh proof/edit.sh "$old" "$new" "$m/common.c" "$m/socket.c" "$m/deque.c" $(find "$m/proof/include" -name '*.h') ||
+    sh proof/edit.sh "$old" "$new" "$m/common.c" "$m/common.h" "$m/socket.c" "$m/deque.c" $(find "$m/proof/include" -name '*.h') ||
         { echo "$name: bad pattern"; bad=1; rm -rf "$m"; continue; }
     # Every run's list empty but the row's: the run is named by the prefix, Typed with none.
     run=PROVE_FCT

@@ -13,8 +13,8 @@ held_bound	held_of	killed	index < d->held_cap &&	index <= d->held_cap &&
 held_free	held_of	killed	 && d->held[index].bytes &&	 &&
 release_phase	release	killed	.phase = LENT;	.phase = UNLENT;
 release_class	take_held	killed	unpool(d, own, held->class)	unpool(d, own, class_of(held->len))
-reaped_phase	reaped	killed	held->phase = FREED;	held->phase = IN_OS;
-reaped_result	reaped	killed	held->result = result;	held->result = result + 1;
+reaped_phase	let_go	killed	held->phase = FREED;	held->phase = IN_OS;
+reaped_result	let_go	killed	held->result = result;	held->result = result + 1;
 arrived_cap	arrived	killed	return n < held->len ? n : held->len;	return n;
 arrived_output	arrived	killed	held->output && held->result > 0	held->result > 0
 class_off_by_one	class_of	killed	return 64 - zeros - MIN_SHIFT;	return 65 - zeros - MIN_SHIFT;
@@ -30,8 +30,8 @@ user_bound	check_user	killed	(uint32_t)user >= RATEV_MAX_HELD)	(uint32_t)user > 
 len_lent	check_len	killed	if ((id && !k.plain) || data_len < k.tail)	if (data_len < k.tail)
 len_tail	check_len	killed	op->len : k.way == INWARD ? data_len - k.tail : 0;	op->len : k.way == INWARD ? data_len : 0;
 len_head	check_len	killed	if (len > RATEV_MAX_DATA - head ||	if (len > RATEV_MAX_DATA ||
-len_exact	check_len	killed	 || (k.exact && len != k.exact)) return	) return
-len_null	check_len	killed	return !id && k.way == INWARD && data_len && !data ? EINVAL64	return !id && k.way == INWARD && !data_len && !data ? EINVAL64
+len_exact	check_len	killed	 || (KINDS[kind].exact && len != KINDS[kind].exact)) return	) return
+len_null	check_len	killed	return !id && KINDS[kind].way == INWARD && data_len && !data ? EINVAL64	return !id && KINDS[kind].way == INWARD && !data_len && !data ? EINVAL64
 path_last	check_path	killed	return nul == len - 1 ? 0	return nul >= len - 1 ? 0
 path_max	check_path	killed	if (!len || len > RATEV_FILE_PATH_MAX)	if (!len || len > RATEV_FILE_PATH_MAX + 1)
 flags_known	check_flags	killed	return !(flags & ~(RATEV_O_READ | O_WRITES | O_MAKES)) &&	return

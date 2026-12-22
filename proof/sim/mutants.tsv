@@ -16,7 +16,7 @@ f186468_two_notifies	wake	    if (min_complete && max_ns) {	    if (1) {
 421b9ce_kept_users	twins	sqe->addr = op->addr == NOTIFY_USER || TAGGED(op->addr) || target == POLL_USER ? CUT_USER : op->addr;	sqe->addr = op->addr;
 421b9ce_statx_cwd	files	        if (op->fd < 0) sqe->fd = -1;\n	
 421b9ce_eintr	cuts	(unpinned || result == -RATEV_EINTR ||	(unpinned ||
-012f10f_passed_fds	datagrams	            if (held->opcode == RATEV_RECVMSG && result >= 0) close_rights((struct mhead *)held->bytes);\n	
+012f10f_passed_fds	datagrams	        if (result >= 0) close_rights((struct mhead *)held->bytes);\n	
 012f10f_not_cloexec	datagrams	{IORING_OP_RECVMSG, MSG_CMSG_CLOEXEC, 0, 0}	{IORING_OP_RECVMSG, 0, 0, 0}
 65f1623_sigpipe	streams	(op->opcode == RATEV_WRITE ? write_flags : 0)	0
 # Found by the simulator.
@@ -48,10 +48,10 @@ zc_not_sent_again	zc	int unpinned = 	int unpinned = 0 &&
 zc_sent_again_twice	zc_refused	&& result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED);	&& result == -RATEV_ENOMEM;
 zc_left_in_queue	zc_refused	        if (result) d->sq_local_tail--;\n        else if (held	        if (!result && held
 zc_not_copied	zc	held->flags |= RATEV_MSG_COPIED;	held->flags |= 0;
-zc_freed_early	zc	        if (held && held->notifs > 0) held->phase = NOTIFYING;\n	
+zc_freed_early	zc	            if (held->notifs > 0) held->phase = NOTIFYING;\n	
 zc_never_freed	zc	--zc->notifs == 0 && zc->phase == NOTIFYING	--zc->notifs == 0 && zc->phase == IN_OS
-zc_notified_first	zc	        if (held && held->notifs > 0) held->phase = NOTIFYING;	        if (held && held->notifs) held->phase = NOTIFYING;	            if (zc && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;	            if (zc && zc->notifs && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;
-zc_lent_freed_early	lent	        if (held && held->notifs > 0) held->phase = NOTIFYING;\n	
+zc_notified_first	zc	            if (held->notifs > 0) held->phase = NOTIFYING;	            if (held->notifs) held->phase = NOTIFYING;	            if (zc && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;	            if (zc && zc->notifs && --zc->notifs == 0 && zc->phase == NOTIFYING) zc->phase = FREED;
+zc_lent_freed_early	lent	            if (held->notifs > 0) held->phase = NOTIFYING;\n	
 zc_leaks_from_close	zc	        if (h->bytes && h->phase == FREED) {	        if (h->bytes) {
 # Seeded: wakes and waits.
 wake_owed_lost	wake	            else owed |= __atomic_exchange_n(&d->wake, WAKE_NONE, __ATOMIC_ACQ_REL) == WAKE_OWED;	            else owed = __atomic_exchange_n(&d->wake, WAKE_NONE, __ATOMIC_ACQ_REL) == WAKE_OWED;
@@ -73,12 +73,12 @@ reap_skips_one	streams	    __atomic_store_n(d->cq_head, head, __ATOMIC_RELEASE);
 untagged	twins	held ? op->user | DATA_TAG : op->user;	op->user;
 taken_after_twin	twins	        struct held *held = TAGGED(cqe->user_data) ? held_of(&d->shared, user) : NULL;	        struct held *held = held_of(&d->shared, user);
 cancel_untagged	streams	            sqe->addr |= DATA_TAG;\n	
-statx_raw	files	            result = sizeof(struct ratev_stat);\n	
-dgram_uncut	datagrams	            result = (int32_t)held->len;\n	
-dgram_silent	datagrams	            flags = RATEV_MSG_TRUNC;\n            result	            result
-recvmsg_silent	datagrams	            flags = m->hdr.msg_flags & MSG_TRUNC ? RATEV_MSG_TRUNC : 0;	            flags = 0;
-recvfrom_stale_sender	datagrams	            h->addr_len = (int32_t)m->hdr.msg_namelen;	            h->addr_len = 0;
-failed_recvmsg_closes	recvmsg	 && result >= 0) close_rights	) close_rights
+statx_raw	files	        return sizeof(struct ratev_stat);\n	
+dgram_uncut	datagrams	        return (int32_t)held->len;	        return result;
+dgram_silent	datagrams	        *flags = RATEV_MSG_TRUNC;\n        return	        return
+recvmsg_silent	datagrams	        *flags = m->hdr.msg_flags & MSG_TRUNC ? RATEV_MSG_TRUNC : 0;	        *flags = 0;
+recvfrom_stale_sender	datagrams	        h->addr_len = (int32_t)m->hdr.msg_namelen;	        h->addr_len = 0;
+failed_recvmsg_closes	recvmsg	if (result >= 0) close_rights	if (1) close_rights
 # Seeded: submission.
 close_uncut	cuts	id != END || by_fd;) {	by_fd;) {
 close_soft_link	files	IOSQE_IO_HARDLINK	IOSQE_IO_LINK
