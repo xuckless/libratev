@@ -320,6 +320,7 @@ struct shared *backend_open(uint32_t entries, int *err) {
     }
     probe_write_flags();
     d->shared.fds[RING] = fd;
+    d->polls_free = END;
     d->features = on;
     d->min_wait = (params.features & IORING_FEAT_MIN_TIMEOUT) && !NO_MIN_WAIT();
     size_t sq_size = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
@@ -428,9 +429,16 @@ static inline struct fd_ops *ops_of(struct ratev_driver *d, int fd, uint32_t clo
 // Puts op `id` in the list `f` of its fd, if it has one; unlist takes it out, maybe of the list of an
 // older file, which `fds` has forgotten.
 static inline void list(struct ratev_driver *d, struct fd_ops *f, uint32_t id, int fd, uint32_t closes) {
-    *link_of(d, id) = (struct link){.fd = fd, .closes = closes, .next = f ? f->first : END, .prev = END};
-    if (f && f->first != END) link_of(d, f->first)->prev = id;
-    if (f) f->first = id;
+    struct link *l = link_of(d, id);
+    l->fd = fd;
+    l->closes = closes;
+    l->next = l->prev = END;
+    if (!f) return;
+    if (f->first != END) {
+        l->next = f->first;
+        link_of(d, f->first)->prev = id;
+    }
+    f->first = id;
 }
 
 static inline void unlist(struct ratev_driver *d, uint32_t id) {
@@ -440,9 +448,9 @@ static inline void unlist(struct ratev_driver *d, uint32_t id) {
     else if ((uint32_t)l->fd < d->fds_cap && d->fds[l->fd].closes == l->closes + 1 && d->fds[l->fd].first == id) d->fds[l->fd].first = l->next;
 }
 
-int backend_room(struct shared *shared, const struct ratev_op *op) {
-    struct ratev_driver *d = (struct ratev_driver *)shared;
-    if (free_sqes(d) <= (uint32_t)OPCODES[op->opcode].closes) return -RATEV_EBUSY;
+// Makes room for what `op` needs kept. Apart: it is rare, and room runs for every push.
+static __attribute__((cold, noinline)) int grow(struct ratev_driver *d, const struct ratev_op *op) {
+    struct shared *shared = &d->shared;
     if (d->again_cap < shared->held_cap) {
         struct again *grown = realloc(d->again, shared->held_cap * sizeof *grown);
         if (!grown) return -RATEV_ENOMEM;
@@ -458,7 +466,7 @@ int backend_room(struct shared *shared, const struct ratev_op *op) {
         d->fds = grown;
         d->fds_cap = cap;
     }
-    if (OPS[op->opcode].op == IORING_OP_POLL_ADD && (!d->polls_cap || d->polls_free == END)) {
+    if (OPS[op->opcode].op == IORING_OP_POLL_ADD && d->polls_free == END) {
         uint32_t old = d->polls_cap, cap = old ? old * 2 : 64;
         struct poll *grown = realloc(d->polls, cap * sizeof *grown);
         if (!grown) return -RATEV_ENOMEM;
@@ -474,6 +482,13 @@ int backend_room(struct shared *shared, const struct ratev_op *op) {
         d->polls_free = old;
     }
     return 0;
+}
+
+int backend_room(struct shared *shared, const struct ratev_op *op) {
+    struct ratev_driver *d = (struct ratev_driver *)shared;
+    if (free_sqes(d) <= (uint32_t)OPCODES[op->opcode].closes) return -RATEV_EBUSY;
+    int polls = OPS[op->opcode].op == IORING_OP_POLL_ADD && d->polls_free == END;
+    return d->again_cap < shared->held_cap || (uint32_t)op->fd >= d->fds_cap || polls ? grow(d, op) : 0;
 }
 
 // How `op` goes first. SENDTO and SENDMSG are datagrams; a SEND's socket is asked once, until the
@@ -619,7 +634,11 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
     if (held) {
         held->op = (uint32_t)op->fd;
         how = how_first(op, f);
-        d->again[(uint32_t)op->user] = (struct again){.offset = op->offset, .len = (uint32_t)op->len, .how = how};
+        struct again *again = &d->again[(uint32_t)op->user];
+        again->offset = op->offset;
+        again->len = (uint32_t)op->len;
+        again->pause = 0;
+        again->how = how;
         list(d, f, (uint32_t)op->user, fd, closes);
     }
     prepare(d, sqe, op, held, how);
@@ -747,6 +766,46 @@ static __attribute__((cold, noinline)) int32_t resend(struct ratev_driver *d, ui
     return result;
 }
 
+// The ops whose completion says more than its result, or needs one made of what the kernel wrote.
+static const uint8_t REPORTS[RATEV_OPCODES] = {
+    [RATEV_SEND_ZC] = 1, [RATEV_RECVFROM] = 1, [RATEV_RECVMSG] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_STATX] = 1,
+};
+
+// Such an op's result, from the kernel's, and its flags for take_msg.
+static __attribute__((noinline)) int32_t report(struct held *held, int32_t result, uint32_t *flags) {
+    switch (held->opcode) {
+    case RATEV_SEND_ZC: *flags = held->flags & RATEV_MSG_COPIED; break;
+    // Its sender and truncation, and a RECVMSG's control messages, from the msghdr the kernel wrote back.
+    case RATEV_RECVFROM:
+    case RATEV_RECVMSG: {
+        struct head *h = (struct head *)held->bytes;
+        struct msg *m = (struct msg *)h->os;
+        h->addr_len = (int32_t)m->hdr.msg_namelen;
+        *flags = m->hdr.msg_flags & MSG_TRUNC ? RATEV_MSG_TRUNC : 0;
+        if (held->opcode == RATEV_RECVFROM) break;
+        ((struct mhead *)held->bytes)->control_len = (uint32_t)m->hdr.msg_controllen;
+        // A failed one's control bytes are an earlier op's.
+        if (result >= 0) close_rights((struct mhead *)held->bytes);
+        break;
+    }
+    // MSG_TRUNC made its result the datagram's whole length: cut to the buffer, and flagged.
+    case RATEV_RECV_DGRAM:
+        if (result <= (int64_t)held->len) break;
+        *flags = RATEV_MSG_TRUNC;
+        return (int32_t)held->len;
+    // Its statx, as the ratev_stat that take copies out.
+    case RATEV_STATX: {
+        if (result < 0) break;
+        struct statx sx;
+        memcpy(&sx, held->bytes, sizeof sx);
+        memcpy(held->bytes, &(struct ratev_stat){sx.stx_size}, sizeof(struct ratev_stat));
+        return sizeof(struct ratev_stat);
+    }
+    default: break;
+    }
+    return result;
+}
+
 int backend_reap(struct shared *shared, struct ratev_done *out, size_t cap) {
     struct ratev_driver *d = (struct ratev_driver *)shared;
     uint32_t head = *d->cq_head;
@@ -792,34 +851,12 @@ int backend_reap(struct shared *shared, struct ratev_done *out, size_t cap) {
             d->pausing -= how == PAUSES;
             if ((unpinned || result == -RATEV_EINTR || full || waited) && !(result = resend(d, user, held, full))) continue;
         }
-        if (held && held->opcode == RATEV_SEND_ZC) flags = held->flags & RATEV_MSG_COPIED;
-        // A RECVFROM's or RECVMSG's sender and truncation, and a RECVMSG's control messages, from
-        // the msghdr the kernel wrote back.
-        if (held && (held->opcode == RATEV_RECVFROM || held->opcode == RATEV_RECVMSG)) {
-            struct head *h = (struct head *)held->bytes;
-            struct msg *m = (struct msg *)h->os;
-            h->addr_len = (int32_t)m->hdr.msg_namelen;
-            flags = m->hdr.msg_flags & MSG_TRUNC ? RATEV_MSG_TRUNC : 0;
-            if (held->opcode == RATEV_RECVMSG) ((struct mhead *)held->bytes)->control_len = (uint32_t)m->hdr.msg_controllen;
-            // A failed one's control bytes are an earlier op's.
-            if (held->opcode == RATEV_RECVMSG && result >= 0) close_rights((struct mhead *)held->bytes);
-        }
-        // MSG_TRUNC made a RECV_DGRAM's result the datagram's whole length: cut to the buffer,
-        // and flagged.
-        if (held && held->opcode == RATEV_RECV_DGRAM && result > (int64_t)held->len) {
-            flags = RATEV_MSG_TRUNC;
-            result = (int32_t)held->len;
-        }
-        // A STATX's statx, as the ratev_stat that take copies out.
-        if (held && held->opcode == RATEV_STATX && result >= 0) {
-            struct statx sx;
-            memcpy(&sx, held->bytes, sizeof sx);
-            memcpy(held->bytes, &(struct ratev_stat){sx.stx_size}, sizeof(struct ratev_stat));
-            result = sizeof(struct ratev_stat);
-        }
-        if (held) unlist(d, (uint32_t)user);
-        if (held) reaped(&d->shared, user, result, flags);
-        if ((uint32_t)cqe->user_data == POLL_USER) {
+        if (held) {
+            if (REPORTS[held->opcode]) result = report(held, result, &flags);
+            unlist(d, (uint32_t)user);
+            let_go(held, result, flags);
+            if (held->notifs > 0) held->phase = NOTIFYING;
+        } else if ((uint32_t)cqe->user_data == POLL_USER) {
             uint32_t k = (uint32_t)(cqe->user_data >> 32);
             struct poll *p = &d->polls[k];
             user = p->user;
@@ -829,7 +866,6 @@ int backend_reap(struct shared *shared, struct ratev_done *out, size_t cap) {
             p->next = d->polls_free;
             d->polls_free = k;
         }
-        if (held && held->notifs > 0) held->phase = NOTIFYING;
         out[n++] = (struct ratev_done){.user = user, .result = result, .flags = cqe->flags};
     }
     // Behind the head, `waited` says the same of every CQE to come, and never laps it.

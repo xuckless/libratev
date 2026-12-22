@@ -551,7 +551,7 @@ int64_t ratev_driver_open(uint32_t entries) {
     return handle;
 }
 
-static void free_returns(struct shared *d, struct returned *then);
+static __attribute__((cold, noinline)) void free_returns(struct shared *d, struct returned *then); // apart: every call looks for returns, few find any
 
 // Close's drain: the owner goes first, so other threads give back no more, then the stack is
 // drained and left CLOSED. Apart from shut for the proof: in a small context the prover sees that
@@ -1069,11 +1069,11 @@ static int check_user(uint64_t user, enum way way) {
 #define EINVAL64 (-(int64_t)RATEV_EINVAL)
 static int64_t check_len(const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
     uint32_t head = OPCODES[op->opcode].head;
-    const struct kind k = KINDS[OPCODES[op->opcode].data];
-    if ((id && !k.plain) || data_len < k.tail) return EINVAL64;
-    size_t len = id ? data_len : k.room ? k.room : k.way == OUTWARD ? op->len : k.way == INWARD ? data_len - k.tail : 0;
-    if (len > RATEV_MAX_DATA - head || (k.exact && len != k.exact)) return EINVAL64;
-    return !id && k.way == INWARD && data_len && !data ? EINVAL64 : (int64_t)len;
+    const struct kind *k = &KINDS[OPCODES[op->opcode].data];
+    if ((id && !k->plain) || data_len < k->tail) return EINVAL64;
+    size_t len = id ? data_len : k->room ? k->room : k->way == OUTWARD ? op->len : k->way == INWARD ? data_len - k->tail : 0;
+    if (len > RATEV_MAX_DATA - head || (k->exact && len != k->exact)) return EINVAL64;
+    return !id && k->way == INWARD && data_len && !data ? EINVAL64 : (int64_t)len;
 }
 
 /*@ predicate path_ok(uint8_t *path, integer len) =
@@ -1372,9 +1372,7 @@ struct held *reaped(struct shared *d, uint64_t user, int32_t result, uint32_t fl
     struct held *held = held_of(d, user);
     if (!held) return NULL;
     //@ assert held_ok(d, (uint32_t)user);
-    held->phase = FREED;
-    held->result = result;
-    held->flags = flags | (ZC_COPIES && held->opcode == RATEV_SEND_ZC ? RATEV_MSG_COPIED : 0);
+    let_go(held, result, flags | (ZC_COPIES && held->opcode == RATEV_SEND_ZC ? RATEV_MSG_COPIED : 0));
     //@ assert held_ok(d, (uint32_t)user);
     /*@ assert \forall integer j; 0 <= j < d->held_cap && j != (uint32_t)user ==> d->held[j] == \at(d->held[j], Pre); */
     //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);

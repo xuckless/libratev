@@ -414,6 +414,17 @@ struct shared *owned(int64_t handle);
 */
 struct held *held_of(struct shared *d, uint64_t user);
 
+// What reaped does to an op's held slot, for a backend that has it at hand.
+/*@ requires \valid(held);
+    assigns held->phase, held->result, held->flags;
+    ensures held->phase == FREED && held->result == result && held->flags == flags;
+*/
+static inline void let_go(struct held *held, int32_t result, uint32_t flags) {
+    held->phase = FREED;
+    held->result = result;
+    held->flags = flags;
+}
+
 // Records that the completion of the op with data under `user` was reaped with `result`
 // and, for an op that reports them, `flags` (RATEV_MSG_TRUNC),
 // so take may free its bytes. Backends call it only for that op's own completion. Gives
