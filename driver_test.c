@@ -1082,6 +1082,43 @@ static int accepted(int64_t d, int listener) {
     return results[0];
 }
 
+// Several ACCEPTs in one wait, as CONTRACT.md §8 advises a busy listener: each connection goes to one of
+// them, and those left over say -EAGAIN at once.
+static void accepts_together(int64_t d) {
+    enum { CLIENTS = 3, ACCEPTS = 4 };
+    struct ratev_addr at = address(RATEV_AF_INET, NULL);
+    int listener = ratev_listen(&at, sizeof at, 16), clients[CLIENTS], fds[CLIENTS], n = 0;
+    CHECK("accepts together: address", ratev_local_addr(listener, &at, sizeof at), 0);
+    struct call calls[ACCEPTS];
+    int32_t results[ACCEPTS], taken[ACCEPTS];
+    for (int i = 0; i < CLIENTS; i++) {
+        clients[i] = ratev_socket(RATEV_AF_INET);
+        calls[i] = (struct call){.op = {.opcode = RATEV_CONNECT, .fd = clients[i]}, .in = &at, .in_len = sizeof at};
+    }
+    run(d, calls, CLIENTS, results, taken);
+    for (int i = 0; i < CLIENTS; i++) CHECK("accepts together: connect", results[i], 0);
+    // More rounds than one only where a connection reaches the listener late (accepted's comment).
+    while (n < CLIENTS) {
+        calls[0] = (struct call){.op = {.opcode = RATEV_READABLE, .fd = listener}};
+        run(d, calls, 1, results, taken);
+        for (int i = 0; i < ACCEPTS; i++) calls[i] = (struct call){.op = {.opcode = RATEV_ACCEPT, .fd = listener}};
+        run(d, calls, ACCEPTS, results, taken);
+        int before = n;
+        for (int i = 0; i < ACCEPTS; i++) {
+            CHECK("accepts together: a connection or none", (results[i] >= 0 && n < CLIENTS) || results[i] == -RATEV_EAGAIN, 1);
+            if (results[i] >= 0 && n < CLIENTS) fds[n++] = results[i];
+        }
+        CHECK("accepts together: one at least", n > before, 1);
+        if (n == before) break;
+    }
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < i; j++) CHECK("accepts together: each its own", fds[i] != fds[j], 1);
+        CHECK("accepts together: close", ratev_close(fds[i]), 0);
+    }
+    for (int i = 0; i < CLIENTS; i++) CHECK("accepts together: close", ratev_close(clients[i]), 0);
+    CHECK("accepts together: close", ratev_close(listener), 0);
+}
+
 // Stream sockets of each family: listen, CONNECT, ACCEPT, a round trip, and the addresses.
 static void streams(int64_t d) {
     static const struct {
@@ -3710,6 +3747,7 @@ int main(void) {
     owns_data(d);
     unwatched_beside_slot_zero(d);
     tcp_round_trip(d);
+    accepts_together(d);
     streams(d);
     half_close(d);
     shared_listeners(d);
