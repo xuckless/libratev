@@ -7,6 +7,7 @@
 // it does more than end. "kernel" is the Linux source, by file; "man" its man page.
 #include <errno.h>
 #include <linux/io_uring.h>
+#include <poll.h>
 #include <stdint.h>
 #include <sys/socket.h>
 
@@ -106,6 +107,7 @@ static const struct outcome {
     {IORING_OP_CLOSE, IN(COMING), 0, 0, POSTING, ALWAYS, "man close(2)"},
     {IORING_OP_TIMEOUT, RUNS, -ETIME, 0, GONE, ALWAYS, "man io_uring_prep_timeout(3)"},
     {IORING_OP_POLL_ADD, RUNS, MASK, 0, GONE, ALWAYS, "man io_uring_prep_poll_add(3)"},
+    {IORING_OP_POLL_ADD, RUNS, POLLERR | POLLHUP, 0, GONE, VARIANT, "man poll(2): both come unasked"},
     {IORING_OP_SENDMSG, RUNS, FULL, 0, GONE, ALWAYS, "man sendmsg(2)"},
     {IORING_OP_SENDMSG, RUNS, -EPIPE, 0, GONE, FAULT, "man sendmsg(2)"},
     {IORING_OP_RECVMSG, RUNS, FULL, 0, GONE, ALWAYS, "man recvmsg(2)"},

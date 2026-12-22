@@ -259,11 +259,18 @@ static void shuts(struct req *r, int32_t *res) {
     CHECK(r->sqe.len == SHUT_WR, "a SHUTDOWN of other halves than those pushed");
 }
 
+// What sim.c's POLLs ask for: not READABLE's.
+#define POLL_MASK (RATEV_POLL_WRITE | RATEV_POLL_PEER_HUP)
+static void polls(struct req *r, int32_t *res) {
+    (void)res;
+    CHECK(r->sqe.poll32_events == (W.ops[r->op].opcode == RATEV_POLL ? POLLOUT | POLLRDHUP : POLLIN) && !r->sqe.len, "%s waits for %x", op_name(r), r->sqe.poll32_events);
+}
+
 static void (*const EFFECTS[IORING_OP_LAST])(struct req *, int32_t *) = {
     [IORING_OP_READ] = receives, [IORING_OP_RECV] = receives, [IORING_OP_RECVMSG] = receives,
     [IORING_OP_WRITE] = sends, [IORING_OP_SEND] = sends, [IORING_OP_SEND_ZC] = sends, [IORING_OP_SENDMSG] = sends,
     [IORING_OP_ACCEPT] = opens, [IORING_OP_OPENAT] = opens, [IORING_OP_CLOSE] = closes, [IORING_OP_STATX] = stats,
-    [IORING_OP_SHUTDOWN] = shuts,
+    [IORING_OP_SHUTDOWN] = shuts, [IORING_OP_POLL_ADD] = polls,
 };
 
 // ---- Completions ------------------------------------------------------------------------
@@ -320,7 +327,7 @@ static void complete(struct kstep k) {
     if (o) {
         W.faults -= o->kind == FAULT;
         int len = r->op == NONE ? 0 : W.ops[r->op].len;
-        res = o->res == FULL ? len : o->res == SHORT ? 1 : o->res == LONG ? len + 1 : o->res == MASK ? POLLIN : o->res == NEW_FD ? 0 : o->res;
+        res = o->res == FULL ? len : o->res == SHORT ? 1 : o->res == LONG ? len + 1 : o->res == MASK ? (int32_t)r->sqe.poll32_events : o->res == NEW_FD ? 0 : o->res;
         flags = o->flags;
         next = o->next;
         NOTE("  kernel: %s", op_name(r));

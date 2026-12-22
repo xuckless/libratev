@@ -74,3 +74,12 @@ close_leaks_spares	streams	            free_block(d->spare[k * SPARES + j]);	   
 shutdown_halves	streams	sqe->len = (uint32_t)SHUT_NATIVE(op->len);	sqe->len = (uint32_t)op->len;
 push_at_ignored	lent	uint8_t *bytes = lent ? lent->bytes + at : pooled(d, k);	uint8_t *bytes = lent ? lent->bytes : pooled(d, k);
 zc_sent_again_from_start	lent	    sqe->addr = (uint64_t)(uintptr_t)held->bytes;\n    sqe->len = (uint32_t)held->len;	    sqe->addr = (uint64_t)(uintptr_t)(held->lent ? d->shared.lent[held->lent - 1].bytes : held->bytes);\n    sqe->len = (uint32_t)held->len;
+# Seeded: 2.8.
+poll_mask	polls	sqe->poll32_events = POLL_EVENTS(op);	sqe->poll32_events = POLLIN;
+poll_error_first	wake	    // Also after an error: what	    if (waited < 0) return waited;\n    // Also after an error: what
+poll_error_hides	polls	return got || waited >= 0 ? got : waited;	return waited >= 0 ? got : waited;
+poll_error_lost	wake	return got || waited >= 0 ? got : waited;	return got;
+poll_blocks	timed	int waited = backend_wait(d, min_complete, min_usec, max_ns);	int waited = backend_wait(d, min_complete, min_usec, -1);
+gauge_keeps_wake	wake_gauged	uint32_t want = d->rewake ? 0 : min_complete;	uint32_t want = min_complete;
+gauge_blocks_ready	wake_gauged	__atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head < want;	1; want += __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head >= want;
+gauge_unsubmitted	timed_gauged	free_sqes(d) < d->sq_entries || 	

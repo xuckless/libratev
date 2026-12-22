@@ -92,6 +92,8 @@ enum may {
     ONE_BY_ONE = 256, // reaps one at a time too
     VARIES = 512,    // the kernel's short counts and ends of file too
     UNIX = 1024,     // addresses are Unix ones, not IPv4
+    POLLS_TOO = 2048, // ratev_driver_poll beside wait and reap
+    GAUGED = 4096,   // the driver's clock of blocked time runs (ratev_driver_info)
 };
 struct bound { uint32_t min, usec; int64_t ns; };
 static const struct bound PLAIN[] = {{0, 0, -1}, {1, 0, -1}}, POLLS[] = {{0, 0, -1}, {1, 0, -1}, {2, 0, -1}, {1, 0, 0}},
@@ -117,10 +119,13 @@ static const struct scenario {
     {"zc_close", OP(SEND_ZC) | OP(CLOSE), REUSES_FDS | SHUTS, {STREAM}, WAITS(PLAIN), 3, 0, 1, 1, 4, NULL, 0, 0},
     {"zc_close_refused", OP(SEND_ZC) | OP(CLOSE), REUSES_FDS, {STREAM}, WAITS(PLAIN), 2, 0, 3, 1, 4, NULL, 0, 0},
     {"zc_drain", OP(SEND_ZC) | OP(RECV), DRAINS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
-    {"wake", OP(NOP), 0, {0}, WAITS(POLLS), 2, 3, 1, 0, 4, NULL, 0, -2u},
-    {"wake_eventfd", OP(NOP), SHUTS, {0}, WAITS(POLLS), 2, 3, 1, 0, 4, "msg_ring", 0, -2u},
-    {"timed", OP(NOP) | OP(RECV), 0, {STREAM}, WAITS(TIMED), 2, 1, 1, 0, 4, NULL, 0, 0},
-    {"timed_old", OP(NOP) | OP(RECV), 0, {STREAM}, WAITS(TIMED), 2, 1, 1, 0, 4, NULL, 1, 0},
+    {"wake", OP(NOP), POLLS_TOO, {0}, WAITS(POLLS), 2, 3, 1, 0, 4, NULL, 0, -2u},
+    {"wake_eventfd", OP(NOP), SHUTS | POLLS_TOO, {0}, WAITS(POLLS), 2, 3, 1, 0, 4, "msg_ring", 0, -2u},
+    {"wake_gauged", OP(NOP) | OP(POLL), POLLS_TOO | GAUGED, {STREAM}, WAITS(POLLS), 2, 3, 1, 0, 4, NULL, 0, -2u},
+    {"timed", OP(NOP) | OP(RECV), POLLS_TOO, {STREAM}, WAITS(TIMED), 2, 1, 1, 0, 4, NULL, 0, 0},
+    {"timed_old", OP(NOP) | OP(RECV), POLLS_TOO, {STREAM}, WAITS(TIMED), 2, 1, 1, 0, 4, NULL, 1, 0},
+    {"timed_gauged", OP(NOP) | OP(RECV), POLLS_TOO | GAUGED, {STREAM}, WAITS(TIMED), 2, 1, 1, 0, 4, NULL, 0, 0},
+    {"polls", OP(POLL) | OP(READABLE) | OP(RECV) | OP(CLOSE), POLLS_TOO | ONE_BY_ONE | VARIES | CANCELS_OPS | REUSES_FDS | SHUTS, {STREAM}, WAITS(PLAIN), 2, 1, 1, 1, 2, NULL, 0, 0},
     {"overflow", OP(NOP) | OP(SEND_ZC), ONE_BY_ONE, {STREAM}, WAITS(PLAIN), 3, 1, 1, 0, 2, NULL, 0, -1u},
     {"streams", OP(READ) | OP(WRITE) | OP(RECV) | OP(SEND) | OP(CONNECT) | OP(READABLE) | OP(SHUTDOWN), VARIES | CANCELS_OPS | SHUTS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
     {"cuts", OP(RECV) | OP(CONNECT) | OP(READABLE) | OP(CLOSE), CANCELS_OPS | REUSES_FDS | UNIX, {STREAM, STREAM}, WAITS(PLAIN), 3, 0, 0, 1, 4, NULL, 0, 0},
@@ -181,9 +186,42 @@ static int sim_eventfd(void) {
 #undef pthread_atfork
 #define pthread_atfork(before, parent, child) ((void)(before), (void)(parent), (void)(child), 0)
 
-// ratev.h came in before uring.c renames its wait: declare the renamed one.
-int uring_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
 #include "uring.c"
+
+// common.c's calls of the backend, watched: ratev_driver_poll makes both in one, so what a wait owes is
+// checked as it returns, and what a reap must give is what the ring holds as it starts: a resend posts
+// more, and moves ops[].res.
+static struct { uint32_t head, tail; __typeof__(W.ring.from[0]) from[CQES]; struct io_uring_cqe cqes[CQES]; } found;
+static int waited;
+
+static int watched_wait(struct shared *d, uint32_t min, uint32_t usec, int64_t ns) {
+    if (W.draining) return uring_wait(d, min, usec, ns);
+    W.took_part = 0;
+    int faults = W.faults;
+    waited = uring_wait(d, min, usec, ns);
+    NOTE("  wait = %d\n", waited);
+    CHECK(waited >= 0 || (faults > W.faults && (waited == -RATEV_EINTR || waited == -RATEV_EAGAIN || waited == -RATEV_EBUSY)), "wait gives %d", waited);
+    CHECK(waited < 0 || W.took_part || W.ring.sq_head == ((struct ratev_driver *)d)->sq_local_tail, "wait leaves ops queued");
+    if (waited >= 0 && W.wait.min && W.wait.ns) W.owed = 0;
+    return waited;
+}
+
+static int watched_reap(struct shared *d, struct ratev_done *out, size_t cap) {
+    if (W.draining) return uring_reap(d, out, cap);
+    found.head = W.ring.cq_head, found.tail = W.ring.cq_tail;
+    memcpy(found.from, W.ring.from, sizeof found.from);
+    memcpy(found.cqes, W.ring.cqes, sizeof found.cqes);
+    W.took_part = 0;
+    W.reaping = 1;
+    int r = uring_reap(d, out, cap);
+    W.reaping = 0;
+    NOTE("  reap = %d\n", r);
+    return r;
+}
+#undef backend_wait
+#undef backend_reap
+#define backend_wait watched_wait
+#define backend_reap watched_reap
 #include "common.c"
 #include "posix.c"
 
@@ -489,6 +527,7 @@ static void push_op(uint32_t opcode, int fd, uint64_t user, uint64_t target_user
     case IN_TIME: len = 16; memcpy(data.b, (const int64_t[2]){0, 1000}, len); break;
     case IN_PATH: len = 2; memcpy(data.b, "f", 2); op.len = RATEV_O_READ; break;
     case OUT_STAT: op.len = 0; break;
+    case EVENTS: op.len = opcode == RATEV_POLL ? POLL_MASK : op.len; break;
     default: break;
     }
     struct op o = {.user = op.user, .phase = QUEUED, .opcode = (uint8_t)opcode, .fd = (int8_t)fd, .file = (int8_t)file_at(fd), .buf = (int8_t)buf, .target = (int8_t)target, .len = 2, .at = (uint8_t)at};
@@ -572,18 +611,17 @@ static void act_free(int a, int b) {
     if (k != NONE) retire(k);
 }
 
+static const struct bound *bounds(int a) {
+    const struct bound *w = &sc->waits[a];
+    W.wait.min = w->min, W.wait.usec = w->usec, W.wait.ns = w->ns;
+    NOTE("wait or poll: min %u, %u us, %lld ns\n", w->min, w->usec, (long long)w->ns);
+    return w;
+}
+
 static void act_wait(int a, int b) {
     (void)b;
-    const struct bound *w = &sc->waits[a];
-    W.took_part = 0;
-    W.wait.min = w->min, W.wait.usec = w->usec, W.wait.ns = w->ns;
-    NOTE("wait_min(%u, %u us, %lld ns)\n", w->min, w->usec, (long long)w->ns);
-    int faults = W.faults;
-    int r = ratev_driver_wait_min(W.driver, w->min, w->usec, w->ns);
-    NOTE("  = %d\n", r);
-    CHECK(r >= 0 || (faults > W.faults && (r == -RATEV_EINTR || r == -RATEV_EAGAIN || r == -RATEV_EBUSY)), "wait gives %d", r);
-    CHECK(r < 0 || W.took_part || W.ring.sq_head == the_driver()->sq_local_tail, "wait leaves ops queued");
-    if (r >= 0 && w->min && w->ns) W.owed = 0;
+    const struct bound *w = bounds(a);
+    CHECK(ratev_driver_wait_min(W.driver, w->min, w->usec, w->ns) == waited, "wait_min gives another result than its wait");
 }
 
 // What op k's completion must say, once the kernel said W.ops[k].res.
@@ -596,21 +634,12 @@ static int32_t expected(struct op *o) {
     return res;
 }
 
-static void act_reap(int cap, int b) {
-    (void)b;
-    struct ratev_done done[CQES];
-    // As the caller must find them: a resend posts more, and moves ops[].res.
-    uint32_t head = W.ring.cq_head, tail = W.ring.cq_tail;
-    __typeof__(W.ring.from[0]) from[CQES];
-    struct io_uring_cqe cqes[CQES];
-    memcpy(from, W.ring.from, sizeof from);
-    memcpy(cqes, W.ring.cqes, sizeof cqes);
-    W.took_part = 0;
-    NOTE("reap(%d)\n", cap);
-    W.reaping = 1;
-    int r = ratev_driver_reap(W.driver, done, (size_t)cap), n = 0;
-    W.reaping = 0;
-    NOTE("  = %d\n", r);
+// The `r` completions a reap gave, of room for `cap`: those `found`, and no others.
+static void reaped_all(const struct ratev_done *done, int r, int cap) {
+    uint32_t head = found.head, tail = found.tail;
+    __typeof__(&*found.from) from = found.from;
+    const struct io_uring_cqe *cqes = found.cqes;
+    int n = 0;
     CHECK(r >= 0 && r <= cap && W.ring.cq_head - head <= tail - head, "reap gives %d, and moves the head by %u", r, W.ring.cq_head - head);
     CHECK(W.ring.cq_head == tail || r == cap, "reap leaves completions behind");
     for (uint32_t i = head; i != W.ring.cq_head; i++) {
@@ -638,6 +667,27 @@ static void act_reap(int cap, int b) {
         n++;
     }
     CHECK(n == r, "reap invents a completion of user %llx", (unsigned long long)done[n].user);
+}
+
+static void act_reap(int cap, int b) {
+    (void)b;
+    struct ratev_done done[CQES];
+    NOTE("reap(%d)\n", cap);
+    int r = ratev_driver_reap(W.driver, done, (size_t)cap);
+    reaped_all(done, r, cap);
+}
+
+// ratev_driver_poll: the wait's error shows only with nothing reaped.
+static void act_poll(int a, int cap) {
+    struct ratev_done done[CQES];
+    const struct bound *w = bounds(a);
+    uint32_t head = W.ring.cq_head;
+    int r = ratev_driver_poll(W.driver, done, (size_t)cap, w->min, w->usec, w->ns);
+    NOTE("  poll = %d\n", r);
+    CHECK(found.head == head, "poll reaps twice, or never");
+    CHECK(r >= 0 || r == waited, "poll gives %d, its wait %d", r, waited);
+    if (r <= 0) CHECK(r == (waited < 0 ? waited : 0), "poll hides its wait's %d", waited);
+    reaped_all(done, r < 0 ? 0 : r, cap);
 }
 
 // take of a reaped op the kernel let go of; b: take_buf, into free buffer b.
@@ -798,6 +848,10 @@ static void step(void) {
     }
     for (int i = 0; i < (int)(sizeof KEPT / sizeof *KEPT) && W.pushes && !moved && sc->may & CANCELS_KEPT; i++) add(act_cancel_kept, i, 0);
     for (int i = 0; i < (int)sc->nwaits; i++) add(act_wait, i, 0);
+    for (int i = 0; i < (int)sc->nwaits && sc->may & POLLS_TOO; i++) {
+        add(act_poll, i, CQES);
+        if (sc->may & ONE_BY_ONE) add(act_poll, i, 1);
+    }
     if (ready()) add(act_reap, CQES, 0);
     if (ready() > 1 && sc->may & ONE_BY_ONE) add(act_reap, 1, 0);
     if (W.notifies) add(act_notify, 0, 0);
@@ -931,6 +985,8 @@ static void begin(void) {
     W.driver = ratev_driver_open(SQES);
     W.faults = (uint8_t)faults;
     CHECK(W.driver > 0, "open gives %lld", (long long)W.driver);
+    struct ratev_info info;
+    if (sc->may & GAUGED) CHECK(ratev_driver_info(W.driver, &info, sizeof info) == sizeof info, "info fails");
     // Which began with the rings, at 0.
     the_driver()->waited = sc->start;
 }

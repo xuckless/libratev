@@ -77,6 +77,7 @@ static struct req {
     int file;   // which of `files` it acts on
     enum where where;
     int trunc, len;
+    uint32_t events; // POLL_ADD's
     union {
         uint8_t bytes[4096]; // whole pages for SEND_ZC
         struct statx stx;
@@ -103,7 +104,9 @@ static int is(const struct outcome *o, const struct req *r, int32_t res) {
     case SHORT: return res > 0 && res < r->len;
     case LONG: return r->trunc && res > r->len;
     case NEW_FD: return res >= 0;
-    case MASK: return res > 0;
+    // An event asked for, and beside it none but those that come unasked.
+    case MASK: return res > 0 && res & (int32_t)r->events && !(res & ~(int32_t)(r->events | POLLERR | POLLHUP | POLLRDHUP));
+    case POLLERR | POLLHUP: return res > 0 && res & o->res && !(res & ~(o->res | POLLRDHUP));
     default: return o->res < 0 ? res < 0 : res == o->res;
     }
 }
@@ -186,7 +189,7 @@ static const struct { uint8_t op; uint32_t files; } ASKS[] = {
     {IORING_OP_SEND_ZC, 1u << TCP | 1u << UDP},
     {IORING_OP_RECVMSG, 1u << UDP | 1u << UNIX},
     {IORING_OP_SENDMSG, 1u << UDP | 1u << UNIX | 1u << FULL_DGRAM},
-    {IORING_OP_POLL_ADD, 1u << TCP | 1u << UNIX | 1u << PIPE_IN | 1u << LISTEN},
+    {IORING_OP_POLL_ADD, 1u << TCP | 1u << UNIX | 1u << PIPE_IN | 1u << PIPE_OUT | 1u << LISTEN},
     {IORING_OP_ACCEPT, 1u << LISTEN},
     {IORING_OP_CONNECT, 1u << FULL_UNIX | 1u << LISTENED},
     {IORING_OP_TIMEOUT, 1u << TCP},
@@ -196,6 +199,9 @@ static const struct { uint8_t op; uint32_t files; } ASKS[] = {
     {IORING_OP_FTRUNCATE, 1u << DISK | 1u << PIPE_IN},
     {IORING_OP_SHUTDOWN, 1u << TCP | 1u << UNIX | 1u << LISTENED},
 };
+
+// What a POLL_ADD asks for.
+static const uint32_t MASKS[] = {POLLIN, POLLOUT, POLLRDHUP, POLLIN | POLLOUT, POLLIN | POLLRDHUP, POLLOUT | POLLRDHUP};
 
 static int tcp_pair(int *peer) {
     struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
@@ -289,7 +295,7 @@ static void ask(int user) {
         s->msg_flags = MSG_NOSIGNAL;
         s->len = 1;
         break;
-    case IORING_OP_POLL_ADD: s->addr = s->len = 0; s->poll32_events = POLLIN; break;
+    case IORING_OP_POLL_ADD: s->addr = s->len = 0; s->poll32_events = r->events = MASKS[pick(ROWS(MASKS))]; break;
     case IORING_OP_ACCEPT: s->addr = s->len = 0; s->ioprio = IORING_ACCEPT_DONTWAIT; break;
     case IORING_OP_CONNECT: r->mem.un = full; s->len = 0; s->off = sizeof full;
         if (k == LISTENED) memcpy(&r->mem.un, &listened, sizeof listened), s->off = sizeof listened;
