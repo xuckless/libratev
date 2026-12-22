@@ -25,7 +25,7 @@ Groups: **M** memory safety, **C** correctness or liveness, **N** an io_uring fe
 | [29](#29-datagram-metadata-ops-copy-and-carry-a-512-byte-head) | M | SENDMSG and RECVMSG copy their payload and carry a 512-byte head | The kernel reads its `msghdr`, address and control messages only from driver memory; no OS `cmsg` in bindings | a copy per op and a size class up; at 1200-byte GSO bursts 0.09 ms CPU per MB in all (not split out) | A lent buffer with room for the head, as #3's |
 | [31](#31-epoll-and-kqueue-file-ops-block-the-owner-thread) | C | epoll and kqueue: OPENAT, FSYNC, STATX, FTRUNCATE (and file READ, WRITE) are the blocking call, made by the owner thread | One contract for files on every backend, with no thread pool outside what the driver's tests check | 0 with a warm cache (measured: 1 GiB in 1 MiB blocks within 2% of io_uring); a cold read, a disk-bound write or an `fsync` stops the owner thread for its whole latency (not measured) | A blocking pool in the driver: a thread, a queue and a wake per op. io_uring, the Linux default, already runs them in kernel workers |
 | [33](#33-an-op-whose-fd-cant-tell-when-it-may-go-on-tries-again-after-a-pause) | C | An op whose fd can't tell when it may go on (a full Unix datagram peer) tries again after pauses of 1/16 to 1 ms | No busy loop, and on io_uring no lost datagram | Up to 1 ms of latency, 1/32 ms more per other op pausing; about 2% of a core while one waits | A probe socket connected to the peer, or a connected socket |
-| [34](#34-a-close-cancels-its-fds-ops-one-by-one-from-a-list) | C | [uring] a list per fd number of the ops that a CLOSE cancels, each by its user | A CLOSE that takes time with every op the ring has pending | 9 to 11 cycles per recv and send, 35 per POLL; 36 to 72 bytes per poll in flight | A kernel that finds an fd's requests at once |
+| [34](#34-a-close-cancels-its-fds-ops-one-by-one-from-a-list) | C | [uring] a list per fd number of the ops that a CLOSE cancels, each by its user | A CLOSE that takes time with every op the ring has pending | 8 cycles per recv and send, 25 per POLL; 36 to 72 bytes per poll in flight | A kernel that finds an fd's requests at once |
 
 ## How to read the costs
 
@@ -213,9 +213,9 @@ Groups:
 ### 34. A CLOSE cancels its fd's ops one by one, from a list
 
 - **What:** on io_uring, the driver keeps a list, per fd number, of the ops with data and the polls in flight, and a CLOSE cancels each by its user. A READABLE or a POLL has a record of its own for that, found by a hash of its user for a CANCEL.
-- **Protects against:** a CLOSE whose cost grows with every op the ring has pending: the kernel's cancel by fd goes through all of them. One ring, one op per fd, µs a CLOSE at 1,000 / 16,384 / 65,536 / 262,144 pending: 7.4 / 485 with the cancel by fd, whose two larger runs were stopped after 120 s, 1.1 / 3.4 / 13.8 / 92 with the list; polls the same.
-- **Cost:** user cycles per op, push to take, 32 a batch: recv 151 → 160, send 164 → 175, a POLL 71 → 106. *Memory:* 12 bytes per fd number up to the highest used, 16 more per held slot, 36 to 72 per poll in flight.
-- **Still not constant:** the kernel looks a cancel up in a hash of at most 256 buckets, so past some 100,000 pending ops on one ring a CLOSE grows with them again, 256 times slower than before. More rings divide it.
+- **Protects against:** a CLOSE whose cost grows with every op the ring has pending: the kernel's cancel by fd goes through all of them. One ring, one RECV per fd, µs a CLOSE at 16,384 / 65,536 / 262,144 / 524,288 / 1,000,000 pending: 506 / 3,217 / 49,346 / 102,208 / 190,694 with the cancel by fd, 5.9 / 25 / 107 / 207 / 375 with the list; POLLs much the same.
+- **Cost:** user cycles per op, push to take, 32 a batch: recv 153 → 161, send 167 → 175, a POLL 73 → 97. *Memory:* 12 bytes per fd number up to the highest used, 16 more per held slot, 36 to 72 per poll in flight.
+- **Still not constant:** the kernel looks a cancel up in a hash of at most 256 buckets, so past some 10,000 pending ops on one ring a CLOSE grows with them, some 500 times slower than before. More rings divide it.
 - **Where:** `list`, `unlist`, `cut_off` in `uring.c`.
 - **To reverse:** a kernel whose cancel by fd is a lookup.
 - **In other languages:** a runtime that closes with no op in flight on the fd needs no cancel at all.

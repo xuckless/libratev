@@ -33,6 +33,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATEV_DRIVER_VERSION_MAJOR 3
@@ -456,5 +460,9 @@ int ratev_local_port(int32_t fd);
 int ratev_pin_thread(uint32_t first, uint32_t count);
 // close(2), except it refuses with -EBADF an fd that a live driver owns. Returns 0 or -RATEV_E*.
 int ratev_close(int32_t fd);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

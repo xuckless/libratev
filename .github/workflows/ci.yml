@@ -207,6 +207,12 @@ jobs:
           cc -std=c11 -O2 deque_test.c $(pkg-config --cflags --libs libratev) -pthread \
             -Wl,-rpath,"$RUNNER_TEMP/prefix/lib" -o "$RUNNER_TEMP/deque_test"
           "$RUNNER_TEMP/deque_test"
+      - name: The headers as C++
+        run: |
+          printf '#include <ratev.h>\n#include <ratev_deque.h>\nint main() { return ratev_driver_close(-1) == -RATEV_EBADF ? 0 : 1; }\n' > "$RUNNER_TEMP/headers.cpp"
+          c++ -std=c++17 -Wall -Wextra -Werror "$RUNNER_TEMP/headers.cpp" $(pkg-config --cflags --libs "$RUNNER_TEMP/prefix/lib/pkgconfig/libratev.pc") \
+            -Wl,-rpath,"$RUNNER_TEMP/prefix/lib" -o "$RUNNER_TEMP/headers"
+          "$RUNNER_TEMP/headers"
       - name: CMake
         run: |
           cmake -S . -B "$RUNNER_TEMP/cmake" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/cmake-prefix" -DBUILD_SHARED_LIBS=ON
