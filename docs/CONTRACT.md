@@ -188,6 +188,16 @@ A lent buffer is held data like any op's while it is InFlight or Reaped: the hel
 
 driver_test's `lent_buffers` has a row per rule; `send_zc` sends from an offset, also when the OS can't pin the pages and the driver sends the same bytes again; the `IOCP only` section closes over an op at one. `driver_fuzz` checks that no op changes a byte outside its range.
 
+### A quiet connection without a buffer
+
+A pending RECV holds its buffer for as long as the peer is silent, so many idle connections cost a buffer each. A caller that keeps a connection quiet for long can wait with none (2.8):
+
+1. The connection is Lent its buffer and has nothing to receive: `ratev_buf_free(d, id)`.
+2. Push a `RATEV_POLL` for `RATEV_POLL_READ`: an op with no data, so it holds no buffer ([uring] a record of 36 to 72 bytes, [NERFS.md](NERFS.md) #34).
+3. When it completes, `ratev_buf_alloc` a buffer and push the RECV into it. The POLL's result is a hint; the RECV gives the bytes, the end or the error.
+
+It costs a POLL per wait, so it is for connections that are quiet, not for each request: a busy one keeps its buffer.
+
 ### Giving back from any thread
 
 Since 2.4, `ratev_buf_return(id)` is `ratev_buf_free` for any thread. A buffer's id names its driver's handle slot, so it takes no handle. On the owner's thread it frees at once, with `ratev_buf_free`'s results and states. On another thread it can't check the lent table, which only the owner touches. So it pushes the id onto the slot's return stack, a lock-free stack that other threads push onto and the owner empties whole (`common.c`, `take_returns`), and returns 0. The owner empties it at the start of every call that checks the owner (push, wait, reap, take, alloc, free, drain, close: `owned()`), and frees each id as `ratev_buf_free` would. An id that `ratev_buf_free` would refuse is dropped: stale, freed twice, another driver's, or one an op still has. Nothing else changes, and test builds count it (`ratev_test_dropped_returns`). The checks are the same as `ratev_buf_free`'s and only come later: a stale or double give-back can never free another buffer, since serials don't repeat.

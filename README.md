@@ -74,11 +74,11 @@ int got = ratev_driver_take(d, done[0].user, buf, sizeof buf); // the bytes that
 
 Bazel: `bazel_dep(name = "libratev")` and depend on `@libratev//:ratev`. CMake: `add_subdirectory(libratev)` and link
 `ratev` (or `libratev::ratev`). The work-stealing deque, `ratev_deque.h`, is in the same library for make and CMake,
-and is `@libratev//:deque` in Bazel; it needs nothing of the driver. Linux needs 6.10 or newer for io_uring; older kernels get the epoll backend.
+and is `@libratev//:deque` in Bazel; it needs nothing of the driver. Both headers include as they are from C++. Linux needs 6.10 or newer for io_uring; older kernels get the epoll backend.
 
 ## Examples
 
-Four echo servers in [examples/](examples/), one per async discipline, each under 110 lines. `make examples` builds
+Four echo servers in [examples/](examples/), one per async discipline, each under 120 lines. `make examples` builds
 them and `make test` runs each against [examples/smoke.c](examples/smoke.c): eight connections at once, messages of
 1 byte to 10 KB.
 
@@ -103,7 +103,7 @@ The proofs and checks, all in the Makefile: `make prove`, `make prove-vacuity`, 
 
 ## Status
 
-ABI 3.0, numbered on from the driver it was inside ratio. CI builds and tests it on Linux (io_uring and epoll), macOS,
+ABI 3.0, numbered on from the driver it was inside ratio ([what each version changed](docs/CONTRACT.md#2-version)). CI builds and tests it on Linux (io_uring and epoll), macOS,
 FreeBSD and Windows. The ABI is stable within a major version.
 
 Copyright 2026 xuckless. Apache 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).

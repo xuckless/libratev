@@ -47,6 +47,8 @@ Enters per request fell from 2.1 to under 0.1, user cycles per request by 30–3
 
 Before is main at 9a8b0b7, after is 2.7 on it. 2.6 itself, in the same rounds: 66.5, 169.5, 168.0, 176.9, 174.5. In time the medians fall by 4–11 ns on ops whose syscall takes most of it (RECV 142 → 135 ns, SEND 315 → 304), but their ranges overlap: count it as cycles, not as latency.
 
+**Since then (3.0).** The fixes of d7f1d72 (no busy wait, no result of a signal's, no lost Unix datagram) and the list that makes a CLOSE fast ([NERFS.md](NERFS.md) #33, #34) took some of it back. Same bench and batch, user cycles per op, medians, before those changes and at 3d8dbd8: NOP 66 → 69, RECV 141 → 160, SEND 151 → 174, POLL 66 → 97. Of that, the CLOSE's list is 8 a RECV or SEND and 25 a POLL.
+
 **What it was.** Push handed the datagram head room, `struct mhead` (512 bytes), to `fill` by value: every op with data copied 512 bytes, which only SENDMSG and RECVMSG read. And `enqueue` took the op by value: the copy loads the fd and opcode, two stores of the caller a moment before, as one word, which can't be forwarded from either. Both go by pointer now. The profile is flat after it (`push` 23%, `take` 13%, `owned` 13%, `reap` 11% of a lent RECV). The rounds below this table's were taken on 2.6, before the fixes between it and 2.7.
 
 **Measured and rejected:**
