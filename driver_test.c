@@ -1468,6 +1468,145 @@ static void cut_full_peer(int64_t d) {
     }
 }
 
+// An fd whose ops come and go: [epoll] it stays registered, edge-triggered, so what an op left unread, or
+// came while nobody waited, or on a new file of its number, must still reach the next op.
+static void comes_and_goes(int64_t d) {
+    enum { MOST = 3 };
+    static const struct {
+        const char *name;
+        int waits;       // RECVs of a byte that wait before anything is sent
+        int alone;       // bytes sent one at a time, each after a wait that nobody's op ends, and read by hand
+        int reuse;       // the number is closed, and names a new socket
+        const char *sent; // then
+        int after;       // RECVs pushed after that
+    } rows[] = {
+        {"one waits", 1, 0, 0, "a", 0},
+        {"again", 1, 0, 0, "a", 0},
+        {"several wait, one burst", 3, 0, 0, "abc", 0},
+        {"one waits, more comes, the rest is asked for later", 1, 0, 0, "abc", 2},
+        {"nobody waits, then one asks", 0, 0, 0, "a", 1},
+        {"it fired for nobody, a little", 1, 3, 0, "a", 0},
+        {"it fired for nobody, often enough to be made quiet", 1, 20, 0, "a", 0},
+        {"and once more after that", 1, 0, 0, "a", 0},
+        {"the number names a new socket", 1, 0, 1, "a", 0},
+        {"a new socket, after it was made quiet", 1, 20, 1, "ab", 1},
+    };
+    int fds[2];
+    CHECK("socket pair", t_socketpair(fds), 0);
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        struct ratev_done none;
+        char byte;
+        for (int k = 0; k < rows[i].alone; k++) {
+            CHECK(name, t_write(fds[1], "x", 1), 1);
+            ratev_driver_wait_min(d, 1, 0, 1000000);
+            CHECK(name, ratev_driver_reap(d, &none, 1), 0);
+            CHECK(name, t_read(fds[0], &byte, 1), 1);
+        }
+        if (rows[i].reuse) {
+            int number = fds[0];
+            CHECK(name, ratev_close(fds[0]), 0);
+            t_close(fds[1]);
+            CHECK(name, t_socketpair(fds), 0);
+            fds[0] = t_renumber(fds[0], number);
+        }
+        char got[MOST + 1] = {0};
+        int n = rows[i].waits + rows[i].after;
+        for (int k = 1; k <= n; k++) {
+            if (k == rows[i].waits + 1) CHECK(name, t_write(fds[1], rows[i].sent, strlen(rows[i].sent)), strlen(rows[i].sent));
+            struct ratev_op recv = {.user = (uint64_t)k, .opcode = RATEV_RECV, .fd = fds[0], .len = 1};
+            CHECK(name, ratev_driver_push(d, &recv, NULL, 0), 0);
+            ratev_driver_wait(d, 0);
+        }
+        if (!rows[i].after) CHECK(name, t_write(fds[1], rows[i].sent, strlen(rows[i].sent)), strlen(rows[i].sent));
+        while (n) {
+            struct ratev_done done;
+            CHECK(name, ratev_driver_wait_min(d, 1, 0, 5000000000) >= 0, 1);
+            if (ratev_driver_reap(d, &done, 1) != 1) break;
+            CHECK(name, done.result, 1);
+            CHECK(name, ratev_driver_take(d, done.user, (uint8_t *)got + (done.user - 1), 1), 1);
+            n--;
+        }
+        CHECK(name, n, 0);
+        if (n) abort(); // its ops still hold their users
+        // Each byte once; which op gets which is not said.
+        for (const char *c = rows[i].sent; *c; c++) CHECK(name, strchr(got, *c) != NULL, 1);
+    }
+    for (int k = 0; k < 2; k++) CHECK("close", ratev_close(fds[k]), 0);
+}
+
+#ifdef __linux__
+// Datagram receives that wait together, and what comes is an ICMP error and then datagrams: the error
+// ends one, and the others don't wait on for what is there already.
+static void error_then_datagrams(int64_t d) {
+    enum { RECVS = 3 };
+    struct ratev_addr at = address(RATEV_AF_INET, NULL), peer = at;
+    int fd = ratev_bind_datagram(&at, sizeof at), other = ratev_bind_datagram(&peer, sizeof peer);
+    CHECK("addresses", ratev_local_addr(fd, &at, sizeof at) || ratev_local_addr(other, &peer, sizeof peer) || ratev_connect_datagram(fd, &peer, sizeof peer), 0);
+    for (uint64_t k = 1; k <= RECVS; k++) {
+        struct ratev_op recv = {.user = k, .opcode = RATEV_RECV_DGRAM, .fd = fd, .len = 8};
+        CHECK("push", ratev_driver_push(d, &recv, NULL, 0), 0);
+    }
+    ratev_driver_wait(d, 0);
+    t_close(other);
+    CHECK("to nobody", t_write(fd, "x", 1), 1);
+    CHECK("the error", poll(&(struct pollfd){.fd = fd}, 1, 5000), 1);
+    other = ratev_bind_datagram(&peer, sizeof peer);
+    CHECK("connect", ratev_connect_datagram(other, &at, sizeof at), 0);
+    for (int k = 1; k < RECVS; k++) CHECK("send", t_write(other, "hi", 2), 2);
+    int refused = 0, whole = 0;
+    for (int n = 0; n < RECVS; n++) {
+        struct ratev_done done = {0};
+        ratev_driver_wait_min(d, 1, 0, 5000000000);
+        CHECK("an op ends", ratev_driver_reap(d, &done, 1), 1);
+        if (!done.user) abort(); // its data is still the driver's
+        refused += done.result == -RATEV_ECONNREFUSED;
+        whole += done.result == 2;
+        ratev_driver_take(d, done.user, NULL, 0);
+    }
+    CHECK("one is refused", refused, 1);
+    CHECK("the others get theirs", whole, RECVS - 1);
+    t_close(fd);
+    t_close(other);
+}
+
+// Two sends wait for room in their own socket, and once there is some, the second finds its peer full: the
+// socket, writable all along, doesn't tell when that ends, and the send goes all the same.
+static void left_behind(int64_t d) {
+    enum { SIZE = 4096 };
+    static uint8_t in[SIZE + sizeof(struct ratev_addr)], out[SIZE];
+    struct ratev_addr full = {0}, roomy = address(RATEV_AF_UNIX, "roomy");
+    int clients[CLIENTS], n = 0, small = SIZE, taken = 0;
+    int other = full_peer("a full peer", SOCK_DGRAM, &full, clients, &n);
+    int peer = ratev_bind_datagram(&roomy, sizeof roomy), fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK("a small buffer", setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof small), 0);
+    CHECK("connect", ratev_connect_datagram(fd, &roomy, sizeof roomy), 0);
+    while (send(fd, out, SIZE / 2, MSG_DONTWAIT) > 0) taken++;
+    CHECK("its own buffer is full", taken > 0 && !poll(&(struct pollfd){.fd = fd, .events = POLLOUT}, 1, 0), 1);
+    const struct ratev_addr *to[2] = {&roomy, &full};
+    for (uint64_t k = 0; k < 2; k++) {
+        memcpy(in + 1, to[k], sizeof *to[k]);
+        struct ratev_op op = {.user = k + 1, .opcode = RATEV_SENDTO, .fd = fd};
+        CHECK("push", ratev_driver_push(d, &op, in, 1 + sizeof *to[k]), 0);
+    }
+    ratev_driver_wait(d, 0);
+    while (recv(peer, out, SIZE, MSG_DONTWAIT) > 0) continue;
+    int32_t results[3] = {0, NOT_YET, 0};
+    until(d, results, 1, 0, NULL, 0);
+    CHECK("the first has room", results[1], 1);
+    while (recv(other, out, SIZE, MSG_DONTWAIT) > 0) continue;
+    results[2] = NOT_YET;
+    until(d, results, 2, 0, NULL, 0);
+    CHECK("the one left behind goes too", results[2], 1);
+    for (int k = 0; k < n; k++) t_close(clients[k]);
+    t_close(fd);
+    t_close(peer);
+    t_close(other);
+    t_unlink((const char *)roomy.bytes);
+    t_unlink((const char *)full.bytes);
+}
+#endif
+
 // An op that can't go on though its fd polls as ready, or as failed, all the while: the wait costs next
 // to no CPU, and the op ends once it can go on.
 static void quiet_waits(int64_t d) {
@@ -3776,6 +3915,11 @@ int main(void) {
     send_zc(d);
     send_zc_cut(d);
     reused_fd(d);
+    comes_and_goes(d);
+#ifdef __linux__
+    error_then_datagrams(d);
+    left_behind(d);
+#endif
     stale_file(d);
     polls(d);
     polls_together();

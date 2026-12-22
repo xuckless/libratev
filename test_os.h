@@ -199,8 +199,9 @@ static inline int t_dup(int fd) {
     return dup(fd);
 }
 
+// By the library, as bindings must (CONTRACT.md §12): epoll.c trusts a registration until it closes the number.
 static inline void t_close(int fd) {
-    close(fd);
+    ratev_close(fd);
 }
 
 static inline void t_fill(int fd) {

@@ -5,11 +5,10 @@
 //
 // - wait starts each queued op in push order by trying its syscall at once, into or from the
 //   driver's own buffer. One that would block joins its fd's list of readers or writers, and a
-//   READABLE or POLL its list of polls; each is tried again when the fd fires. The fd is armed
-//   EPOLLONESHOT for what its lists wait for, and armed again after it fires while they are not empty.
-// - An fd may fire and none of its ops can go on. Armed again, it would fire at once, for as long as
-//   that lasts: it is armed EPOLLET instead, and fires when something new comes. A send whose fd says it
-//   is writable all the while waits for what no fd tells: it is tried again after a pause.
+//   READABLE or POLL its list of polls; each is tried again when the fd fires. The fd is
+//   registered by the first op that waits, edge-triggered, and stays so until its number is closed.
+// - An fd may fire and none of its ops can go on: it fires again when something new comes. A send whose
+//   fd says it is writable all the while waits for what no fd tells: it is tried again after a pause.
 // - TIMEOUT is a deadline in a list, as a pause is; the earliest bounds epoll_pwait2. notify is an
 //   eventfd in the epoll set: the epoll fd and the eventfd are the driver's own fds.
 // - A completed op queues its completion here, which reap hands out.
@@ -121,17 +120,20 @@ struct watch {
     uint32_t head, tail;
 };
 
-// This driver's registration of an fd number in its epoll set: none it knows of (UNSEEN:
-// arming ADDs), in the set but not known to be armed (IDLE: arming MODs), or armed for `armed`
-// events: one-shot (ARMED), or, once it fired for nothing, for what comes from then on (EDGE).
-enum reg { UNSEEN, IDLE, ARMED, EDGE };
+// This driver's registration of an fd number in its epoll set, edge-triggered: none it knows of (UNSEEN:
+// arming ADDs), or in the set for `armed` events (WATCHED: arming MODs), which stays as ops come and go.
+enum reg { UNSEEN, WATCHED };
+// How often an fd may fire for nobody, since an op last waited, before it is made quiet.
+#define MISSES 8
 
 struct fd_watch {
     struct watch side[SIDES]; // readers, writers, polls
     uint32_t armed;
     // Moves on at each arm. epoll keeps a closed file's registration while a dup or a fork has
-    // the file, and it may fire once more, after the number names another: its key is older.
+    // the file, and it may fire on, after the number names another: its key is older.
     uint32_t generation;
+    uint32_t closes; // closes_of the fd when it was armed: another says the registration went with an older file
+    uint32_t misses;
     enum reg reg;
 };
 
@@ -206,17 +208,18 @@ static void untime(struct ratev_driver *d, uint32_t i) {
     d->pausing -= d->ops[i].opcode != RATEV_TIMEOUT;
 }
 
-static int nobody_waits(const struct fd_watch *f) {
-    return f->side[0].head == NONE && f->side[1].head == NONE && f->side[2].head == NONE;
-}
-
-// Arms fd, as `how` says (ARMED or EDGE), for what its lists wait for, unless it is armed for that already.
-static void arm(struct ratev_driver *d, uint32_t fd, enum reg how) {
-    struct fd_watch *f = &d->watches[fd];
+// What fd's lists wait for: 0 if they are empty.
+static uint32_t wanted(const struct ratev_driver *d, const struct fd_watch *f) {
     uint32_t want = (f->side[0].head != NONE ? EPOLLIN : 0) | (f->side[1].head != NONE ? EPOLLOUT : 0);
     for (uint32_t i = f->side[2].head; i != NONE; i = d->ops[i].next) want |= (uint32_t)d->ops[i].flags;
-    if (!want || (f->reg >= ARMED && (f->armed & want) == want)) return;
-    struct epoll_event ev = {.events = want | (how == EDGE ? EPOLLET : EPOLLONESHOT), .data.u64 = (uint64_t)++f->generation << 32 | fd};
+    return want;
+}
+
+// Registers fd for `want`, and what is so already fires at once.
+static void arm(struct ratev_driver *d, uint32_t fd, uint32_t want) {
+    struct fd_watch *f = &d->watches[fd];
+    f->closes = __atomic_load_n(closes_of((int)fd), __ATOMIC_RELAXED);
+    struct epoll_event ev = {.events = want | EPOLLET, .data.u64 = (uint64_t)++f->generation << 32 | fd};
     int add = f->reg == UNSEEN;
     int r = epoll_ctl(ep(d), add ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, (int)fd, &ev);
     // The number may name another file than this driver thinks: the registration went with
@@ -231,8 +234,9 @@ static void arm(struct ratev_driver *d, uint32_t fd, enum reg how) {
         ready(d, fd, err == EPERM ? EPOLLIN | EPOLLOUT : 0, error_of(err));
         return;
     }
-    f->reg = how;
+    f->reg = WATCHED;
     f->armed = want;
+    f->misses = 0;
 }
 
 // Makes op i, whose try would block, wait on its fd's list.
@@ -256,16 +260,20 @@ static void watch(struct ratev_driver *d, uint32_t i) {
     }
     struct fd_watch *f = &d->watches[o->fd];
     struct watch *w = &f->side[SIDE(o->opcode)];
-    // An fd nobody waits on may have been closed since it was armed, and its number reused:
-    // the registration went with the file, so it registers again (driver_test's reused_fd). And an fd in
-    // EDGE may be ready for this op by now, which it said already: armed again, it says so once more.
-    if ((nobody_waits(f) || f->reg == EDGE) && f->reg != UNSEEN) f->reg = IDLE;
     o->phase = WATCHING;
     o->next = NONE;
     if (w->tail == NONE) w->head = i;
     else d->ops[w->tail].next = i;
     w->tail = i;
-    arm(d, (uint32_t)o->fd, ARMED);
+    f->misses = 0;
+    // A number the library closed names another file, or the registration went with the file: it
+    // registers again (driver_test's reused_fd).
+    int known = f->reg == WATCHED && f->closes == __atomic_load_n(closes_of(o->fd), __ATOMIC_RELAXED);
+    // An op that found nothing to read hears when there is. A poll didn't look, and an fd that takes no
+    // write may say it is writable all the same (ready): arming tells both how it is now.
+    if (known && WAITS[o->opcode] == READING && f->armed & EPOLLIN) return;
+    uint32_t want = wanted(d, f);
+    arm(d, (uint32_t)o->fd, want | (known ? f->armed & EPOLLIN : 0));
 }
 
 // What a try that gave `r` leaves of op i, which is in no list: it is done, or waits again. An
@@ -453,8 +461,8 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
 
 // Tries ops run[0..n), one op or up to BATCH datagram ops of one fd and side, with `events` as
 // attempt has them, into results[]: attempt's for one; else one sendmmsg or recvmmsg. Of the ops
-// it didn't reach, the first gets its error if it moved none, or else a send is tried alone (to
-// give the error that stopped it), and the rest wait: the socket is full, or has no more.
+// it didn't reach, the first gets its error if it moved none, and each other is tried alone until one
+// would block: only that says the socket is full, or has no more, and will fire when it isn't.
 static void attempt_run(struct ratev_driver *d, const uint32_t *run, uint32_t n, uint32_t events, int32_t *results) {
     if (n == 1) {
         results[0] = attempt(d, run[0], events);
@@ -468,11 +476,13 @@ static void attempt_run(struct ratev_driver *d, const uint32_t *run, uint32_t n,
     }
     int sends = WAITS[d->ops[run[0]].opcode] == WRITING, fd = d->ops[run[0]].fd;
     int done = sends ? sendmmsg(fd, v, n, MSG_DONTWAIT | MSG_NOSIGNAL) : recvmmsg(fd, v, n, MSG_DONTWAIT | MSG_CMSG_CLOEXEC, NULL);
-    int32_t failed = done < 0 ? result(-1) : WAIT;
+    int32_t failed = done < 0 ? result(-1) : 0;
     uint32_t stop = done < 0 ? 0 : (uint32_t)done;
+    int full = failed == WAIT;
     for (uint32_t k = 0; k < n; k++) {
         if (k < stop && !sends) received(&d->ops[run[k]], &v[k].msg_hdr);
-        results[k] = k < stop ? (int32_t)v[k].msg_len : k > stop ? WAIT : done < 0 ? failed : sends ? attempt(d, run[k], events) : WAIT;
+        results[k] = k < stop ? (int32_t)v[k].msg_len : full ? WAIT : failed && k == 0 ? failed : attempt(d, run[k], events);
+        full |= results[k] == WAIT;
     }
 }
 
@@ -500,15 +510,18 @@ static int32_t cancel(struct ratev_driver *d, uint64_t user) {
     return 0;
 }
 
-// fd fired with `events` (one-shot: it is disarmed now), or arming it failed with `failed`:
-// the ops of each list its events wake are tried again, those done leave it, and the fd is
-// armed again for the rest: in EDGE if it fired for nothing, since it would at once again.
+// fd fired with `events`, or arming it failed with `failed`: the ops of each list its events wake are
+// tried again, and those done leave it. The rest hear of what comes next: the fd is edge-triggered.
 static void ready(struct ratev_driver *d, uint32_t fd, uint32_t events, int32_t failed) {
     struct fd_watch *f = &d->watches[fd];
-    // In EDGE it fires on, though nobody waits any more.
-    if (f->reg == EDGE && nobody_waits(f)) {
-        epoll_ctl(ep(d), EPOLL_CTL_DEL, (int)fd, NULL);
-        f->reg = UNSEEN;
+    int woken = 0;
+    for (int side = 0; side < SIDES; side++) woken |= events & WAKES[side] && f->side[side].head != NONE;
+    // It fires on though nobody waits for that: made quiet, once it does so often.
+    if (!failed && !woken) {
+        if (++f->misses < MISSES) return;
+        uint32_t want = wanted(d, f);
+        if (want) arm(d, fd, want);
+        else epoll_ctl(ep(d), EPOLL_CTL_DEL, (int)fd, NULL), f->reg = UNSEEN;
         return;
     }
     int moved = 0;
@@ -538,8 +551,9 @@ static void ready(struct ratev_driver *d, uint32_t fd, uint32_t events, int32_t 
         drop(d, writers, i);
         settle(d, i, LATER);
     }
-    if (moved || f->reg != EDGE) f->reg = IDLE;
-    arm(d, fd, moved ? ARMED : EDGE);
+    // A writer left though another went on: whether it is the fd that is full, arming tells. (A Unix
+    // socket's refused send wakes it anyway: driver_test's left_behind passes without this.)
+    if (moved && !failed && writers->head != NONE) arm(d, fd, wanted(d, f) | (f->armed & EPOLLIN));
 }
 
 static void ep_close(struct shared *s) {
