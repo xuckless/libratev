@@ -162,8 +162,9 @@ enum ratev_opcode {
 #define RATEV_SHUT_READ 1u
 #define RATEV_SHUT_WRITE 2u
 // POLL's events; the values are Linux's poll(2)'s. op->len is at least one of the first three, and push
-// refuses any other. The result has at least one that holds, or ERROR or HUP, which end every POLL: then
-// make the call you were waiting for, and it gives the error or the end. A ready fd is a hint, as for
+// refuses any other. The result has at least one that holds, or ERROR or HUP, which end every POLL (so may
+// PEER_HUP, on io_uring on some kernels): make the call you were waiting for whatever the result, and
+// it gives the error or the end. A ready fd is a hint, as for
 // poll(2): the call may still find nothing (another op took it), so make it non-blocking.
 #define RATEV_POLL_READ 0x1u        // bytes, a datagram or a connection waits, or the stream has ended
 #define RATEV_POLL_WRITE 0x4u       // a write has room, or a connect has ended

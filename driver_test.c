@@ -1920,8 +1920,11 @@ static void polls(int64_t d) {
         {"poll: the peer is gone, to write", READ | WRITE, GONE, NOTHING, WRITE | OVER},
         {"poll: cancelled", READ | PEER_HUP, NOTHING, CANCELS, -RATEV_ECANCELED},
     };
+    struct ratev_info info;
+    CHECK("poll: the backend", ratev_driver_info(d, &info, sizeof info), sizeof info);
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         const char *name = rows[i].name;
+        int32_t want = rows[i].want;
         int pair[2];
         CHECK(name, t_socketpair(pair), 0);
         act(d, rows[i].before, pair);
@@ -1930,17 +1933,20 @@ static void polls(int64_t d) {
         int32_t results[2] = {0, NOT_YET};
         if (rows[i].later) CHECK(name, completes(d, results, 30), 0);
         act(d, rows[i].later, pair);
-        // Still waiting on what it didn't ask for: only a CANCEL ends it.
-        if (rows[i].want == -RATEV_ECANCELED && rows[i].later != CANCELS) {
-            CHECK(name, completes(d, results, 30), 0);
+        // Still waiting on what it didn't ask for: only a CANCEL ends it, or io_uring's own PEER_HUP (on
+        // Linux 7.0, not 7.3.9).
+        if (want == -RATEV_ECANCELED && rows[i].later != CANCELS) {
+            completes(d, results, 30);
+            if (info.backend == RATEV_BACKEND_URING && results[1] == PEER_HUP) want = PEER_HUP;
+            else CHECK(name, results[1], NOT_YET);
             act(d, CANCELS, pair);
         }
         for (int tries = 0; results[1] == NOT_YET && tries < 100; tries++) completes(d, results, 20);
         completes(d, results, 1); // and the CANCEL's own
-        if (rows[i].want < 0) {
-            CHECK(name, results[1], rows[i].want);
+        if (want < 0) {
+            CHECK(name, results[1], want);
         } else {
-            CHECK(name, results[1] > 0 && (results[1] & rows[i].want), 1);
+            CHECK(name, results[1] > 0 && (results[1] & want), 1);
             CHECK(name, results[1] & ~(int32_t)(rows[i].asks | OVER | PEER_HUP), 0);
         }
         t_close(pair[0]);
@@ -1951,38 +1957,54 @@ static void polls(int64_t d) {
 // Ops waiting together on one socket: POLLs with masks of their own, a RECV and a SEND beside them.
 // After each step the ops in `ends` have completed, and none in neither `ends` nor `may`: a POLL beside a
 // RECV that takes the byte may see it or not.
-static void polls_together(int64_t d) {
+static void polls_together(void) {
     enum { READ = RATEV_POLL_READ, WRITE = RATEV_POLL_WRITE, PEER_HUP = RATEV_POLL_PEER_HUP };
     static const struct {
         const char *name;
         struct { uint32_t opcode, len; } ops[5]; // users 1 to 5
+        int after; // the first op pushed once the first step is over, or 0
         struct { enum act act; unsigned ends, may; } steps[4];
     } rows[] = {
         {"polls with masks of their own",
          {{RATEV_POLL, READ}, {RATEV_POLL, WRITE}, {RATEV_POLL, PEER_HUP}, {RATEV_POLL, READ | PEER_HUP}, {RATEV_READABLE, 0}},
+         0,
          {{NOTHING, 1 << 2, 0}, {FEED, 1 << 1 | 1 << 4 | 1 << 5, 0}, {HALF, 1 << 3, 0}}},
         {"a hang-up poll first, then readers",
          {{RATEV_POLL, PEER_HUP}, {RATEV_POLL, READ}, {RATEV_POLL, READ}},
+         0,
          {{FEED, 1 << 2 | 1 << 3, 0}, {HALF, 1 << 1, 0}}},
+        {"a ready poll, then readers", {{RATEV_POLL, WRITE}, {RATEV_POLL, READ}, {RATEV_POLL, READ}}, 0,
+         {{NOTHING, 1 << 1, 0}, {FEED, 1 << 2 | 1 << 3, 0}}},
+        {"a reader, a ready poll, a reader", {{RATEV_POLL, READ}, {RATEV_POLL, WRITE}, {RATEV_POLL, READ}}, 0,
+         {{NOTHING, 1 << 2, 0}, {FEED, 1 << 1 | 1 << 3, 0}}},
+        {"a ready poll, and a reader once it is done", {{RATEV_POLL, WRITE}, {RATEV_POLL, READ}}, 1,
+         {{NOTHING, 1 << 1, 0}, {FEED, 1 << 2, 0}}},
+        {"a reader and a ready poll, and a reader once it is done", {{RATEV_POLL, READ}, {RATEV_POLL, WRITE}, {RATEV_POLL, READ}}, 2,
+         {{NOTHING, 1 << 2, 0}, {FEED, 1 << 1 | 1 << 3, 0}}},
         {"polls beside a recv",
          {{RATEV_RECV, 1}, {RATEV_POLL, READ}, {RATEV_POLL, WRITE}, {RATEV_POLL, PEER_HUP}},
+         0,
          {{NOTHING, 1 << 3, 0}, {FEED, 1 << 1, 1 << 2}, {HALF, 1 << 4, 1 << 2}}},
         {"polls beside a send",
          {{RATEV_SEND, 1}, {RATEV_POLL, WRITE}, {RATEV_POLL, READ}},
+         0,
          {{FILL, 0, 0}, {FEED, 1 << 3, 0}, {DRAIN, 1 << 1 | 1 << 2, 0}}},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         const char *name = rows[i].name;
         int pair[2];
         int32_t results[6];
+        int64_t d = ratev_driver_open(8);
         CHECK(name, t_socketpair(pair), 0);
         if (rows[i].steps[0].act == FILL) act(d, FILL, pair);
-        for (int k = 0; k < 5 && rows[i].ops[k].opcode; k++) {
-            struct ratev_op op = {.user = (uint64_t)k + 1, .opcode = rows[i].ops[k].opcode, .fd = pair[0], .len = rows[i].ops[k].len};
-            CHECK(name, ratev_driver_push(d, &op, (const uint8_t *)"y", 1), 0);
-        }
         unsigned seen = 0, due = 0, may = 0;
+        int pushed = 0;
         for (int s = 0; s < 4 && (rows[i].steps[s].ends || rows[i].steps[s].act); s++) {
+            for (int first = s || !rows[i].after ? 5 : rows[i].after; pushed < first && rows[i].ops[pushed].opcode; pushed++) {
+                struct ratev_op op = {.user = (uint64_t)pushed + 1, .opcode = rows[i].ops[pushed].opcode, .fd = pair[0], .len = rows[i].ops[pushed].len};
+                CHECK(name, ratev_driver_push(d, &op, (const uint8_t *)"y", 1), 0);
+            }
+            seen |= completes(d, results, 1); // they wait before the step
             if (rows[i].steps[s].act != FILL) act(d, rows[i].steps[s].act, pair);
             due |= rows[i].steps[s].ends;
             may |= rows[i].steps[s].may;
@@ -1996,6 +2018,7 @@ static void polls_together(int64_t d) {
         }
         t_close(pair[0]);
         t_close(pair[1]);
+        CHECK(name, ratev_driver_close(d), 0);
     }
 }
 
@@ -3165,7 +3188,7 @@ int main(void) {
     reused_fd(d);
     stale_file(d);
     polls(d);
-    polls_together(d);
+    polls_together();
     polls_pipe(d);
     notify_wakes_wait(d);
     wakes_kept(d);
