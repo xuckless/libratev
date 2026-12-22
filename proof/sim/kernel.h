@@ -15,7 +15,8 @@ enum {
     NONE = -1,
 };
 
-enum file_kind { NO_FILE, STREAM, DGRAM, LISTENER, REGULAR, RING_FILE, EVENT_FILE };
+// DUP: no kind, but one more number of the file before it in a scenario.
+enum file_kind { NO_FILE, DUP, STREAM, DGRAM, LISTENER, REGULAR, RING_FILE, EVENT_FILE };
 
 // Whose completion a CQE is.
 enum source { MAIN, NOTIFICATION, DRIVERS };
@@ -245,7 +246,7 @@ static void closes(struct req *r, int32_t *res) {
         return;
     }
     for (int i = 0; i < W.nreqs; i++)
-        CHECK(W.reqs[i].file != r->file || W.reqs[i].state != WAITING || W.reqs[i].op == r->op, "a CLOSE leaves op #%d waiting on its file", W.reqs[i].op);
+        CHECK(W.reqs[i].file != r->file || W.reqs[i].sqe.fd != r->sqe.fd || W.reqs[i].state != WAITING || W.reqs[i].op == r->op, "a CLOSE leaves op #%d waiting on its fd", W.reqs[i].op);
     W.fds[r->sqe.fd] = NONE;
 }
 
@@ -368,9 +369,13 @@ static int32_t cut(struct req *r) {
     return c->res;
 }
 
+// Whether the kernel refused anything yet.
+static int refused(void);
+
 static int32_t cancel(const struct req *by) {
     const struct io_uring_sqe *s = &by->sqe;
     if (s->cancel_flags & IORING_ASYNC_CANCEL_FD) {
+        CHECK(refused(), "a CLOSE cancels by fd, which goes through every request");
         CHECK(s->cancel_flags == (IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL), "a cancel by fd of one op alone");
         int f = file_at(s->fd), hit = 0;
         if (f == NONE) return -EBADF;
@@ -386,6 +391,8 @@ static int32_t cancel(const struct req *by) {
         if (r->sqe.user_data != s->addr) continue;
         CHECK(r->op != NONE || W.draining, "a CANCEL reaches %s", op_name(r));
         CHECK(by->op == NONE || r->op == target, "a CANCEL of op #%d reaches %s", target, op_name(r));
+        CHECK(by->op != NONE || W.draining || W.ops[r->op].phase != INFLIGHT || W.ops[r->op].cut, "a CLOSE cuts off %s, of another fd", op_name(r));
+        CHECK(by->op != NONE || W.draining || W.ops[r->op].phase != INFLIGHT || r->file == file_at(r->sqe.fd) || r->file == NONE, "a CLOSE cuts off %s, of a file its number no longer names", op_name(r));
         hit = 1;
         res = cut(r);
     }

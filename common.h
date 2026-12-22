@@ -50,6 +50,9 @@ extern const struct opcode {
 // User 0 tagged: push refuses tagged users, and user 0 holds no data, so no op of a
 // binding's has it in the kernel and no held slot is its.
 #define CUT_USER DATA_TAG
+// [uring]: the low 32 bits of the user a READABLE or a POLL has in the kernel; the high ones are its
+// record's index. Refused like the tagged ones, the next below it.
+#define POLL_USER (DATA_TAG + RATEV_MAX_HELD)
 #define TAGGED(user) ((uint32_t)(user) >= DATA_TAG && (uint32_t)(user) < DATA_TAG + RATEV_MAX_HELD)
 
 // The start of the held bytes of an op with a peer (SENDTO, RECVFROM), before its payload:

@@ -50,7 +50,8 @@ static const struct {
 } USERS[] = {
     {0, DATALESS}, {1ull << 32, ANY}, {1, ANY}, {2, ANY}, {3, ANY}, {(1ull << 32) | 1, ANY}, {(1ull << 32) | 2, ANY},
     {RATEV_MAX_HELD - 1, ANY}, {0x7fffffffull << 32, ANY}, {RATEV_MAX_HELD, DATALESS},
-    {(1ull << 31) | RATEV_MAX_HELD, DATALESS}, {UINT64_MAX, NOTHING}, {(1ull << 31) | 1, NOTHING},
+    {(1ull << 31) | (RATEV_MAX_HELD + 1), DATALESS}, {UINT64_MAX, NOTHING}, {(1ull << 31) | 1, NOTHING},
+    {(7ull << 32) | (1ull << 31) | RATEV_MAX_HELD, NOTHING},
 };
 #define NUSERS (sizeof USERS / sizeof *USERS)
 // The user of the fuzzer's own cancels at the end of an input.

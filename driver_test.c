@@ -518,6 +518,79 @@ static void close_cuts_off(int64_t d) {
     }
 }
 
+// A CLOSE cuts off the ops of its fd number, not those of a dup of it: they go on, to their own bytes or
+// to a CANCEL (CONTRACT.md §10).
+static void close_spares_dup(int64_t d) {
+    static const struct {
+        const char *name;
+        struct ratev_op op; // on the dup, user 1; user 2 is the same op on the fd that is closed
+        int cancelled;      // ended by a CANCEL (user 4), else by a byte
+        int32_t result;
+    } rows[] = {
+        {"recv on a dup outlives close", {.opcode = RATEV_RECV, .len = 8}, 0, 1},
+        {"recv on a dup, cancelled", {.opcode = RATEV_RECV, .len = 8}, 1, -RATEV_ECANCELED},
+        {"readable on a dup outlives close", {.opcode = RATEV_READABLE}, 0, RATEV_POLL_READ},
+        {"readable on a dup, cancelled", {.opcode = RATEV_READABLE}, 1, -RATEV_ECANCELED},
+        {"poll on a dup outlives close", {.opcode = RATEV_POLL, .len = RATEV_POLL_READ}, 0, RATEV_POLL_READ},
+        {"poll on a dup, cancelled", {.opcode = RATEV_POLL, .len = RATEV_POLL_READ}, 1, -RATEV_ECANCELED},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        int pair[2];
+        CHECK(rows[i].name, t_socketpair(pair), 0);
+        int dup = t_dup(pair[0]);
+        struct ratev_op kept = rows[i].op, cut = rows[i].op;
+        kept.user = 1, kept.fd = dup;
+        cut.user = 2, cut.fd = pair[0];
+        struct ratev_op close = {.user = 3, .opcode = RATEV_CLOSE, .fd = pair[0]}, cancel = {.user = 4, .opcode = RATEV_CANCEL, .addr = 1};
+        int32_t results[5] = {0, 0, NOT_YET, NOT_YET, 0};
+        CHECK(rows[i].name, ratev_driver_push(d, &kept, NULL, 0), 0);
+        CHECK(rows[i].name, ratev_driver_push(d, &cut, NULL, 0), 0);
+        ratev_driver_wait(d, 0);
+        CHECK(rows[i].name, ratev_driver_push(d, &close, NULL, 0), 0);
+        until(d, results, 3, 0, NULL, 0);
+        CHECK(rows[i].name, results[1], 0); // not completed: `until` would have stored it
+        CHECK(rows[i].name, results[2], -RATEV_ECANCELED);
+        CHECK(rows[i].name, results[3], 0);
+        ratev_driver_wait_min(d, 1, 0, 20000000);
+        if (rows[i].cancelled) CHECK(rows[i].name, ratev_driver_push(d, &cancel, NULL, 0), 0);
+        else CHECK(rows[i].name, t_write(pair[1], "h", 1), 1);
+        results[1] = NOT_YET;
+        results[4] = rows[i].cancelled ? NOT_YET : 0;
+        until(d, results, 4, 0, NULL, 0);
+        CHECK(rows[i].name, rows[i].op.opcode == RATEV_RECV || results[1] < 0 ? results[1] : results[1] & (int32_t)RATEV_POLL_READ, rows[i].result);
+        CHECK(rows[i].name, results[4], 0);
+        t_close(dup);
+        t_close(pair[1]);
+    }
+}
+
+// More ops wait on one fd than the queue holds, and as many on another: a CLOSE of the first cuts off
+// each of its own, and one of the second the rest. Polls and receives by turns, on a driver of four entries.
+static void close_cuts_many(void) {
+    enum { MANY = 40 };
+    int64_t d = ratev_driver_open(4);
+    int first[2], second[2];
+    CHECK("close cuts many", t_socketpair(first) | t_socketpair(second), 0);
+    int32_t results[MANY + 3];
+    for (int u = 1; u <= MANY; u++) {
+        results[u] = 0;
+        struct ratev_op op = {.user = (uint64_t)u, .opcode = u % 4 < 2 ? RATEV_RECV : RATEV_POLL, .fd = u % 2 ? first[0] : second[0], .len = 1};
+        while (ratev_driver_push(d, &op, NULL, 0) == -RATEV_EBUSY) ratev_driver_wait(d, 0);
+    }
+    ratev_driver_wait(d, 0);
+    for (int k = 0; k < 2; k++) {
+        struct ratev_op close = {.user = (uint64_t)(MANY + 1 + k), .opcode = RATEV_CLOSE, .fd = k ? second[0] : first[0]};
+        for (int u = 1; u <= MANY; u++) results[u] = u % 2 == !k ? NOT_YET : results[u];
+        results[MANY + 1] = k ? 0 : NOT_YET, results[MANY + 2] = k ? NOT_YET : 0;
+        CHECK("close cuts many", ratev_driver_push(d, &close, NULL, 0), 0);
+        until(d, results, MANY + 2, 0, NULL, 0);
+        for (int u = 1; u <= MANY; u++) CHECK("close cuts many", results[u], u % 2 == !k || k ? -RATEV_ECANCELED : 0);
+        CHECK("close cuts many", results[MANY + 1 + k], 0);
+        t_close(k ? second[1] : first[1]);
+    }
+    CHECK("close cuts many", ratev_driver_close(d), 0);
+}
+
 // An fd number that ratev_close freed and a new socket took: an op on the new socket waits
 // and completes with its own bytes. [kqueue]: a cancel that emptied the old fd's list left
 // its filter marked armed, and the close dropped the knote; the new op must register again.
@@ -3167,7 +3240,7 @@ static void probe_falls_back(void) {
 #endif
 // Each row opens a driver with `entries`, fills its queue until push refuses, and waits
 // once with nothing to wait for: the queue is the submission ring, `entries` rounded up to
-// a power of two (two at least), and wait counts the ops it handed the kernel, the notify
+// a power of two (four at least), and wait counts the ops it handed the kernel, the notify
 // read included. A CLOSE takes two SQEs: with one free it gives -EBUSY.
 static void uring_only(void) {
     if (!on_uring()) return;
@@ -3176,7 +3249,7 @@ static void uring_only(void) {
         uint32_t entries;
         int queued, submitted;
     } rows[] = {
-        {"one entry rounds up to two, for a CLOSE", 1, 2, 3},
+        {"one entry rounds up to four, for a CLOSE", 1, 4, 5},
         {"five round up to eight", 5, 8, 9},
         {"eight", 8, 8, 9},
     };
@@ -3366,6 +3439,8 @@ int main(void) {
     files(d);
     file_rejects(d);
     close_cuts_off(d);
+    close_spares_dup(d);
+    close_cuts_many();
     lent_buffers(d);
     returns(d);
     send_zc(d);

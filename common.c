@@ -1011,7 +1011,7 @@ static int check_opcode(const struct shared *d, const struct ratev_op *op) {
     return theirs ? -RATEV_EBADF : 0;
 }
 
-/*@ predicate reserved(uint64_t user) = user == NOTIFY_USER || TAGGED(user);
+/*@ predicate reserved(uint64_t user) = user == NOTIFY_USER || TAGGED(user) || (uint32_t)user == POLL_USER;
     // An op with data keys its held slot by its user's low 32 bits.
     predicate no_slot(uint64_t user) = user == 0 || (uint32_t)user >= RATEV_MAX_HELD;
 */
@@ -1022,7 +1022,7 @@ static int check_opcode(const struct shared *d, const struct ratev_op *op) {
     ensures \result == -RATEV_EINVAL <==> reserved(user) || (way != NOWHERE && no_slot(user));
 */
 static int check_user(uint64_t user, enum way way) {
-    if (user == NOTIFY_USER || TAGGED(user)) return -RATEV_EINVAL;
+    if (user == NOTIFY_USER || TAGGED(user) || (uint32_t)user == POLL_USER) return -RATEV_EINVAL;
     return way != NOWHERE && (user == 0 || (uint32_t)user >= RATEV_MAX_HELD) ? -RATEV_EINVAL : 0;
 }
 

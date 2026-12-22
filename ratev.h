@@ -35,8 +35,8 @@
 
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
-#define RATEV_DRIVER_VERSION_MAJOR 2
-#define RATEV_DRIVER_VERSION_MINOR 8
+#define RATEV_DRIVER_VERSION_MAJOR 3
+#define RATEV_DRIVER_VERSION_MINOR 0
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -230,7 +230,7 @@ enum ratev_socktype {
 };
 // Ops with data are keyed by `user`: its low 32 bits are below this. The driver
 // keeps two kinds of user for itself, and push refuses them for any op: UINT64_MAX,
-// and those whose low 32 bits are 2^31 plus a number below RATEV_MAX_HELD. Ops with
+// and those whose low 32 bits are 2^31 plus a number up to RATEV_MAX_HELD. Ops with
 // data may not have user 0 either: that is the user of ops nobody waits for, and
 // such an op's data would hold slot 0 against the op keyed there.
 #define RATEV_MAX_HELD (1u << 20)

@@ -147,13 +147,40 @@ const int ZC_COPIES = 0;
 // find. Then it TRIES again.
 enum how { WAITS, TRIES, POLLS, PAUSES };
 
+// No op: ends a list.
+#define END UINT32_MAX
+
+// An op's place in the list of its fd's ops that may wait: those with data, by their held slot, and
+// the polls, by POLL_ID | their record. A CLOSE cancels each by its user, which the kernel looks up; by
+// fd it goes through every request of the ring.
+#define POLL_ID (UINT32_C(1) << 31)
+struct link {
+    int32_t fd;      // -1: the op has none, and is in no list
+    uint32_t closes; // closes_of fd at push
+    uint32_t next, prev;
+};
+
 // What reap needs beside its held slot to send an op with data again: by the slot's index.
 struct again {
+    struct link link;
     uint64_t offset; // op->offset
     uint32_t len;    // op->len, of an OPENAT its flags: the others' is the held bytes'
-    uint32_t closes; // closes_of its fd at push
     uint32_t pause;  // pause_until's
     enum how how;
+};
+
+// A READABLE or a POLL in flight, which holds no slot.
+struct poll {
+    uint64_t user;
+    struct link link;
+    uint32_t next, prev; // in its user's bucket, for a CANCEL; `next` in the free list
+};
+
+// An fd number's ops, until the library closes it.
+struct fd_ops {
+    uint32_t closes; // 1 + closes_of it, when this was begun: another says it is an older file's
+    uint32_t first;  // the last pushed, or END
+    uint8_t how;     // 1 + enum how a SEND goes there, once one asked the socket
 };
 
 // Whether a signal ended an op. A worker gives some ops' errors raw, as the kernel has them inside
@@ -163,8 +190,8 @@ struct again {
 // The driver's own fds, in shared.fds: the ring and the notify eventfd.
 enum { RING, EVENT };
 
-// A SEND's fd at or above this isn't kept in `sends`.
-#define SEND_FDS (1 << 20)
+// Nothing is kept of an fd at or above this: a CLOSE there cancels by fd.
+#define KEPT_FDS (1u << 20)
 
 // Where every driver's eventfd READ writes its count, which nobody reads. Not in the driver: the
 // kernel lets go of the READ some time after close (CONTRACT.md §11), and close frees the driver.
@@ -187,9 +214,13 @@ struct ratev_driver {
     struct again *again;
     size_t again_cap;
     uint32_t waiting, pausing; // how many ops are not WAITS or TRIES, and of them how many PAUSE
-    // By fd, for SEND: 1 + closes_of it when its kind was asked, and how a SEND goes there.
-    struct sends { uint32_t closes; enum how how; } *sends;
-    uint32_t sends_cap;
+    // By fd.
+    struct fd_ops *fds;
+    uint32_t fds_cap;
+    // The polls' records, their free list, and as many buckets, by a hash of the user.
+    struct poll *polls;
+    uint32_t polls_cap, polls_free;
+    uint32_t *buckets;
 
     void *ring;
     size_t ring_size;
@@ -243,7 +274,9 @@ void backend_close(struct shared *shared) {
     if (d->shared.fds[EVENT] >= 0) close(d->shared.fds[EVENT]);
     close(d->shared.fds[RING]);
     free(d->again);
-    free(d->sends);
+    free(d->fds);
+    free(d->polls);
+    free(d->buckets);
     free(d);
 }
 
@@ -260,8 +293,8 @@ struct shared *backend_open(uint32_t entries, int *err) {
     for (size_t i = 0; i < sizeof SETUP_FLAGS / sizeof *SETUP_FLAGS && fd == -RATEV_EINVAL; i++) {
         memset(&params, 0, sizeof params);
         params.flags = SETUP_FLAGS[i];
-        // Two at least, so a CLOSE (two SQEs) fits; 0 stays 0, which the kernel refuses.
-        fd = sys_setup(entries == 1 ? 2 : entries, &params);
+        // Four at least, for a CLOSE that has more to cancel than the queue has room for; 0 stays 0, which the kernel refuses.
+        fd = sys_setup(entries && entries < 4 ? 4 : entries, &params);
     }
     if (fd < 0) {
         *err = fd;
@@ -360,6 +393,53 @@ static struct io_uring_sqe *next_sqe(struct ratev_driver *d) {
 }
 
 // A CLOSE takes two SQEs: the cancel that cuts its fd's ops off, then the close.
+// The ops that may wait on op->fd, which a CLOSE of it cuts off. The others end by themselves.
+static const uint8_t ON_FD[RATEV_OPCODES] = {
+    [RATEV_READ] = 1, [RATEV_WRITE] = 1, [RATEV_CONNECT] = 1, [RATEV_RECV] = 1, [RATEV_SEND] = 1, [RATEV_READABLE] = 1,
+    [RATEV_SENDTO] = 1, [RATEV_RECVFROM] = 1, [RATEV_SEND_ZC] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_SENDMSG] = 1,
+    [RATEV_RECVMSG] = 1, [RATEV_STATX] = 1, [RATEV_POLL] = 1,
+};
+
+static uint32_t *bucket_of(struct ratev_driver *d, uint64_t user) {
+    return &d->buckets[(user * UINT64_C(0x9E3779B97F4A7C15) >> 32) & (d->polls_cap - 1)];
+}
+
+// Puts poll k in its user's bucket.
+static inline void name_poll(struct ratev_driver *d, uint32_t k) {
+    uint32_t *head = bucket_of(d, d->polls[k].user);
+    d->polls[k].next = *head;
+    d->polls[k].prev = END;
+    if (*head != END) d->polls[*head].prev = k;
+    *head = k;
+}
+
+static inline struct link *link_of(struct ratev_driver *d, uint32_t id) {
+    return id & POLL_ID ? &d->polls[id & ~POLL_ID].link : &d->again[id].link;
+}
+
+// What the driver keeps of fd, whose count of closes is `closes`, or NULL.
+static inline struct fd_ops *ops_of(struct ratev_driver *d, int fd, uint32_t closes) {
+    if ((uint32_t)fd >= d->fds_cap) return NULL;
+    struct fd_ops *f = &d->fds[fd];
+    if (f->closes != closes + 1) *f = (struct fd_ops){.closes = closes + 1, .first = END};
+    return f;
+}
+
+// Puts op `id` in the list `f` of its fd, if it has one; unlist takes it out, maybe of the list of an
+// older file, which `fds` has forgotten.
+static inline void list(struct ratev_driver *d, struct fd_ops *f, uint32_t id, int fd, uint32_t closes) {
+    *link_of(d, id) = (struct link){.fd = fd, .closes = closes, .next = f ? f->first : END, .prev = END};
+    if (f && f->first != END) link_of(d, f->first)->prev = id;
+    if (f) f->first = id;
+}
+
+static inline void unlist(struct ratev_driver *d, uint32_t id) {
+    struct link *l = link_of(d, id);
+    if (l->next != END) link_of(d, l->next)->prev = l->prev;
+    if (l->prev != END) link_of(d, l->prev)->next = l->next;
+    else if ((uint32_t)l->fd < d->fds_cap && d->fds[l->fd].closes == l->closes + 1 && d->fds[l->fd].first == id) d->fds[l->fd].first = l->next;
+}
+
 int backend_room(struct shared *shared, const struct ratev_op *op) {
     struct ratev_driver *d = (struct ratev_driver *)shared;
     if (free_sqes(d) <= (uint32_t)OPCODES[op->opcode].closes) return -RATEV_EBUSY;
@@ -369,32 +449,46 @@ int backend_room(struct shared *shared, const struct ratev_op *op) {
         d->again = grown;
         d->again_cap = shared->held_cap;
     }
-    if (op->opcode == RATEV_SEND && op->fd >= 0 && (uint32_t)op->fd >= d->sends_cap && op->fd < SEND_FDS) {
-        uint32_t cap = d->sends_cap ? d->sends_cap : 64;
+    if (ON_FD[op->opcode] && (uint32_t)op->fd >= d->fds_cap && (uint32_t)op->fd < KEPT_FDS) {
+        uint32_t cap = d->fds_cap ? d->fds_cap : 64;
         while (cap <= (uint32_t)op->fd) cap *= 2;
-        struct sends *grown = realloc(d->sends, cap * sizeof *grown);
+        struct fd_ops *grown = realloc(d->fds, cap * sizeof *grown);
         if (!grown) return -RATEV_ENOMEM;
-        memset(grown + d->sends_cap, 0, (cap - d->sends_cap) * sizeof *grown);
-        d->sends = grown;
-        d->sends_cap = cap;
+        memset(grown + d->fds_cap, 0, (cap - d->fds_cap) * sizeof *grown);
+        d->fds = grown;
+        d->fds_cap = cap;
+    }
+    if (OPS[op->opcode].op == IORING_OP_POLL_ADD && (!d->polls_cap || d->polls_free == END)) {
+        uint32_t old = d->polls_cap, cap = old ? old * 2 : 64;
+        struct poll *grown = realloc(d->polls, cap * sizeof *grown);
+        if (!grown) return -RATEV_ENOMEM;
+        d->polls = grown;
+        uint32_t *buckets = malloc(cap * sizeof *buckets);
+        if (!buckets) return -RATEV_ENOMEM;
+        free(d->buckets);
+        d->buckets = buckets;
+        d->polls_cap = cap;
+        for (uint32_t k = 0; k < cap; k++) buckets[k] = END;
+        for (uint32_t k = 0; k < old; k++) name_poll(d, k);
+        for (uint32_t k = old; k < cap; k++) grown[k].next = k + 1 < cap ? k + 1 : END;
+        d->polls_free = old;
     }
     return 0;
 }
 
 // How `op` goes first. SENDTO and SENDMSG are datagrams; a SEND's socket is asked once, until the
 // library closes its number.
-static enum how how_first(struct ratev_driver *d, const struct ratev_op *op, uint32_t closes) {
+static enum how how_first(const struct ratev_op *op, struct fd_ops *f) {
     if (op->opcode == RATEV_SENDTO || op->opcode == RATEV_SENDMSG) return TRIES;
-    if (op->opcode != RATEV_SEND || op->fd < 0) return WAITS;
-    if (op->fd >= SEND_FDS) return TRIES;
-    struct sends *s = &d->sends[op->fd];
-    if (s->closes != closes + 1) {
+    if (op->opcode != RATEV_SEND) return WAITS;
+    if (!f) return TRIES;
+    if (!f->how) {
         int type = SOCK_STREAM;
         socklen_t len = sizeof type;
         getsockopt(op->fd, SOL_SOCKET, SO_TYPE, &type, &len);
-        *s = (struct sends){closes + 1, type == SOCK_STREAM || type == SOCK_SEQPACKET ? WAITS : TRIES};
+        f->how = 1 + (type == SOCK_STREAM || type == SOCK_SEQPACKET ? WAITS : TRIES);
     }
-    return s->how;
+    return f->how - 1;
 }
 
 // How a send that found no room goes on: a stream's, and IP's, keep their bytes in the kernel.
@@ -463,47 +557,80 @@ static inline __attribute__((always_inline)) void prepare(struct ratev_driver *d
     // A target that holds data is known to the kernel by its tagged user. The users the driver
     // keeps name its own ops, and others' tagged: those find nothing, as CUT_USER does.
     case KEY:
-        sqe->addr = op->addr == NOTIFY_USER || TAGGED(op->addr) ? CUT_USER : op->addr;
+        sqe->addr = op->addr == NOTIFY_USER || TAGGED(op->addr) || target == POLL_USER ? CUT_USER : op->addr;
         if (target < shared->held_cap && shared->held[target].bytes && shared->held[target].user == op->addr) {
             sqe->addr |= DATA_TAG;
             shared->held[target].op = NO_FD;
+            break;
+        }
+        // Or it is a poll, known by its record.
+        for (uint32_t k = d->polls_cap ? *bucket_of(d, op->addr) : END; k != END; k = d->polls[k].next) {
+            if (d->polls[k].user != op->addr) continue;
+            sqe->addr = (uint64_t)k << 32 | POLL_USER;
+            break;
         }
         break;
     }
 }
 
-// A CLOSE first cancels every op of this ring on its fd's file, as kqueue and IOCP cut
-// them off (CONTRACT.md §10). Hard-linked, so the close runs after it whatever it finds
-// (0: nothing; -EBADF: no such fd, and the close gives -EBADF too); reap drops its
-// completion. CUT_USER holds no data, so no held slot is touched.
+static int submit(struct ratev_driver *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
+
+// A CLOSE first cancels this driver's ops on its fd number, as the other backends cut them off
+// (CONTRACT.md §10): each by its user, those that don't fit in the queue after it was submitted. Where
+// no list has them, or the kernel didn't take the queue, one cancel by the fd's file. Hard-linked,
+// so the close runs after them whatever they find; reap drops their completions. CUT_USER holds no
+// data, so no held slot is touched.
 // Apart, as other pushes pay for the registers its calls need. Gives the SQE for the close.
-static __attribute__((cold, noinline)) struct io_uring_sqe *cut_off(struct ratev_driver *d, int fd, struct io_uring_sqe *sqe) {
-    sqe->opcode = IORING_OP_ASYNC_CANCEL;
-    sqe->flags = IOSQE_IO_HARDLINK;
-    sqe->fd = fd;
-    sqe->cancel_flags = IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL;
-    sqe->user_data = CUT_USER;
-    d->sq_local_tail++;
-    sqe = next_sqe(d);
+static __attribute__((cold, noinline)) struct io_uring_sqe *cut_off(struct ratev_driver *d, int fd) {
+    struct fd_ops *f = ops_of(d, fd, __atomic_load_n(closes_of(fd), __ATOMIC_RELAXED));
+    int by_fd = (uint32_t)fd >= KEPT_FDS;
+    for (uint32_t id = f ? f->first : END; id != END || by_fd;) {
+        if (free_sqes(d) < 3) submit(d, 0, 0, -1);
+        by_fd |= free_sqes(d) < 3;
+        struct io_uring_sqe *sqe = next_sqe(d);
+        sqe->opcode = IORING_OP_ASYNC_CANCEL;
+        sqe->flags = IOSQE_IO_HARDLINK;
+        sqe->user_data = CUT_USER;
+        d->sq_local_tail++;
+        if (by_fd) {
+            sqe->fd = fd;
+            sqe->cancel_flags = IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL;
+            break;
+        }
+        sqe->fd = -1;
+        sqe->addr = id & POLL_ID ? (uint64_t)(id & ~POLL_ID) << 32 | POLL_USER : d->shared.held[id].user | DATA_TAG;
+        id = link_of(d, id)->next;
+    }
     // The cancel can't reach an op that reap will send again: resend sees this.
     lock_table();
     __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);
     unlock_table();
-    return sqe;
+    return next_sqe(d);
 }
 
 void backend_queue(struct shared *shared, const struct ratev_op *op, struct held *held) {
     struct ratev_driver *d = (struct ratev_driver *)shared;
     struct io_uring_sqe *sqe = next_sqe(d);
-    if (OPCODES[op->opcode].closes) sqe = cut_off(d, op->fd, sqe);
+    if (OPCODES[op->opcode].closes) sqe = cut_off(d, op->fd);
     enum how how = WAITS;
+    int fd = ON_FD[op->opcode] ? op->fd : -1;
+    uint32_t closes = fd >= 0 ? __atomic_load_n(closes_of(fd), __ATOMIC_RELAXED) : 0;
+    struct fd_ops *f = fd >= 0 ? ops_of(d, fd, closes) : NULL;
     if (held) {
-        uint32_t closes = __atomic_load_n(closes_of(op->fd), __ATOMIC_RELAXED);
         held->op = (uint32_t)op->fd;
-        how = how_first(d, op, closes);
-        d->again[(uint32_t)op->user] = (struct again){.offset = op->offset, .len = (uint32_t)op->len, .closes = closes, .how = how};
+        how = how_first(op, f);
+        d->again[(uint32_t)op->user] = (struct again){.offset = op->offset, .len = (uint32_t)op->len, .how = how};
+        list(d, f, (uint32_t)op->user, fd, closes);
     }
     prepare(d, sqe, op, held, how);
+    if (sqe->opcode == IORING_OP_POLL_ADD) {
+        uint32_t k = d->polls_free;
+        d->polls_free = d->polls[k].next;
+        d->polls[k].user = op->user;
+        name_poll(d, k);
+        list(d, f, POLL_ID | k, fd, closes);
+        sqe->user_data = (uint64_t)k << 32 | POLL_USER;
+    }
     d->sq_local_tail++;
 }
 
@@ -586,7 +713,7 @@ static __attribute__((cold, noinline)) int32_t resend(struct ratev_driver *d, ui
     int32_t result = -RATEV_ECANCELED;
     lock_table();
     // An OPENAT has no fd for a close to take.
-    if (opcode == RATEV_OPENAT || __atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes) {
+    if (opcode == RATEV_OPENAT || __atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes) {
         again->how = full ? how_on((int)held->op, held) : again->how == WAITS ? WAITS : TRIES;
         switch (again->how) {
         case WAITS:
@@ -688,7 +815,18 @@ int backend_reap(struct shared *shared, struct ratev_done *out, size_t cap) {
             memcpy(held->bytes, &(struct ratev_stat){sx.stx_size}, sizeof(struct ratev_stat));
             result = sizeof(struct ratev_stat);
         }
+        if (held) unlist(d, (uint32_t)user);
         if (held) reaped(&d->shared, user, result, flags);
+        if ((uint32_t)cqe->user_data == POLL_USER) {
+            uint32_t k = (uint32_t)(cqe->user_data >> 32);
+            struct poll *p = &d->polls[k];
+            user = p->user;
+            unlist(d, POLL_ID | k);
+            if (p->next != END) d->polls[p->next].prev = p->prev;
+            *(p->prev != END ? &d->polls[p->prev].next : bucket_of(d, user)) = p->next;
+            p->next = d->polls_free;
+            d->polls_free = k;
+        }
         if (held && held->notifs > 0) held->phase = NOTIFYING;
         out[n++] = (struct ratev_done){.user = user, .result = result, .flags = cqe->flags};
     }

@@ -138,7 +138,7 @@ So about 0.1 µs of CPU per wait that blocks on io_uring, two clock reads and th
 |---|---|---|---|
 | `ACCEPT` with `IORING_ACCEPT_DONTWAIT`, READABLE and POLL (`POLL_ADD`) | 6.10 | **used** | [Nerf #9](NERFS.md#9-accept-never-waits): liburing#1704, an ACCEPT armed while another on the socket is cancelled loses its wakeup. Still open, and it reproduces on 7.3.9 ([ISSUES.md](ISSUES.md), kernel 1) |
 | Multishot ACCEPT (`IORING_ACCEPT_MULTISHOT`), `ACCEPT_POLL_FIRST` | 5.19, 6.10 | not applicable yet | Same exclusive wait as #9, and the benchmarks accept once per connection lifetime: zero in steady state. For short connections it saves an SQE per accept; it needs an op with several completions in the ABI |
-| `RECV`, `SEND`, `CONNECT`, `SENDMSG`, `RECVMSG`, `CLOSE` (with a hard-linked fd cancel), `ASYNC_CANCEL`, `TIMEOUT` | 5.1–5.6 | **used** | Since driver 1 |
+| `RECV`, `SEND`, `CONNECT`, `SENDMSG`, `RECVMSG`, `CLOSE` (with hard-linked cancels of its fd's ops, by user: one by fd goes through every request of the ring, 51 ms at 262,144), `ASYNC_CANCEL`, `TIMEOUT` | 5.1–5.6 | **used** | Since driver 1 |
 | `IORING_RECVSEND_POLL_FIRST` | 5.19 | **measured, rejected** | −1 to −4% on RECV, −10% with SEND too: 99.9% of an echo's RECVs complete inline (ratio's [`bench/README.md`](https://github.com/xuckless/ratio/blob/main/bench/README.md), "The kernel side") |
 | `IORING_CQE_F_SOCK_NONEMPTY` | 5.19 | not tried | Would tell the runtime more bytes wait; the submit policy above already lets the next RECV go in at once when it completes inline |
 | `SOCKET`, `BIND`, `LISTEN` | 5.19, 6.11 | not applicable | Socket setup is blocking in the ABI (no I/O wait); one call each |

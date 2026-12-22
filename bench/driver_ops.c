@@ -31,6 +31,7 @@ static const struct mode {
     {"recv_lent", RATEV_RECV, LENT, FEED},
     {"send", RATEV_SEND, COPIED, EMPTY},
     {"send_lent", RATEV_SEND, LENT, EMPTY},
+    {"writable", RATEV_POLL, NONE, IDLE}, // a POLL that holds at once
     {"churn", RATEV_CLOSE, NONE, CHURN}, // a connected TCP pair made, then closed by two CLOSEs
 };
 
@@ -47,7 +48,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; argc >= 4 && i < sizeof MODES / sizeof *MODES; i++) m = strcmp(argv[1], MODES[i].name) ? m : &MODES[i];
     unsigned batch = m ? (unsigned)atoi(argv[2]) : 0;
     if (!batch || batch > MOST || batch % 2) {
-        fprintf(stderr, "usage: driver_ops nop|recv|recv_lent|send|send_lent|churn BATCH(even, up to %d) OPS [poll] [timed]\n", MOST);
+        fprintf(stderr, "usage: driver_ops nop|recv|recv_lent|send|send_lent|writable|churn BATCH(even, up to %d) OPS [poll] [timed]\n", MOST);
         return 2;
     }
     uint64_t ops = strtoull(argv[3], NULL, 10);
@@ -74,7 +75,7 @@ int main(int argc, char **argv) {
             must((fds[i + 1] = accept(listener, NULL, NULL)) >= 0, "accept");
         }
         for (unsigned i = 0; i < batch; i++) {
-            struct ratev_op op = {.user = i + 1, .opcode = m->opcode, .fd = m->around == CHURN ? fds[i] : pair[0], .len = SIZE};
+            struct ratev_op op = {.user = i + 1, .opcode = m->opcode, .fd = m->around == CHURN ? fds[i] : pair[0], .len = m->opcode == RATEV_POLL ? RATEV_POLL_WRITE : SIZE};
             must((m->bytes == LENT ? ratev_driver_push_buf(d, &op, ids[i], SIZE) : ratev_driver_push(d, &op, in, SIZE)) == 0, "push");
         }
         for (unsigned got = 0; got < batch;) {

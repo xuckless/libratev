@@ -2,8 +2,8 @@
 # scenario, then the text it replaces and the new text, in pairs, tab-separated, \n a newline. Each
 # old text is in one place of uring.c, common.c and posix.c.
 # Fixed bugs, undone: ba3f3f7..661b43b's in uring.c, by the commit that fixed each.
-28cf55a_reused_fd	zc	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes	1
-28cf55a_reused_fd_close	zc_close	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes	1
+28cf55a_reused_fd	zc	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes	1
+28cf55a_reused_fd_close	zc_close	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes	1
 28cf55a_escapes_cancel	zc	            shared->held[target].op = NO_FD;\n	
 28cf55a_escapes_drain	zc_drain	            shared->held[target].op = NO_FD;\n	
 28cf55a_resend_unlocked	zc	    lock_table();\n    // An OPENAT has no fd	    // An OPENAT has no fd	d->pausing += again->how == PAUSES;\n    }\n    unlock_table();	d->pausing += again->how == PAUSES;\n    }
@@ -11,7 +11,7 @@
 f186468_lone_notify	wake	            int owed = (int32_t)(head - d->waited) >= 0;	            int owed = 0;	    if (min_complete && max_ns) {	    if (1) {
 f186468_lone_notify_eventfd	wake_eventfd	            int owed = (int32_t)(head - d->waited) >= 0;	            int owed = 0;	    if (min_complete && max_ns) {	    if (1) {
 f186468_two_notifies	wake	    if (min_complete && max_ns) {	    if (1) {
-421b9ce_kept_users	twins	sqe->addr = op->addr == NOTIFY_USER || TAGGED(op->addr) ? CUT_USER : op->addr;	sqe->addr = op->addr;
+421b9ce_kept_users	twins	sqe->addr = op->addr == NOTIFY_USER || TAGGED(op->addr) || target == POLL_USER ? CUT_USER : op->addr;	sqe->addr = op->addr;
 421b9ce_statx_cwd	files	        if (op->fd < 0) sqe->fd = -1;\n	
 421b9ce_eintr	cuts	(unpinned || result == -RATEV_EINTR ||	(unpinned ||
 012f10f_passed_fds	datagrams	            if (held->opcode == RATEV_RECVMSG && result >= 0) close_rights((struct mhead *)held->bytes);\n	
@@ -21,12 +21,12 @@ f186468_two_notifies	wake	    if (min_complete && max_ns) {	    if (1) {
 notify_read_in_driver	wake_eventfd	    int notify_armed;\n	    int notify_armed;\n    uint64_t count;\n	(uint64_t)(uintptr_t)&notify_count	(uint64_t)(uintptr_t)&d->count
 unix_connect_retried	cuts	        if (((const struct sockaddr *)held->bytes)->sa_family == AF_UNIX) sqe->flags = IOSQE_ASYNC;\n	
 unix_send_waits	unix	    if (op->opcode == RATEV_SENDTO || op->opcode == RATEV_SENDMSG) return TRIES;\n	
-unix_connected_send_waits	unix	? WAITS : TRIES};	? WAITS : WAITS};
-unix_kind_of_closed_fd	unix_reused	    if (s->closes != closes + 1) {	    if (!s->closes) {
+unix_connected_send_waits	unix	? WAITS : TRIES);	? WAITS : WAITS);
+unix_kind_of_closed_fd	unix_reused	    if (f->closes != closes + 1) *f	    if (!f->closes) *f
 # Seeded: interrupted ops.
 interrupted_cancelled	streams	INTERRUPTED(result)) result = -RATEV_EINTR	INTERRUPTED(result)) result = -RATEV_ECANCELED
 interrupted_raw	files	((res) == -EINTR || ((res) <= -512 && (res) >= -516))	((res) == -EINTR)
-interrupted_reused_fd	interrupted	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes	1
+interrupted_reused_fd	interrupted	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes	1
 interrupted_escapes_cancel	cuts	            shared->held[target].op = NO_FD;\n	
 interrupted_escapes_drain	interrupted_drain	            shared->held[target].op = NO_FD;\n	
 interrupted_elsewhere	streams	.offset = again->offset	.offset = 0
@@ -37,7 +37,7 @@ full_given_up	unix	 || full || waited)	 || waited)
 full_waited_is_done	unix	 || full || waited)	 || full)
 full_polls_own_fd	unix	domain == AF_UNIX && !names ? POLLS : PAUSES	domain == AF_UNIX ? POLLS : PAUSES
 full_escapes_cancel	unix	            shared->held[target].op = NO_FD;\n	
-full_reused_fd	unix	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->closes	1
+full_reused_fd	unix	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes	1
 full_waits_after_pause	unix	again->how == WAITS ? WAITS : TRIES	WAITS
 # Seeded: SEND_ZC.
 zc_close_uncounted	zc_close	    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);\n    unlock_table();	    unlock_table();
@@ -78,9 +78,9 @@ recvmsg_silent	datagrams	            flags = m->hdr.msg_flags & MSG_TRUNC ? RATE
 recvfrom_stale_sender	datagrams	            h->addr_len = (int32_t)m->hdr.msg_namelen;	            h->addr_len = 0;
 failed_recvmsg_closes	recvmsg	 && result >= 0) close_rights	) close_rights
 # Seeded: submission.
-close_uncut	cuts	    d->sq_local_tail++;\n    sqe = next_sqe(d);	    memset(sqe, 0, sizeof *sqe);
+close_uncut	cuts	id != END || by_fd;) {	by_fd;) {
 close_soft_link	files	IOSQE_IO_HARDLINK	IOSQE_IO_LINK
-close_room	cuts	<= (uint32_t)OPCODES[op->opcode].closes) return	<= 0) return
+close_room	close_full	<= (uint32_t)OPCODES[op->opcode].closes) return	<= 0) return
 send_sigpipe	streams	{IORING_OP_SEND, MSG_NOSIGNAL, 0, 0}	{IORING_OP_SEND, 0, 0, 0}
 accept_waits	files	IORING_ACCEPT_DONTWAIT, 0}	0, 0}
 offset_dropped	streams	OPS[op->opcode].position ? op->offset : 0;	0;
@@ -101,3 +101,13 @@ poll_error_lost	wake	return got || waited >= 0 ? got : waited;	return got;
 poll_blocks	timed	int waited = backend_wait(d, min_complete, min_usec, max_ns);	int waited = backend_wait(d, min_complete, min_usec, -1);
 gauge_keeps_wake	wake_gauged	uint32_t want = d->rewake || !max_ns ? 0 : min_complete;	uint32_t want = !max_ns ? 0 : min_complete;
 gauge_blocks_ready	wake_gauged	__atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head < want;	1; want += __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head >= want;
+# Seeded: CLOSE by the fd's list.
+close_by_fd	dups	    int by_fd = (uint32_t)fd >= KEPT_FDS;	    int by_fd = 1;
+close_first_only	cuts	        id = link_of(d, id)->next;	        break;
+close_forgets_polls	cuts	        list(d, f, POLL_ID | k, fd, closes);	        list(d, NULL, POLL_ID | k, fd, closes);
+close_forgets_held	cuts	        list(d, f, (uint32_t)op->user, fd, closes);	        list(d, NULL, (uint32_t)op->user, fd, closes);
+unlist_keeps_first	cuts	d->fds[l->fd].first == id) d->fds[l->fd].first = l->next;	d->fds[l->fd].first == id) d->fds[l->fd].first = END;
+unlist_older_file	reused	d->fds[l->fd].closes == l->closes + 1 && d->fds[l->fd].first == id	1
+fds_older_file	reused	    if (f->closes != closes + 1) *f	    if (!f->closes) *f
+poll_cancel_misses	polls	            if (d->polls[k].user != op->addr) continue;	            if (d->polls[k].user == op->addr) continue;
+poll_user_kept	twins	 || target == POLL_USER ? CUT_USER	 ? CUT_USER

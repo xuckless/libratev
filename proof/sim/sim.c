@@ -129,6 +129,9 @@ static const struct scenario {
     {"overflow", OP(NOP) | OP(SEND_ZC), ONE_BY_ONE, {STREAM}, WAITS(PLAIN), 3, 1, 1, 0, 2, NULL, 0, -1u},
     {"streams", OP(READ) | OP(WRITE) | OP(RECV) | OP(SEND) | OP(CONNECT) | OP(READABLE) | OP(SHUTDOWN), VARIES | CANCELS_OPS | SHUTS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
     {"cuts", OP(RECV) | OP(CONNECT) | OP(READABLE) | OP(CLOSE), CANCELS_OPS | REUSES_FDS | UNIX, {STREAM, STREAM}, WAITS(PLAIN), 3, 0, 0, 1, 4, NULL, 0, 0},
+    {"reused", OP(RECV) | OP(POLL) | OP(CLOSE), CLOSES_FDS | REUSES_FDS, {STREAM}, WAITS(PLAIN), 3, 0, 0, 1, 4, NULL, 0, 0},
+    {"close_full", OP(RECV) | OP(CLOSE), 0, {STREAM}, WAITS(PLAIN), 4, 0, 1, 0, 4, NULL, 0, 0},
+    {"dups", OP(RECV) | OP(POLL) | OP(READABLE) | OP(CLOSE), CANCELS_OPS | REUSES_FDS, {STREAM, DUP}, WAITS(PLAIN), 3, 0, 0, 1, 4, NULL, 0, 0},
     {"datagrams", OP(SENDTO) | OP(RECVFROM) | OP(RECV_DGRAM) | OP(SENDMSG) | OP(RECVMSG), VARIES | CANCELS_OPS, {DGRAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
     {"unix", OP(CONNECT) | OP(SEND) | OP(SENDTO) | OP(SENDMSG) | OP(RECVFROM), CANCELS_OPS | CLOSES_FDS | REUSES_FDS | UNIX, {DGRAM}, WAITS(PLAIN), 2, 0, 1, 1, 4, NULL, 0, 0},
     {"unix_reused", OP(SEND), CANCELS_OPS | CLOSES_FDS | REUSES_FDS | UNIX, {STREAM, DGRAM}, WAITS(PLAIN), 2, 0, 0, 1, 4, NULL, 0, 0},
@@ -145,6 +148,10 @@ static const struct scenario *sc;
 
 static int unix_sockets(void) {
     return (sc->may & UNIX) != 0;
+}
+
+static int refused(void) {
+    return W.faults < sc->faults;
 }
 
 // ---- The driver -------------------------------------------------------------------------
@@ -354,7 +361,7 @@ static int unnotified(void) {
 // buffer's are whatever they were.
 static uint32_t matters(int b, const uint8_t **from) {
     const struct shared *d = &the_driver()->shared;
-    if (!blocks[b].live || b == block_of(d->held) || b == block_of(the_driver()->again) || b == block_of(the_driver()->sends) || (d->lent && b == block_of(d->lent))) return 0;
+    if (!blocks[b].live || b == block_of(d->held) || b == block_of(the_driver()->again) || b == block_of(the_driver()->fds) || b == block_of(the_driver()->polls) || b == block_of(the_driver()->buckets) || (d->lent && b == block_of(d->lent))) return 0;
     *from = arena + blocks[b].at;
     if (blocks[b].size > 1u << MIN_SHIFT) return blocks[b].size;
     for (int k = 0; k < SLOTS; k++) {
@@ -386,7 +393,7 @@ static uint64_t canon(void) {
     for (size_t i = 0; i < d->shared.held_cap; i++) {
         struct held h = d->shared.held[i];
         if (!h.bytes) continue;
-        if (h.phase == IN_OS) h.result = h.op != NO_FD && d->again[i].closes == *closes_of((int)h.op);
+        if (h.phase == IN_OS) h.result = h.op != NO_FD && d->again[i].link.closes == *closes_of((int)h.op);
         VALUE(i);
         VALUE(h.user);
         VALUE(place((uintptr_t)h.bytes));
@@ -396,7 +403,21 @@ static uint64_t canon(void) {
         VALUE(h.phase == IN_OS ? h.op | (uint64_t)d->again[i].how << 32 : 0);
         VALUE(h.notifs);
     }
-    for (uint32_t fd = FIRST_FD; fd < d->sends_cap && fd < FDS; fd++) VALUE(d->sends[fd].closes == *closes_of((int)fd) + 1 ? 1 + d->sends[fd].how : 0);
+    // The lists: what a CLOSE cancels, and in what order.
+    for (uint32_t fd = FIRST_FD; fd < d->fds_cap && fd < FDS; fd++) {
+        int known = d->fds[fd].closes == *closes_of((int)fd) + 1;
+        VALUE(known ? 1 + d->fds[fd].how : 0);
+        for (uint32_t id = known ? d->fds[fd].first : UINT32_MAX; id != UINT32_MAX; id = link_of(the_driver(), id)->next) VALUE(id);
+        VALUE(-1);
+    }
+    // The polls' records: which is whose, and which comes next.
+    uint8_t spare[SLOTS + 1] = {0};
+    uint32_t next = d->polls_cap ? d->polls_free : UINT32_MAX;
+    for (int i = 0; i <= SLOTS && next != UINT32_MAX; i++, next = d->polls[next].next) {
+        VALUE(next);
+        if (next <= SLOTS) spare[next] = 1;
+    }
+    for (uint32_t k = 0; k <= SLOTS && k < d->polls_cap; k++) VALUE(spare[k] ? 0 : d->polls[k].user);
     VALUE(d->shared.lent_free);
     for (size_t i = 0; i < d->shared.lent_cap && i < BUFS + 2; i++) {
         const struct lent *l = &d->shared.lent[i];
@@ -480,14 +501,14 @@ static int in_requests(int k) {
 
 static int owner_of(const struct io_uring_sqe *s) {
     int tagged = TAGGED(s->user_data);
-    uint64_t user = tagged ? s->user_data & ~DATA_TAG : s->user_data;
+    uint64_t user = tagged ? s->user_data & ~DATA_TAG : s->opcode == IORING_OP_POLL_ADD ? the_driver()->polls[s->user_data >> 32].user : s->user_data;
     if (s->user_data == NOTIFY_USER) {
         CHECK(s->opcode == IORING_OP_READ && s->fd == EVENT_FD && s->len == 8, "an SQE of the notify's user that isn't its READ");
         for (int i = 0; i < W.nreqs; i++) CHECK(W.reqs[i].op != NONE || W.reqs[i].sqe.opcode != IORING_OP_READ, "the notify's READ twice");
         return NONE;
     }
     if (s->user_data == CUT_USER) {
-        CHECK(s->opcode == IORING_OP_ASYNC_CANCEL && s->cancel_flags & IORING_ASYNC_CANCEL_FD, "an SQE of the cut's user that isn't one");
+        CHECK(s->opcode == IORING_OP_ASYNC_CANCEL, "an SQE of the cut's user that isn't one");
         return NONE;
     }
     for (int k = 0; k < SLOTS; k++) {
@@ -568,6 +589,8 @@ static void push_op(uint32_t opcode, int fd, uint64_t user, uint64_t target_user
     case EVENTS: op.len = opcode == RATEV_POLL ? POLL_MASK : op.len; break;
     default: break;
     }
+    // Before the push: one that needs room submits what is queued.
+    for (int i = 0; i < SLOTS && opcode == RATEV_CLOSE; i++) W.ops[i].cut |= W.ops[i].phase != FREE && W.ops[i].fd == fd;
     struct op o = {.user = op.user, .phase = QUEUED, .opcode = (uint8_t)opcode, .fd = (int8_t)fd, .file = (int8_t)file_at(fd), .buf = (int8_t)buf, .target = (int8_t)target, .len = 2, .at = (uint8_t)at};
     int r;
     if (buf == NONE) {
@@ -588,7 +611,6 @@ static void push_op(uint32_t opcode, int fd, uint64_t user, uint64_t target_user
     W.ops[k] = o;
     if (target >= 0) W.ops[target].cut = 1;
     if (opcode == RATEV_CLOSE && o.file != NONE) W.files[o.file].closing = 1;
-    for (int i = 0; i < SLOTS && opcode == RATEV_CLOSE; i++) W.ops[i].cut |= i != k && W.ops[i].phase != FREE && W.ops[i].fd == fd;
 }
 
 static void act_push(int a, int b) {
@@ -611,7 +633,7 @@ static void act_cancel(int a, int b) {
 
 enum { LENT_SIZE = 4 }; // two ops' bytes
 
-static const uint64_t KEPT[] = {NOTIFY_USER, DATA_TAG, DATA_TAG | 1, 999};
+static const uint64_t KEPT[] = {NOTIFY_USER, DATA_TAG, DATA_TAG | 1, POLL_USER, 999};
 static void act_cancel_kept(int a, int b) {
     (void)b;
     push_op(RATEV_CANCEL, 0, 0, KEPT[a], NONE, NONE, 0);
@@ -1018,7 +1040,10 @@ static void begin(void) {
     driver_fds[0] = 0;
     W.closing_fd = NONE;
     for (int i = 0; i < SLOTS; i++) W.ops[i].file = NONE;
-    for (int i = 0; i < 3 && sc->files[i]; i++) new_file(sc->files[i]);
+    for (int i = 0; i < 3 && sc->files[i]; i++) {
+        if (sc->files[i] == DUP) W.fds[FIRST_FD + i] = W.fds[FIRST_FD + i - 1];
+        else new_file(sc->files[i]);
+    }
     W.pushes = sc->pushes, W.notifies = sc->notifies, W.faults = sc->faults, W.reuses = sc->reuses;
     W.varies = (sc->may & VARIES) != 0;
     if (setjmp(stop)) fprintf(stderr, "sim: open: %s\n", failure), exit(2);
