@@ -57,6 +57,32 @@ Before is main at 9a8b0b7, after is 2.7 on it. 2.6 itself, in the same rounds: 6
 
 **For a user who counts cycles:** link the static library (the shared one costs a NOP 77.7 cycles for 63.3, a RECV 187 for 166) and build it with `-flto` with your program: 63.3 → 61.6 for a NOP, 165.7 → 136.6 for a RECV, 162.1 → 124.6 for a lent one (measured before the `fill` change). `-O3` alone gives 4–7% on ops with data. The default stays `-O2` without LTO, whose objects tie a library to one compiler.
 
+## `ratev_driver_poll` and the idle clock
+
+Driver 2.8, 2026-12-21, on io_uring, `bench/driver_ops.c` as above; medians of 5 interleaved rounds, ns [min–max] per op and user cycles per op. Pair is `wait_min` and `reap`, poll is `ratev_driver_poll`, timed is the pair on a driver that has called `ratev_driver_info`:
+
+| op, ops a wait | 2.7, pair | 2.8, pair | 2.8, poll | 2.8, timed |
+|---|---:|---:|---:|---:|
+| NOP, 2 | 71.5 [71.2–72.2], 146.1 | 66.3 [66.1–66.7], 136.1 | 66.2 [66.1–66.4], 132.6 | 66.2 [66.1–66.3], 135.9 |
+| NOP, 32 | 27.8 [27.7–28.2], 67.1 | 26.5 [26.4–26.6], 63.3 | 26.6 [26.5–26.8], 63.7 | 26.6 [26.5–26.7], 63.3 |
+| RECV, 2 | 337 [330–358], 334 | 332 [330–333], 344 | 331 [330–357], 347 | 334 [331–355], 344 |
+| RECV, 32 | 131.8 [131.5–133.6], 144.5 | 133.1 [132.8–133.9], 148.2 | 133.4 [133.0–134.0], 149.0 | 133.2 [132.8–135.9], 148.9 |
+| SEND, lent, 2 | 427 [416–440], 343 | 424 [422–434], 349 | 436 [428–441], 352 | 428 [419–441], 350 |
+| SEND, lent, 32 | 304 [301–311], 152.5 | 304 [300–307], 152.4 | 304 [300–308], 152.0 | 306 [299–308], 152.6 |
+
+**From C the poll saves next to nothing**: one handle check, 3 cycles an op at 2 ops a wait (NOP), and noise on the rest. It is there for bindings, where each call crosses an FFI (cgo, JNI, a Python or Node extension), and for the simpler loop. 2.7 against 2.8 moves by a few per cent either way with no change on those paths but where the code lies: read nothing into it.
+
+**The clock.** None of the ops above blocks, so timed costs nothing there. `bench/notify_pingpong.c`, where every wait blocks (two drivers on CPUs 2 and 4, 200,000 round trips, two blocking waits each, 5 rounds):
+
+| | round trips/s | user + system µs per round trip |
+|---|---:|---:|
+| io_uring, untimed | 349,000 [342–356] | 2.59 |
+| io_uring, timed | 350,000 [342–350] | 2.82 |
+| epoll, untimed | 318,000 [317–321] | 3.02 |
+| epoll, timed | 319,000 [315–321] | 3.03 |
+
+So about 0.1 µs of CPU per wait that blocks on io_uring, two clock reads and the enter that submits apart from the block, and less than the noise on epoll. That is 9% of an exchange that does nothing else, so the clock is off until a driver's first `ratev_driver_info`: a runtime that never asks pays a test of one field.
+
 ## The inventory
 
 ### Setup flags
@@ -110,7 +136,7 @@ Before is main at 9a8b0b7, after is 2.7 on it. 2.6 itself, in the same rounds: 6
 
 | feature | kernel | verdict | why |
 |---|---|---|---|
-| `ACCEPT` with `IORING_ACCEPT_DONTWAIT`, READABLE (`POLL_ADD`) | 6.10 | **used** | [Nerf #9](NERFS.md#9-accept-never-waits): liburing#1704, an ACCEPT armed while another on the socket is cancelled loses its wakeup. Still open, and it reproduces on 7.3.9 ([ISSUES.md](ISSUES.md), kernel 1) |
+| `ACCEPT` with `IORING_ACCEPT_DONTWAIT`, READABLE and POLL (`POLL_ADD`) | 6.10 | **used** | [Nerf #9](NERFS.md#9-accept-never-waits): liburing#1704, an ACCEPT armed while another on the socket is cancelled loses its wakeup. Still open, and it reproduces on 7.3.9 ([ISSUES.md](ISSUES.md), kernel 1) |
 | Multishot ACCEPT (`IORING_ACCEPT_MULTISHOT`), `ACCEPT_POLL_FIRST` | 5.19, 6.10 | not applicable yet | Same exclusive wait as #9, and the benchmarks accept once per connection lifetime: zero in steady state. For short connections it saves an SQE per accept; it needs an op with several completions in the ABI |
 | `RECV`, `SEND`, `CONNECT`, `SENDMSG`, `RECVMSG`, `CLOSE` (with a hard-linked fd cancel), `ASYNC_CANCEL`, `TIMEOUT` | 5.1–5.6 | **used** | Since driver 1 |
 | `IORING_RECVSEND_POLL_FIRST` | 5.19 | **measured, rejected** | −1 to −4% on RECV, −10% with SEND too: 99.9% of an echo's RECVs complete inline (ratio's [`bench/README.md`](https://github.com/xuckless/ratio/blob/main/bench/README.md), "The kernel side") |
@@ -118,6 +144,8 @@ Before is main at 9a8b0b7, after is 2.7 on it. 2.6 itself, in the same rounds: 6
 | `SOCKET`, `BIND`, `LISTEN` | 5.19, 6.11 | not applicable | Socket setup is blocking in the ABI (no I/O wait); one call each |
 | `URING_CMD` socket commands (`GETSOCKOPT`, `SETSOCKOPT`, `SIOCINQ`, `SIOCOUTQ`, `GETSOCKNAME`, `TX_TIMESTAMP`) | 6.7–6.18 | not applicable | `ratev_set_option` and `ratev_local_addr` never wait; TX timestamps would be a QUIC feature, a row of `ratev_dgram` when asked for |
 | `SHUTDOWN` | 5.11 | **used** | Driver 2.7: half-close, for proxies, HTTP and TLS. The kernel always runs it in a worker (`REQ_F_FORCE_ASYNC`), so it costs a worker wake where `shutdown(2)` costs a syscall; once per connection |
+| `POLL_ADD` with any mask | 5.1 | **used** | Driver 2.8's POLL, one-shot. Its CQE doesn't say which op it was and reap keeps no record of ops without data, so `RATEV_POLL_*` are Linux's own poll bits and pass unchanged |
+| Multishot poll (`IORING_POLL_ADD_MULTI`), `POLL_REMOVE`'s update | 5.13 | not applicable | An op completes once in this ABI. A POLL costs an SQE each time, usually in an enter the loop makes anyway |
 | NAPI busy poll (`REGISTER_NAPI`) | 6.9 | not testable here | Real NICs only; a per-driver setter when one can be measured |
 
 ### Waking, timers and the rest

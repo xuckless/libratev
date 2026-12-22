@@ -4,7 +4,10 @@
 // run it with RATEV_URING_OFF=msg_ring for the eventfd path.
 //
 //   make && cc -O2 -I. -pthread -o notify_pingpong bench/notify_pingpong.c build/libratev.a
-//   taskset -c 2,4 ./notify_pingpong 200000
+//   taskset -c 2,4 ./notify_pingpong 200000 [timed]
+//
+// Every wait blocks here, so `timed`, which starts each driver's clock of blocked time
+// (ratev_driver_info), shows all that the clock costs.
 #include "ratev.h"
 
 #include <pthread.h>
@@ -14,6 +17,7 @@
 
 static int64_t drivers[2] = {-1, -1};
 static long rounds;
+static int timed;
 
 // Waits until a notify ends a wait: a wait may end with nothing (CONTRACT.md §9), so it counts
 // a wake only once the peer's turn says so.
@@ -23,6 +27,8 @@ static void *side(void *arg) {
     long me = (long)arg;
     __atomic_store_n(&drivers[me], ratev_driver_open(8), __ATOMIC_RELEASE);
     struct ratev_done done[8];
+    struct ratev_info info;
+    if (timed) ratev_driver_info(drivers[me], &info, sizeof info);
     while (__atomic_load_n(&drivers[1 - me], __ATOMIC_ACQUIRE) < 0) {}
     for (long i = me; i < 2 * rounds; i += 2) {
         while (__atomic_load_n(&turn, __ATOMIC_ACQUIRE) != i) {
@@ -38,6 +44,7 @@ static void *side(void *arg) {
 
 int main(int argc, char **argv) {
     rounds = argc > 1 ? atol(argv[1]) : 100000;
+    timed = argc > 2;
     pthread_t t[2];
     uint64_t start = ratev_clock_ns();
     for (long k = 0; k < 2; k++) pthread_create(&t[k], NULL, side, (void *)k);

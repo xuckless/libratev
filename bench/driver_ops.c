@@ -2,9 +2,10 @@
 // for ops the kernel does little for (docs/IO_URING.md, "The driver's own cost per op").
 //
 //   make && cc -O2 -I. -o driver_ops bench/driver_ops.c build/libratev.a -lpthread
-//   perf stat -e cpu_core/cycles/u,cpu_core/instructions/u taskset -c 2 ./driver_ops MODE BATCH OPS
+//   perf stat -e cpu_core/cycles/u,cpu_core/instructions/u taskset -c 2 ./driver_ops MODE BATCH OPS [poll] [timed]
 //
-// MODE is a row of MODES. It prints ns per op; perf's user cycles over OPS are the driver's and
+// MODE is a row of MODES. `poll` reaps by ratev_driver_poll, not wait then reap; `timed` asks for
+// ratev_driver_info first, which starts the clock of blocked time. It prints ns per op; perf's user cycles over OPS are the driver's and
 // this loop's, which is the same before and after a change to the driver. What feeds or empties
 // the socket is one plain call per batch, and churn's sockets are made outside the driver.
 #include "ratev.h"
@@ -41,10 +42,12 @@ static void must(int ok, const char *what) {
 
 int main(int argc, char **argv) {
     const struct mode *m = NULL;
-    for (size_t i = 0; argc == 4 && i < sizeof MODES / sizeof *MODES; i++) m = strcmp(argv[1], MODES[i].name) ? m : &MODES[i];
+    int polls = 0, timed = 0;
+    for (int i = 4; i < argc; i++) polls |= !strcmp(argv[i], "poll"), timed |= !strcmp(argv[i], "timed");
+    for (size_t i = 0; argc >= 4 && i < sizeof MODES / sizeof *MODES; i++) m = strcmp(argv[1], MODES[i].name) ? m : &MODES[i];
     unsigned batch = m ? (unsigned)atoi(argv[2]) : 0;
     if (!batch || batch > MOST || batch % 2) {
-        fprintf(stderr, "usage: driver_ops nop|recv|recv_lent|send|send_lent|churn BATCH(even, up to %d) OPS\n", MOST);
+        fprintf(stderr, "usage: driver_ops nop|recv|recv_lent|send|send_lent|churn BATCH(even, up to %d) OPS [poll] [timed]\n", MOST);
         return 2;
     }
     uint64_t ops = strtoull(argv[3], NULL, 10);
@@ -55,6 +58,8 @@ int main(int argc, char **argv) {
     must(listener >= 0 && ratev_local_addr(listener, &at, sizeof at) == 0, "listen");
     int64_t d = ratev_driver_open(2 * MOST);
     must(d >= 0, "open");
+    struct ratev_info info;
+    must(!timed || ratev_driver_info(d, &info, sizeof info) > 0, "info");
     uint64_t ids[MOST];
     static uint8_t in[SIZE], all[SIZE * MOST];
     uint8_t *ptr;
@@ -73,8 +78,8 @@ int main(int argc, char **argv) {
             must((m->bytes == LENT ? ratev_driver_push_buf(d, &op, ids[i], SIZE) : ratev_driver_push(d, &op, in, SIZE)) == 0, "push");
         }
         for (unsigned got = 0; got < batch;) {
-            ratev_driver_wait(d, batch - got);
-            int n = ratev_driver_reap(d, done, MOST);
+            if (!polls) ratev_driver_wait(d, batch - got);
+            int n = polls ? ratev_driver_poll(d, done, MOST, batch - got, 0, -1) : ratev_driver_reap(d, done, MOST);
             for (int i = 0; i < n; i++) {
                 uint64_t id;
                 size_t size;
