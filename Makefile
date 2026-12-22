@@ -124,13 +124,13 @@ fuzz: $(OUT)/driver_fuzz
 PROVE_FCT := class_of any_driver_fd keep_driver_fd mark_driver_fds self owned driver_fd held_of lent_of arrived \
 	release let_go reaped ratev_driver_notify ratev_buf_bytes ratev_driver_take ratev_driver_take_msg take_held pooled unpool \
 	unlend ratev_buf_free lend lend_out ratev_driver_take_buf ratev_driver_take_buf_msg free_returns shut destroy ratev_driver_close \
-	check_opcode check_user check_len check_path check_flags push hold \
+	check_opcode check_user check_len check_path check_flags push hold send_by give_back vacate gather push_pieces \
 	ratev_driver_wait_min ratev_driver_wait ratev_driver_reap ratev_driver_poll write_info ratev_driver_info
 # These move structs in and out of bytes, which WP's Typed model refuses: they are proved in its
 # Bytes model, on the same contracts.
-PROVE_BYTES_FCT := check_addr fill write_msg
+PROVE_BYTES_FCT := check_addr fill write_msg entry_at piece_at write_piece
 # These have goals Alt-Ergo proves only split, one per path and conjunct (-wp-split).
-PROVE_SPLIT_FCT := enqueue free_lent ratev_buf_alloc take_buf_held drain_closed
+PROVE_SPLIT_FCT := enqueue enqueue_pieces free_lent ratev_buf_alloc take_buf_held drain_closed
 # socket.c's moves between ratev_addr and ratev_dgram and the OS's sockaddrs and control messages,
 # in the Bytes model, over glibc's layouts (proof/include); __cmsg_nxthdr is glibc's, copied there.
 PROVE_SOCKET_FCT := to_sockaddr from_sockaddr add_control to_control from_control rights __cmsg_nxthdr
@@ -144,7 +144,7 @@ list = $(subst $(eval) ,$(comma),$(strip $(1)))
 # does for a global whose address C never takes, the drivers it points to were given a region
 # that made any live driver contradictory, and every contract over one held vacuously
 # (docs/DRIVER_PROOFS.md, "Mutants WP rejects").
-PROVE_TIMEOUT ?= 60
+PROVE_TIMEOUT ?= 120
 PROVE_PAR ?= 6
 FRAMA_C := frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -wp -wp-rte -wp-init-const -wp-alias-vars=table \
 	-wp-prover alt-ergo -wp-timeout $(PROVE_TIMEOUT) -wp-par $(PROVE_PAR) -wp-memlimit 1500 -wp-cache none \
@@ -204,7 +204,7 @@ mutants: | $(OUT)
 # Eva over the driver's files that need no kernel ring, as proof/eva.c's closed program
 # (docs/DRIVER_PROOFS.md, "Stage 5"). Its alarms are explained there, not zero: it fails when
 # their count is not EVA_ALARMS, so a new one is triaged before it is let in.
-EVA_ALARMS := 668
+EVA_ALARMS := 747
 eva: | $(OUT)
 	frama-c -machdep ./proof/machdep.yaml -cpp-extra-args=-std=c11 -cpp-frama-c-compliant \
 		common.c socket.c posix.c version.c proof/eva.c -eva -main main -then -metrics -metrics-eva-cover > $(OUT)/eva.log 2>&1

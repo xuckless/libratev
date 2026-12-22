@@ -11,6 +11,12 @@
 #include <sched.h>
 #include <unistd.h>
 
+#ifdef __FRAMAC__
+// As deque.c's: Frama-C's builtin takes pointers of one type a program, which common.c's CAS has.
+#define __atomic_compare_exchange_n(p, e, d, weak, success, failure) \
+    ({ int ok_ = *(p) == *(e); if (ok_) *(p) = (d); else *(e) = *(p); ok_; })
+#endif
+
 uint32_t fd_closes[CLOSE_COUNTS];
 
 // The closes under way, each in a cache line of its own: the fd it closes, or 0. A thread starts at its

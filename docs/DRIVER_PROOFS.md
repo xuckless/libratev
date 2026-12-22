@@ -15,7 +15,7 @@ make mutants         # each mutant of proof/mutants.tsv must fail its proof
 
 All three run Frama-C 33.0 with Alt-Ergo 2.6.2, as in the `framac/frama-c:33.0` image; the `prove` job of
 `.github/workflows/ci.yml` runs the first two in that image, and its `genmc` job `make genmc`, when the workflow is started by hand. WP checks every contract and,
-with `-wp-rte`, every memory access, signed overflow, shift and cast: 60 s a goal, six goals at once, 1.5 GB a prover,
+with `-wp-rte`, every memory access, signed overflow, shift and cast: 120 s a goal, six goals at once, 1.5 GB a prover,
 no cache, so every run proves every goal again. Locally, `proof/box.sh` runs a command in the same image, with
 the repository mounted and the container capped at `BOX_MEM` (10G) in a systemd scope, so a prover that runs away is killed,
 not the machine:
@@ -44,25 +44,18 @@ goal of that repro.
 
 ## Proof debt
 
-**The last commit fully proved is c643884 (ABI 2.7)**: `make prove`, `make prove-vacuity`, `make mutants` and `make genmc`
-all passed on it. Proofs run at milestones, on a finished driver, not on each change, so later code is tested, fuzzed and
-explored by `make sim` and `make scope`, not proved. "Proved" below is of that commit, but for what this list names. A change to a function
-that has a contract, or that a GenMC harness runs, adds a line here; the next milestone clears the list. No contract, mutant
-or harness is dropped meanwhile.
+**None: the driver as it stands (ABI 3.2, frozen) is the one proved.** `make prove`, `make prove-vacuity`, `make mutants`,
+`make eva`, `make genmc`, `make sim` and `make scope` all passed on it on 2026-12-22. A later change to a function that has a
+contract, or that a GenMC harness runs, adds a line here, and the next milestone clears the list.
 
-| Since | Functions | What has run |
+What 2.8 to 3.2 added, and what says so:
+
+| Added | Proved by WP | Not by WP |
 |---|---|---|
-| 3.2, SENDMSG_ZC | `common.c`: `push_pieces` (new, and SENDV's too; `enqueue` and `fill` are as before 3.1 again, but for LENT), `check_addr` (told the payload), `write_msg`, `push`, `release`, `reaped`; the helpers marked HOT are inlined, nothing else. `uring.c`: `prepare`, `resend` (a zero-copy send that goes again tries first, never waits in the kernel), `report`, `backend_reap` | `make scope` (`pieces_zc`: 276,007 states, to the end), `make sim` (`gathered_zc`, `zc_unix` and 3 mutants), `make sim-real` with the opcode. |
-| 3.1, SENDV | `common.c`: `push`, `enqueue`, `release`, `free_lent`; new there: `gather`, `give_back`; `common.h`: `lent_val` (a SENDING entry, which no contract says more of yet). `uring.c`: `how_first`, `prepare` | `make scope` (its `pieces` scope to the end: 234,674 states, one owner for each block and the right count for each entry) and its 8 mutants; `make sim` (`gathered`, `gathered_unix`) and its 4. |
-| Leaner hot path | `common.c`: `reaped`, `check_len` (reads its row in place), `free_returns` (kept apart); `common.h`: `let_go`, new, which `reaped`'s mutants now change. `uring.c`: `backend_room`, `backend_queue`, `backend_reap`, `list`, `next_sqe`; new there: `grow`, `fresh_sqe`, `report` | `make prove` of `let_go`, `reaped`, `check_len` and `held_of` (96 of 96 goals). For `uring.c`, `make sim` and its mutants. |
-| The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
-| `make scope` (f1ca553) | `common.c`: `held_slot`, `lent_room`, whose contracts are trusted | Their tables' first size got a name, `FIRST_CAP`; no code changed. |
-| Closes side by side | `common.c`: `any_driver_fd`, `mark_driver_fds`, `keep_driver_fd` (atomic accesses), `check_opcode` (no lock), `ratev_driver_open`, `ratev_driver_close`; new there: `open_clear` | The contracts are unchanged; `check_opcode`'s and close's still allow the lock to be assigned. `make genmc`'s new harness, `closes`, and its mutants ran; the others did not. |
-| 3.0 | `common.c`: `check_user` (one more reserved user, in its contract too) | Nothing but the tests and `make sim`. `uring.c`: `backend_room`, `backend_queue`, `backend_reap`; new there: `cut_off`, `bucket_of`, `name_poll`, `link_of`, `ops_of`, `list`, `unlist`. |
-| Interrupted and paused ops | `uring.c`: `backend_queue`, `backend_wait`, `backend_reap`, `resend`; new there: `how_first`, `how_on`, `prepare`; `flags_to` is gone | No contract changed; `common.c` is untouched. `posix.c`'s `pause_until`, `epoll.c` and `kqueue.c` have none. GenMC not run. |
-| 2.8 | `common.c`: `push` (POLL's events); new there: `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | `make prove` (3,466 of 3,466 goals), `make prove-vacuity` (0 of 63 probes proved) and `make eva` passed. `make mutants` was stopped after 50 of its 169 rows, all as expected; none of 2.8's 18 rows has run. |
-| 2.8 | `iocp.c`: `backend_wait`'s `start` and `finish`, `free_orphan` | They also close an AFD poll's duplicate of its socket. GenMC's router harness models the records, not that handle; only CI's Windows tests and fuzz ran it. |
-| 2.8 | `uring.c`: `backend_wait`, `backend_reap` | `make genmc` passed, before this was rebased on the simulator's changes and a redundant check left the clock's path of `backend_wait`. |
+| SENDV and SENDMSG_ZC (3.1, 3.2) | [Sends that gather](#sends-that-gather): the push, its refusals, the buffers' move to SENDING and back, every memory access | how many sends read a buffer: `make scope`; the backend's half: `make sim` |
+| POLL, `ratev_driver_poll`, `ratev_driver_info` (2.8) | [Wait, reap and poll](#wait-reap-and-poll) | |
+| The leaner hot path | `reaped`, `let_go`, `check_len` | `uring.c`'s: `make sim`, and GenMC's `ring` and `wake` |
+| Closes side by side (3.0) | | GenMC's `closes` |
 
 ## Status
 
@@ -79,8 +72,10 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | `class_of`, `any_driver_fd`, `keep_driver_fd`, `mark_driver_fds`, `self`, `owned`, `driver_fd`, `held_of`, `lent_of`, `release`, `reaped`, `arrived` | proved (Typed) | Stage 0. |
 | `ratev_driver_notify`, `ratev_buf_bytes`, `ratev_driver_take`, `ratev_driver_take_msg`, `take_held` | proved (Typed) | Stages 0 and 2. |
 | `check_opcode`, `check_user`, `check_len`, `check_path`, `check_flags`, `push`, `hold` | proved (Typed) | Stage 1. |
+| `push_pieces`, `gather`, `send_by`, `give_back`, `vacate`, `let_go` (`common.h`) | proved (Typed) | [Sends that gather](#sends-that-gather). |
+| `piece_at`, `write_piece`, `entry_at` | proved (Bytes) | The same: they move structs in and out of bytes. |
 | `check_addr`, `fill`, `write_msg` | proved (Bytes) | Stages 1 and 2: they move structs in and out of bytes. |
-| `enqueue` | proved (split) | Stage 1. |
+| `enqueue`, `enqueue_pieces` | proved (split) | Stage 1, and [Sends that gather](#sends-that-gather). |
 | `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | proved (Typed) | [Wait, reap and poll](#wait-reap-and-poll). |
 | `pooled`, `unpool`, `lend`, `lend_out`, `unlend`, `ratev_buf_free`, `ratev_driver_take_buf`, `ratev_driver_take_buf_msg`, `free_returns`, `shut`, `destroy`, `ratev_driver_close` | proved (Typed) | Stages 2 and 3. |
 | `free_lent`, `ratev_buf_alloc`, `take_buf_held`, `drain_closed` | proved (split) | Stage 3. |
@@ -123,10 +118,6 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 | File | Functions | State | Why |
 |---|---|---|---|
 | `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `backend_wait`, `backend_reap`, `ratev_test_uring_features` | explored to a bound, not proved ([The simulated kernel](#the-simulated-kernel)); the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first; `proof/sim` has one, for running, not proving. Its hooks' contracts in `common.c` are trusted. |
-| `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
-| `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `receive`, `read_stream`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
-||||||| base
-| `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `backend_wait`, `backend_reap`, `ratev_test_uring_features` | none; the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first. Its hooks' contracts in `common.c` are trusted. |
 | `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
 | `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `receive`, `read_stream`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
 | `iocp.c` | every function | none; the router's protocol GenMC's model (`routing.c`) | Windows. |
@@ -384,12 +375,33 @@ these contracts say what is called, not what the OS gives:
 
 `push` also ensures `events_ok`: it takes no POLL whose mask is empty or names a bit that can't be asked for.
 
+### Sends that gather
+
+SENDV and SENDMSG_ZC (3.1, 3.2) name their bytes by a list of `ratev_piece`s, each a part of a lent buffer that other sends may
+read too. Their push is apart from the others' (`push_pieces`, `enqueue_pieces`), which keeps `enqueue`'s proof and every other op's
+speed. What the list and the held `struct pieces` say is bytes to the Typed model, so three functions of a line or so
+move it (`piece_at`, `write_piece`, `entry_at`), proved in the Bytes model, and the rest is proved for whatever they give.
+
+| Function | Proved |
+|---|---|
+| `push_pieces` | -EINVAL for a list that is empty, not a whole number of pieces or longer than `RATEV_MAX_PIECES`, for a lent buffer in the list's place and for a reserved user; on 0 the op holds its slot, IN_OS. Keeps `SHARED_OK`. |
+| `enqueue_pieces` (split) | The op's block is large enough for its head and pieces, and goes back to the pool when a piece is refused. Keeps `SHARED_OK`. |
+| `gather` | Only a LENT or SENDING buffer becomes the op's to read, never a HELD one, whose bytes an op may write; on an error no lent entry has changed. It writes only the op's own block. |
+| `send_by` | The move itself, between LENT and SENDING: nothing else changes, and `SHARED_OK` holds (no held slot names such an entry). |
+| `give_back` | A take gives each buffer back, touching only SENDING entries. That each is SENDING it checks, though it always is: as with `lend`'s free list, the proof rests on the check, since no contract says what held bytes name. |
+| `vacate` | What `take_held` ends with, apart so that its copies stay out of these goals: `give_back`, `release` and `unpool`. |
+| `free_lent`, `ratev_buf_free` | A SENDING buffer is `busy` too: -EBUSY, and unchanged. |
+
+The proof found the contract of `ratev_buf_free` behind the code: it said -EBUSY only of a HELD buffer. The code was right.
+**Not proved:** that `sends` counts the pieces that read a buffer, a sum over every held slot. `make scope` checks it after each call
+(scopes `pieces` and `pieces_zc`, to their ends), and catches `give_back` left out, too early or uncounted.
+
 ## Stage 4: socket.c's bounds
 
-**57 functions, 3212 goals, Alt-Ergo only** (2.8, [Proof debt](#proof-debt)): `common.c`'s 2721 (stage 3's 2606 and what 2.7's and 2.8's contracts add)
-and `socket.c`'s 491, in the Bytes model. Every goal proves at the pinned 60 s. The slowest took 50.8 s on a machine
-kept busy by other proofs, one of the split goals; busier still, 7 goals timed out that prove here, so a timeout wants a
-second run on a quiet machine. `socket.c`'s slowest takes 4.5 s. None proves `\false`
+**67 functions, 3576 goals, Alt-Ergo only** (3.2; the deque's 6 functions and 251 goals are apart): `common.c`'s 60 functions and
+3096 goals, 3 of them the lemmas', and `socket.c`'s 7 and 480, in the Bytes model. A goal gets 120 s, 60 s until 3.2. The slowest,
+`ratev_driver_take_msg`'s assigns, takes 40 to 60 s alone; a timeout on a busy machine wants a second run on a quiet one.
+None proves `\false`
 at its entry.
 
 `socket.c` moves addresses and datagram metadata between the portable structs (`struct ratev_addr`,
@@ -448,11 +460,11 @@ unknown within their room, as a backend writes them. Its `main` opens a driver, 
 bitmap, which open destroys; then calls every entry point in any order, any number of times, with any arguments:
 handles live, stale and forged, any user, op, length and lease id, and bytes Eva knows nothing of. Last come
 `socket.c`'s blocking helpers and `posix.c`'s file ops on any bytes, the OS answering as Frama-C's libc specs allow.
-Eva reaches all but one of the 109 functions `main` can call, and 2137 of their 2189 statements (`eva.log` lists the
-rest by function; the one is `forked`, a fork handler, which it sees registered and never run), in about 3 minutes at its default precision. Eva's alarms are every place it can't rule out undefined
+Eva analyses 123 of the 132 functions, and reaches 2448 of their 2539 statements (`eva.log` lists the
+rest by function; `forked`, a fork handler, it sees registered and never run), in about 5 minutes at its default precision. Eva's alarms are every place it can't rule out undefined
 behaviour: an access out of bounds, a read of an uninitialized or freed value, an overflow, a misaligned pointer.
 
-**668 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
+**747 alarms, none certain.** Eva marks an alarm invalid when the fault happens on every path that reaches it; none
 is. The first run had two such statuses, and each was looked at:
 
 - **A fault, fixed.** `ratev_driver_open` called `destroy`, whose requires is the driver invariant, on a new driver
@@ -469,7 +481,9 @@ after 30 minutes, and four rounds of calls unrolled, with 32 precise allocations
 buffer's bytes reads its size twice, so that no sum wraps (three, in a proved function), and the harness's call of
 `ratev_driver_push_buf_at` passes the lease id it kept (one). 2.8 added two, the harness's counts of the waits and reaps it
 models, which it keeps for the hooks' contracts. Without them those contracts were false of the model, and Eva then left out all that
-follows a wait: a falsified contract cuts paths with no alarm, so look for `got status invalid` when a hook changes.
+follows a wait: a falsified contract cuts paths with no alarm, so look for `got status invalid` when a hook changes. 3.0 to 3.2 added 79, every one in a function
+WP proves: the gathering sends' own, and `take_held` and what it calls, now also reached with their blocks. A `got status invalid` is left at `push_pieces`' assert and `check_addr`'s two
+copies, in the call where `main` passes NULL, which `check_len` refuses before either.
 
 | Where | Alarms | Why none is a fault |
 |---|---|---|
@@ -534,7 +548,7 @@ UBSan, where a read of a freed block shows even if no table does.
 What makes merging states sound: `scrub()` overwrites every field no call may read, so a read of one changes a result;
 and each slot's next serial is checked to be above all it gave, so only an id's being live or dead matters.
 
-**Mutants.** 42 changes to `common.c` (`proof/scope_mutants.tsv`), all caught within 7 calls: a slot not cleared, a block
+**Mutants.** 50 changes to `common.c` (`proof/scope_mutants.tsv`), all caught within 7 calls: a slot not cleared, a block
 put in the pool twice or in the wrong class, bytes lent without a release, a freed buffer's held slot left, growth that
 doesn't zero, a failed growth taken for a slot, a full table grown, nodes lost, close freeing what the OS has. Two
 survived the first version, and each was a hole in the checker: it never asked for a buffer past a full table, and did
@@ -547,24 +561,44 @@ next driver on that slot gave out the parent's ids again, and a lease from befor
 
 A proof can pass for the wrong reason. Each claim above passed three checks:
 
-1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 57
-   must fail, and do (0 of 57 proved). A proved probe would mean that function's requires are contradictory under
+1. **Vacuity.** `make prove-vacuity` puts `assert \false` first in each proved function and runs WP on it. All 73 (the deque's 6
+   among them) must fail, and do. A proved probe would mean that function's requires are contradictory under
    WP's memory model, and its proofs empty. One was: kept as a plain value, as WP keeps a global whose address C
    never takes, the handle table made every live driver contradictory, and `owned` without its generation check
    still "proved". `-wp-alias-vars=table` fixed it ([ISSUES.md](ISSUES.md), "Proof tool issues", 2).
+   Then it runs WP's smoke tests, `\false` after each call and in each branch and loop, since 3.2: a contradiction inside the body, which the
+   first probe can't see. **There was one, and 2.8's proofs of wait, reap and poll were empty because of it.** The trusted contracts of
+   `backend_wait` and `backend_reap` had no `assigns`; for a function without a body Frama-C then takes what its pointers reach, so the
+   ghosts that count the calls could not change, while the ensures said they did. All after such a call proved. Eight mutants
+   that survived showed it, at the first run of 2.8's rows. Both contracts have their `assigns` now, the goals prove without the contradiction, and the eight
+   are killed. The code was right all along.
 2. **Mutants.** Each row below is one change to `common.c`, proved with the same flags. Every one must fail some
    goal; a mutant that still proves is a hole in the contract.
 3. **Behaviour.** No refactor below changes what the driver does: `make test`, the fuzzer (150 s each on
    io_uring and on epoll, ASan and UBSan), `bazel test //:driver_test` and ratio's runtime tests over the driver pass.
 
-151 mutants, all run on 2.7, by `make mutants` over the rows of `proof/mutants.tsv` (stages 0 and 1's 52, stage 2's 10, stage 3's 39,
-stage 4's 18, the deque's 22, [below](#the-deque), and 2.7's 10); 2.8's 18 rows are written and not run yet ([Proof debt](#proof-debt)). All are
-killed; one is equivalent, explained below. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
+184 mutants, all run on 3.2, by `make mutants` over the rows of `proof/mutants.tsv`. All are killed; one is equivalent, explained below.
+The tables' goal counts are of the version each was first run on. "Fails" names the goals Alt-Ergo couldn't prove; an `assert` there is a hint that restates the
 clause at the point it must hold, so its failing is the clause's.
 
 | Mutant | Function | Change | Fails |
 |---|---|---|---|
 | `lent_serial` | `lent_of` | drop the serial check | ensures (11/12) |
+| `gather_held` | `gather` | take a HELD buffer | a loop invariant (73/74) |
+| `gather_entry` | `gather` | keep an id where its entry belongs | a loop invariant (75/76) |
+| `give_back_phase` | `give_back` | don't check that an entry is SENDING | `send_by`'s requires, ensures, a loop invariant (34/37) |
+| `give_back_bound` | `give_back` | don't check the entry's bound | two memory accesses, `send_by`'s requires, ensures (34/38) |
+| `send_by_unlent` | `send_by` | an entry to UNLENT | ensures, an assert (27/29) |
+| `pieces_class` | `enqueue_pieces` | a block's class without its head | an assert (81/82) |
+| `pieces_len` | `enqueue_pieces` | record no held length | `hold`'s requires (80/82) |
+| `pieces_eexist` | `enqueue_pieces` | push onto a slot in use | `hold`'s requires (76/78) |
+| `pieces_count` | `push_pieces` | take any number of pieces | an assert (29/30) |
+| `pieces_user` | `push_pieces` | take a user that keys no slot | `enqueue_pieces`' requires (28/29) |
+| `take_give_back` | `vacate` | count the pieces' head as pieces | `give_back`'s requires (67/68) |
+| `entry_bound` | `entry_at` | read the entry after | an index bound (4/5) |
+| `piece_past` | `piece_at` | read the piece after | memcpy's source and separation (5/7) |
+| `write_piece_past` | `write_piece` | write the piece after's length | an index bound, a memory access, assigns (10/13) |
+| `free_sending` | `free_lent` | free a buffer that a send reads | an assert (405/406) |
 | `lent_slot` | `lent_of` | drop the driver-slot check | ensures (11/12) |
 | `lent_phase` | `lent_of` | accept an UNLENT entry | ensures (11/12) |
 | `lent_bound` | `lent_of` | `index > cap` for `index >= cap` | two memory accesses, ensures (11/14) |
@@ -720,14 +754,14 @@ Each assumption is written in the code next to what it covers.
 | glibc 2.43's control-message layout, `CMSG_FIRSTHDR`, `__cmsg_nxthdr` and packet-info structs, and its CPU affinity names, x86-64 | `proof/include`, copied | Frama-C's libc lacks them or lays them out otherwise ([stage 4](#stage-4-socketcs-bounds)). The proof of `socket.c` is of the Linux build with glibc. |
 | `x & 7 == x % 8` and `CMSG_ALIGN(x) == x + __CMSG_PADDING(x)`, for `x` below 2^32 | axioms in `proof/include/sys/socket.h` | WP has no law linking `&` to `%`. `proof/cmsg_align.c` checks both for every such `x`, and `make prove` runs it. |
 | `memcpy` copies bytes into a struct | Frama-C's libc | Which struct a run of bytes is lies outside both models: `push`'s address checks are proved over the copy. |
-| The Bytes model is sound | `-wp-model Bytes` | Frama-C 33 calls it experimental. It proves only the functions that move structs in and out of bytes: `check_addr`, `fill`, `write_msg` and `socket.c`'s six; each is checked by mutants like the rest. |
+| The Bytes model is sound | `-wp-model Bytes` | Frama-C 33 calls it experimental. It proves only the functions that move structs in and out of bytes: `check_addr`, `fill`, `write_msg`, `piece_at`, `write_piece`, `entry_at` and `socket.c`'s six; each is checked by mutants like the rest. |
 | WP's memory-model hypotheses: a pointer argument points into none of `common.c`'s globals (the handle table, `OPCODES`, `KINDS`, the fd bitmap) or `socket.c`'s (`FAMILIES`, `CONTROLS`) | stated by WP for each function (`Memory model hypotheses` in the log) | Callers pass the caller's or the driver's heap memory. |
-| `backend_wait` and `backend_reap` keep `SHARED_OK`; the reap gives 0 to `cap` | `common.c`, under `__FRAMAC__` (2.8) | Each backend's own code, which no proof reaches (above). They have no `assigns`: a caller learns only what they ensure, not that anything stayed as it was. Their other clauses record the call in ghost variables (its arguments, its result, how many), which no C code can see or break. Three mutants (`trust_*`) drop the clauses that say something of the driver, each of which must fail a caller; they are among those not run yet ([Proof debt](#proof-debt)). |
+| `backend_wait` and `backend_reap` keep `SHARED_OK`; the reap gives 0 to `cap` | `common.c`, under `__FRAMAC__` (2.8) | Each backend's own code, which no proof reaches (above). Their `assigns` name the held slots and bytes, the clock and the caller's completions ([why they must](#how-the-proofs-were-checked)). Their other clauses record the call in ghost variables (its arguments, its result, how many), which no C code can see or break. Three mutants (`trust_*`) drop the clauses that say something of the driver, each of which must fail a caller. |
 | `backend_notify` keeps the driver and gives at most 0 | `common.c` | A write to the backend's own fd or port. |
 | `backend_close` writes nothing common.c reads | `common.c`, under `__FRAMAC__` | It closes the backend's fds and frees its records and the driver's struct, which common.c doesn't model. |
 | `__builtin_clzll(x)` counts leading zeros | `proof/proof.h` | A compiler builtin. Two of its ensures are special cases of the first (`x < 2^26 ⇒ ≥ 38`, `x ≥ 64 ⇒ ≤ 57`), stated because no prover relates powers of two across a variable shift. |
 | `ids_left`: the thread-id counter is below 2^64 - 1 | `common.c` | Each new thread takes the next id; 2^64 threads don't happen. |
-| deque.c: to one thread, a fence orders nothing and a CAS compares then writes, or reads into `*e`; its loads and stores are `proof.h`'s | `deque.c`, under `__FRAMAC__` | WP has no threads. The orders are GenMC's ([the deque](#the-deque)). In `deque.c`, not `proof.h`: `common.c`'s CAS keeps Frama-C's builtin, as Eva analyses it (the macro took Eva from 625 alarms to 807). |
+| deque.c: to one thread, a fence orders nothing and a CAS compares then writes, or reads into `*e`; its loads and stores are `proof.h`'s | `deque.c`, under `__FRAMAC__` | WP has no threads. The orders are GenMC's ([the deque](#the-deque)). In `deque.c`, not `proof.h`: `common.c`'s CAS keeps Frama-C's builtin, as Eva analyses it (the macro took Eva from 625 alarms to 807); `closes.h`, for `posix.c`, has one of its own. |
 | `land_mask`: `0 <= x & m <= m` for `x`, `m` at least 0 | axiom in `deque.c` | AND keeps no bit `m` lacks, true bit by bit. WP's bit theory bounds `x & m` only by the integer type, and Alt-Ergo can't derive it (a lemma times out). It is what keeps a masked slot index in the array. Unlike `low_bits` it can't be checked by a program: its domain is 64 bits wide. |
 | `ratev_deque_push`: `bottom < INT64_MAX` | `requires` of its `room` behavior | Each push moves `bottom` by one; 2^63 pushes don't happen (292 years at 10^9 a second). |
 | A deque's `slots` hold `cap` ids, apart from the struct, and one thread owns it | `requires` of `ratev_deque_init`'s `good` behavior; [DEQUE.md](DEQUE.md) | The caller's memory, which C can't check. The one-owner rule is the API's contract: WP proves one thread, GenMC one owner and the thieves. |
@@ -951,7 +985,7 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
 
 ### Mutants
 
-Each of the 100 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
+Each of the 107 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
 undo the fixes made to `uring.c` in 28cf55a, 421b9ce, f186468, 012f10f and 65f1623, all found by hand or by the fuzzer before the simulator existed: a SEND_ZC sent again
 to a reused number ("SEND #0, pushed on file 0, reaches file 1", 5 steps), escaping its CANCEL (4 steps) or a drain ("drain waits for good", 2 steps),
 a lone notify lost over a poll and a reap (3 steps). Three undo the fixes above, and the rest are seeded.

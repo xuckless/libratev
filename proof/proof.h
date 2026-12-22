@@ -15,6 +15,7 @@
 #define __atomic_store_n(p, v, order) ((void)(*(p) = (v)))
 #define __atomic_add_fetch(p, v, order) (*(p) += (v))
 #define __atomic_exchange_n(p, v, order) ({ __typeof__(*(p)) old_ = *(p); *(p) = (v); old_; })
+#define __atomic_fetch_add(p, v, order) ({ __typeof__(*(p)) old_ = *(p); *(p) += (v); old_; })
 
 // GCC and Clang: the leading zero bits of a nonzero 64-bit value, so x lies in
 // [2^(63 - r), 2^(64 - r)).

@@ -514,11 +514,13 @@ void from_control(const uint8_t *control, uint32_t len, struct ratev_dgram *dgra
                 break;
             }
 #endif
+#ifdef IP_RECVDSTADDR
             case DST4:
                 if (n < 4) break;
                 dgram->local = (struct ratev_addr){.family = RATEV_AF_INET};
                 memcpy(dgram->local.bytes, data, 4);
                 break;
+#endif
             case INFO6: {
                 struct in6_pktinfo info;
                 if (n < sizeof info) break;

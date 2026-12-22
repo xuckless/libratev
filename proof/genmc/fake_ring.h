@@ -30,7 +30,8 @@ static struct io_uring_sqe sqes[ENTRIES];
 
 // The setup, mmap and probe syscalls: a ring the kernel thread serves, with every opcode.
 static long fake___NR_io_uring_setup(uint32_t entries, struct io_uring_params *p) {
-    assert(entries == ENTRIES);
+    // The driver asks for four at least, and takes what the kernel says it gave: fewer wrap sooner.
+    assert(entries >= ENTRIES);
     p->sq_entries = ENTRIES;
     p->cq_entries = CQES;
     p->features = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_RECVSEND_BUNDLE;

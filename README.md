@@ -27,24 +27,22 @@ What that costs, and how to take each cost back, is in [docs/NERFS.md](docs/NERF
 
 ## What is proved
 
-**As of commit c643884 (ABI 2.7), the last one every proof ran on and passed.** Code since then is tested, fuzzed and
-explored by `make sim` and `make scope`, not proved, until the next proof milestone: proofs are run on a finished driver, not on
-each change. What has changed since is in [Proof debt](docs/DRIVER_PROOFS.md#proof-debt).
+**Of the driver as it stands: ABI 3.2, frozen.** Every proof and check below ran on it and passed, on 2026-12-22.
 
 Frama-C/WP with Alt-Ergo 2.6 only (Z3 proved false goals here: [docs/ISSUES.md](docs/ISSUES.md)), no `admit`, no
 cache: `make prove` proves every goal again on each run. Each proved function's preconditions must pass a vacuity
-probe, and 151 mutants of the code and the contracts must each fail their proof. Function by function, in
+probe, each call and branch a smoke test for contradictions, and 184 mutants of the code and the contracts must each fail their proof. Function by function, in
 [docs/DRIVER_PROOFS.md](docs/DRIVER_PROOFS.md#status):
 
 | Part | State |
 |---|---|
-| `common.c`: handles, owner threads, the fd bitmap, push's checks, held data, the buffer pool, take, lent buffers, close | **proved**: 44 functions, contracts and every memory access, overflow and cast (`-wp-rte`) |
-| One owner per block (no block of the pool in two places, freed twice, or lost), of the real `common.c` with what WP trusts (`realloc`'s growth, failed allocations, drain, fork) | **checked, not proved**: every sequence of calls, of any length, in a tiny scope: up to 2 drivers, 2 users or 4 lent buffers ([bounds](docs/DRIVER_PROOFS.md#ownership-every-sequence-in-a-small-scope)), 42 mutants caught |
-| `socket.c`: addresses and control messages to and from the OS's (glibc's layouts) | **proved**: 6 functions, glibc's `__cmsg_nxthdr` among them |
+| `common.c`: handles, owner threads, the fd bitmap, push's checks, held data, the buffer pool, take, lent buffers, sends that gather, wait and reap, close | **proved**: 60 functions, contracts and every memory access, overflow and cast (`-wp-rte`) |
+| One owner per block (no block of the pool in two places, freed twice, or lost), of the real `common.c` with what WP trusts (`realloc`'s growth, failed allocations, drain, fork) | **checked, not proved**: every sequence of calls, of any length, in a tiny scope: up to 2 drivers, 2 users or 4 lent buffers ([bounds](docs/DRIVER_PROOFS.md#ownership-every-sequence-in-a-small-scope)), 50 mutants caught |
+| `socket.c`: addresses and control messages to and from the OS's (glibc's layouts) | **proved**: 7 functions, glibc's `__cmsg_nxthdr` among them |
 | `held_slot`, `lent_room` (they `realloc`), `take_returns`' frame | **trusted**, with the reason, and in the Eva run |
 | `open`, the `push` wrappers, `drain`, the locks, the socket helpers, `posix.c`, `version.c` | **Eva** only: no contract, every alarm explained |
 | The lock-free code: the return stack, notify, the io_uring ring indices and wake, IOCP's router | **GenMC**: every RC11 execution of small harnesses over the real code (a model for IOCP's router), with 20 mutants caught |
-| `uring.c`, the io_uring backend | **explored, not proved**: every sequence of a few calls and of a simulated kernel's choices, up to stated bounds, on the real code; 72 bugs put in, all found (`make sim`) |
+| `uring.c`, the io_uring backend | **explored, not proved**: every sequence of a few calls and of a simulated kernel's choices, up to stated bounds, on the real code; 107 bugs put in, all found (`make sim`) |
 | `deque.c`: the work-stealing deque, an optional module ([docs/DEQUE.md](docs/DEQUE.md)) | **proved**: its 5 functions' sequential contracts and every access (WP), and its memory orders under **GenMC** (owner and thieves on the real code, 11 mutants caught) |
 | The backends' own code (`uring.c`, `epoll.c`, `kqueue.c`, `iocp.c`) | **not proved**: tests, the fuzzer under ASan and UBSan, and TSan |
 

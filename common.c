@@ -422,9 +422,12 @@ void backend_queue(struct shared *d, const struct ratev_op *op, struct held *hel
     size_t reap_cap;
     int reap_result, reaps;
 */
-// The backend's wait and reap: its own records, the OS's writes into held bytes, and, by `reaped`, the
-// slots it reaps. Neither has an assigns, so a caller knows only what they ensure.
+// The backend's wait and reap: its own records, the clock, the OS's writes into held bytes, and, by `reaped`, the
+// slots it reaps. Left out, an assigns is Frama-C's default for a function without a body, what its pointers
+// reach: the ghosts could then not change, against the ensures, and all after a call would prove.
+#define HELD_BYTES(d) { (d)->held[i].bytes[j] | integer i, j; 0 <= i < (d)->held_cap && (d)->held[i].bytes != \null && 0 <= j < held_size((d)->held[i]) }
 /*@ requires SHARED_OK(d);
+    assigns d->idle_ns, d->held[0 .. d->held_cap - 1], HELD_BYTES(d), wait_min_complete, wait_min_usec, wait_max_ns, wait_result, waits;
     ensures SHARED_OK(d);
     ensures wait_min_complete == min_complete && wait_min_usec == min_usec && wait_max_ns == max_ns;
     ensures wait_result == \result && waits == \old(waits) + 1 && reaps == \old(reaps);
@@ -432,6 +435,7 @@ void backend_queue(struct shared *d, const struct ratev_op *op, struct held *hel
 int backend_wait(struct shared *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns);
 /*@ requires SHARED_OK(d);
     requires cap == 0 || \valid(out + (0 .. cap - 1));
+    assigns d->held[0 .. d->held_cap - 1], HELD_BYTES(d), out[0 .. cap - 1], reap_cap, reap_result, reaps;
     ensures SHARED_OK(d);
     ensures 0 <= \result <= cap;
     ensures reap_cap == cap && reap_result == \result && reaps == \old(reaps) + 1;
@@ -936,11 +940,75 @@ static uint32_t lend(struct shared *d, uint8_t *bytes, size_t size, unsigned k) 
     return index;
 }
 
-// A SENDV's buffers, back to the caller: each once no SENDV sends it.
-static __attribute__((noinline)) void give_back(struct shared *d, const struct pieces *p) {
-    for (uint32_t i = 0; i < p->count; i++) {
-        struct lent *l = &d->lent[p->entries[i]];
-        if (!--l->sends) l->phase = LENT;
+// Lent entry `index` from LENT or SENDING to `phase`, the other of them or the same, with `sends` pieces that send it.
+/*@ requires SHARED_OK(d) && index < d->lent_cap;
+    requires d->lent[index].phase == LENT || d->lent[index].phase == SENDING;
+    requires phase == LENT || phase == SENDING;
+    assigns d->lent[index].phase, d->lent[index].sends;
+    ensures SHARED_OK(d);
+    ensures d->lent[index].phase == phase && d->lent[index].sends == sends;
+    ensures \forall integer j; 0 <= j < d->lent_cap && j != index ==> d->lent[j] == \old(d->lent[j]);
+    ensures \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \old(d->held[j]);
+*/
+static void send_by(struct shared *d, uint32_t index, enum lent_phase phase, uint32_t sends) {
+    //@ assert lent_ok(d, index);
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->held[j].lent != index + 1 && d->held[j].lent <= d->lent_cap; */
+    d->lent[index].phase = phase;
+    d->lent[index].sends = sends;
+    //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre);
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != index ==> d->lent[j] == \at(d->lent[j], Pre); */
+    //@ assert free_head(d);
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==>
+            held_val(\at(d->held[j], Pre), j, d, d->held, d->held_cap, d->lent, d->lent_cap); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> held_ok(d, j); */
+    /*@ assert d->lent[index].serial == \at(d->lent[index].serial, Pre) && d->lent[index].size == \at(d->lent[index].size, Pre) &&
+            d->lent[index].bytes == \at(d->lent[index].bytes, Pre) && d->lent[index].class == \at(d->lent[index].class, Pre); */
+    //@ assert lent_ok(d, index);
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap && j != index ==>
+            lent_val(\at(d->lent[j], Pre), d, d->held, d->held_cap, d->lent, d->lent_cap); */
+    /*@ assert \forall integer j; 0 <= j < d->lent_cap ==> lent_ok(d, j); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap && d->held[j].bytes != \null && d->held[j].lent != 0 ==>
+            d->lent[d->held[j].lent - 1] == \at(d->lent[d->held[j].lent - 1], Pre); */
+    /*@ assert \forall integer j; 0 <= j < d->held_cap ==> lent_linked(d, j); */
+    /*@ assert \forall integer k; 0 <= k < d->lent_cap ==> held_linked(d, k); */
+    /*@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre); */
+    /*@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_); */
+}
+
+// The entry of piece i of a held struct pieces. Apart for WP, which reads structs out of bytes in its Bytes model.
+/*@ requires i < RATEV_MAX_PIECES && \valid_read(bytes + (0 .. PIECES_SIZE(0) - 1));
+    assigns \nothing;
+*/
+static uint32_t entry_at(const uint8_t *bytes, uint32_t i) {
+    return ((const struct pieces *)bytes)->entries[i];
+}
+
+// A SENDV's buffers, back to the caller: each once no SENDV sends it. `bytes`: a struct pieces of `count`.
+// That each entry is SENDING is checked, though it always is: the proof rests on this check, as nothing in it
+// says what held bytes name (`make scope` counts them).
+/*@ requires SHARED_OK(d) && away(d) && count <= RATEV_MAX_PIECES && \valid_read(bytes + (0 .. PIECES_SIZE(0) - 1));
+    assigns d->lent[0 .. d->lent_cap - 1].phase, d->lent[0 .. d->lent_cap - 1].sends;
+    ensures SHARED_OK(d);
+    // What its assigns leave, stated for take_held's prover.
+    ensures d->held == \old(d->held) && d->held_cap == \old(d->held_cap) && d->lent == \old(d->lent) && d->lent_cap == \old(d->lent_cap) && d->slot == \old(d->slot);
+    ensures table[d->slot].driver == \old(table[d->slot].driver) && table[d->slot].generation == \old(table[d->slot].generation);
+    ensures \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \old(d->held[j]);
+    ensures \forall integer j; 0 <= j < d->lent_cap && \old(d->lent[j].phase) != SENDING ==> d->lent[j] == \old(d->lent[j]);
+*/
+static __attribute__((noinline)) void give_back(struct shared *d, const uint8_t *bytes, uint32_t count) {
+    /*@ loop invariant 0 <= i <= count;
+        loop invariant SHARED_OK(d);
+        loop invariant \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
+        loop invariant \forall integer j; 0 <= j < d->lent_cap && \at(d->lent[j].phase, Pre) != SENDING ==> d->lent[j] == \at(d->lent[j], Pre);
+        loop assigns i, d->lent[0 .. d->lent_cap - 1].phase, d->lent[0 .. d->lent_cap - 1].sends;
+        loop variant count - i; */
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t index = entry_at(bytes, i);
+        if (index >= d->lent_cap || d->lent[index].phase != SENDING) continue;
+        uint32_t sends = d->lent[index].sends - 1;
+        send_by(d, index, sends ? SENDING : LENT, sends);
     }
 }
 
@@ -972,7 +1040,6 @@ HOT uint8_t *release(struct shared *d, struct held *held) {
     // The slot is freed first, so the pool takes the bytes back under the invariant.
     uint8_t *bytes = held->bytes;
     if (held->lent) d->lent[held->lent - 1].phase = LENT;
-    if (GATHERS(held->opcode)) give_back(d, (const struct pieces *)(bytes + held->msg));
     held->bytes = NULL;
     /*@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre); */
     /*@ assert \forall integer k_; 0 <= k_ < CLASSES ==> d->spares[k_] == \at(d->spares[k_], Pre); */
@@ -1205,7 +1272,7 @@ HOT void fill(uint8_t *bytes, enum data kind, uint32_t msg, const struct mhead *
 /*@ requires SHARED_OK(d);
     requires (uint32_t)h.user < d->held_cap && held == &d->held[(uint32_t)h.user] && held->bytes == \null;
     requires h.bytes != \null && h.phase == IN_OS && h.opcode < RATEV_OPCODES && h.msg == OPCODES[h.opcode].head &&
-        h.len <= RATEV_MAX_DATA && h.len + h.msg <= RATEV_MAX_DATA && h.lent <= d->lent_cap;
+        h.len <= RATEV_MAX_DATA && h.len + h.msg <= RATEV_MAX_DATA && h.lent <= d->lent_cap && gathers_len(h.opcode, h.len);
     requires h.lent == 0 ==> buf_ok(d, h.bytes, h.len + h.msg) && block(h.bytes, h.class) &&
         h.len + h.msg <= 1 << (MIN_SHIFT + h.class) && buf_ok(d, h.bytes, 1 << (MIN_SHIFT + h.class));
     requires h.lent != 0 ==> h.msg == 0 && buf_ok(d, h.bytes, h.len) && d->lent[h.lent - 1].phase == LENT;
@@ -1265,29 +1332,73 @@ static void hold(struct shared *d, struct held *held, struct held h) {
         h.lent == id % RATEV_MAX_HELD + 1 && h.bytes == d->lent[id % RATEV_MAX_HELD].bytes + at && h.len == len &&
         at + len <= d->lent[id % RATEV_MAX_HELD].size;
 */
-// The held bytes of a SENDV of `count` pieces.
-#define PIECES_SIZE(count) (offsetof(struct pieces, slices) + (count) * sizeof(struct slice))
-// Makes `p` of a SENDV's `count` ratev_pieces at `data`, and their buffers its: all of them, or on an
-// error none. Apart, so that the other ops' push doesn't pay for it.
-static __attribute__((noinline)) int gather(struct shared *d, const uint8_t *data, uint32_t count, struct pieces *p) {
+// Piece i of the ratev_pieces at `data`, which needn't be aligned. Apart for WP, as entry_at.
+/*@ requires \valid(piece) && \valid_read(data + (i * sizeof(struct ratev_piece) .. (i + 1) * sizeof(struct ratev_piece) - 1));
+    requires i < RATEV_MAX_PIECES && \separated(piece, data + (i * sizeof(struct ratev_piece) .. (i + 1) * sizeof(struct ratev_piece) - 1));
+    assigns *piece;
+*/
+static void piece_at(const uint8_t *data, uint32_t i, struct ratev_piece *piece) {
+    memcpy(piece, data + i * sizeof *piece, sizeof *piece);
+}
+
+// Writes piece i of a struct pieces of `count`: `len` bytes at `at`, of lent entry `entry`. Apart for WP, as entry_at.
+/*@ requires i < count <= RATEV_MAX_PIECES && \valid(bytes + (0 .. PIECES_SIZE(count) - 1));
+    assigns bytes[0 .. PIECES_SIZE(count) - 1];
+*/
+static void write_piece(uint8_t *bytes, uint32_t count, uint32_t i, uint32_t entry, uint8_t *at, size_t len) {
+    struct pieces *p = (struct pieces *)bytes;
+    p->count = count;
+    p->entries[i] = entry;
+    p->slices[i].bytes = (void *)at;
+    p->slices[i].len = len;
+}
+
+// Makes a struct pieces, at `bytes`, of a SENDV's `count` ratev_pieces at `data`, and their buffers its: all of
+// them, or on an error none. Apart, so that the other ops' push doesn't pay for it.
+/*@ requires SHARED_OK(d) && 0 < count <= RATEV_MAX_PIECES;
+    requires \valid_read(data + (0 .. count * sizeof(struct ratev_piece) - 1));
+    requires buf_ok(d, bytes, PIECES_SIZE(count));
+    assigns bytes[0 .. PIECES_SIZE(count) - 1], d->lent[0 .. d->lent_cap - 1].phase, d->lent[0 .. d->lent_cap - 1].sends;
+    ensures SHARED_OK(d);
+    ensures \result == 0 || \result == -RATEV_ENOENT || \result == -RATEV_EBUSY || \result == -RATEV_EINVAL;
+    ensures \result != 0 ==> \forall integer j; 0 <= j < d->lent_cap ==> d->lent[j] == \old(d->lent[j]);
+    // Only what is the caller's, or read by other sends already, becomes this op's to read.
+    ensures \forall integer j; 0 <= j < d->lent_cap && \old(d->lent[j].phase) != LENT && \old(d->lent[j].phase) != SENDING ==> d->lent[j] == \old(d->lent[j]);
+    ensures \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \old(d->held[j]);
+*/
+static __attribute__((noinline)) int gather(struct shared *d, const uint8_t *data, uint32_t count, uint8_t *bytes) {
     struct ratev_piece piece;
+    uint32_t entries[RATEV_MAX_PIECES];
     uint64_t room = RATEV_MAX_DATA;
+    /*@ loop invariant 0 <= i <= count;
+        loop invariant room <= RATEV_MAX_DATA;
+        loop invariant \forall integer j; 0 <= j < i ==> entries[j] < d->lent_cap &&
+            (d->lent[entries[j]].phase == LENT || d->lent[entries[j]].phase == SENDING);
+        loop assigns i, room, piece, entries[0 .. RATEV_MAX_PIECES - 1], bytes[0 .. PIECES_SIZE(count) - 1];
+        loop variant count - i; */
     for (uint32_t i = 0; i < count; i++) {
-        memcpy(&piece, data + i * sizeof piece, sizeof piece);
+        piece_at(data, i, &piece);
         struct lent *l = lent_of(d, piece.id);
         if (!l) return -RATEV_ENOENT;
         if (l->phase == HELD) return -RATEV_EBUSY;
         if (piece.at > l->size || piece.len > l->size - piece.at || piece.len > room) return -RATEV_EINVAL;
+        //@ assert lent_ok(d, piece.id % RATEV_MAX_HELD);
         room -= piece.len;
-        p->entries[i] = (uint32_t)ID_INDEX(piece.id);
-        p->slices[i].bytes = (void *)(l->bytes + piece.at);
-        p->slices[i].len = piece.len;
+        entries[i] = (uint32_t)ID_INDEX(piece.id);
+        write_piece(bytes, count, i, entries[i], l->bytes + piece.at, piece.len);
     }
-    p->count = count;
+    /*@ loop invariant 0 <= i <= count;
+        loop invariant SHARED_OK(d);
+        loop invariant \forall integer j; 0 <= j < count ==> entries[j] < d->lent_cap &&
+            (d->lent[entries[j]].phase == LENT || d->lent[entries[j]].phase == SENDING);
+        loop invariant \forall integer j; 0 <= j < d->held_cap ==> d->held[j] == \at(d->held[j], Pre);
+        loop invariant \forall integer j; 0 <= j < d->lent_cap && \at(d->lent[j].phase, Pre) != LENT && \at(d->lent[j].phase, Pre) != SENDING ==>
+            d->lent[j] == \at(d->lent[j], Pre);
+        loop assigns i, d->lent[0 .. d->lent_cap - 1].phase, d->lent[0 .. d->lent_cap - 1].sends;
+        loop variant count - i; */
     for (uint32_t i = 0; i < count; i++) {
-        struct lent *l = &d->lent[p->entries[i]];
-        l->sends = l->phase == SENDING ? l->sends + 1 : 1;
-        l->phase = SENDING;
+        const struct lent *l = &d->lent[entries[i]];
+        send_by(d, entries[i], SENDING, l->phase == SENDING ? l->sends + 1 : 1);
     }
     return 0;
 }
@@ -1299,7 +1410,7 @@ static __attribute__((noinline)) int gather(struct shared *d, const uint8_t *dat
 // opcode are read once, first: nothing tells the proof the op isn't in the driver's memory.
 // Its assigns is left out: it writes a block pooled gives it, which the caller can't name.
 /*@ requires SHARED_OK(d) && \valid_read(op) && \valid_read(m) && \separated(m, d);
-    requires op->opcode < RATEV_OPCODES && len <= RATEV_MAX_DATA - OPCODES[op->opcode].head;
+    requires op->opcode < RATEV_OPCODES && OPCODES[op->opcode].gathers == 0 && len <= RATEV_MAX_DATA - OPCODES[op->opcode].head;
     requires KINDS[OPCODES[op->opcode].data].way != NOWHERE ==> !no_slot(op->user);
     requires id != 0 ==> KINDS[OPCODES[op->opcode].data].plain != 0 && data == \null;
     requires 0 <= m->head.addr_len <= 128 && m->control_len <= CONTROL;
@@ -1348,48 +1459,81 @@ static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *d
     return 0;
 }
 
-// push of an op that gathers: apart, so the others' path never asks about pieces. Errors in push's order.
-static __attribute__((noinline)) int push_pieces(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
-    int64_t len = check_len(op, data, data_len, id);
-    if (len < 0) return (int)len;
-    uint32_t count = (uint32_t)((size_t)len / sizeof(struct ratev_piece));
-    if (!len || (size_t)len % sizeof(struct ratev_piece) || count > RATEV_MAX_PIECES) return -RATEV_EINVAL;
-    int bad = check_user(op->user, NOWHERE);
-    if (bad) return bad;
-    // What a segment divides: the pieces' bytes together. One past its buffer is gather's to refuse.
-    size_t payload = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        struct ratev_piece piece;
-        memcpy(&piece, data + i * sizeof piece, sizeof piece);
-        payload += piece.len;
-    }
-    struct ratev_dgram dgram;
-    struct mhead m;
-    enum data meta = OPCODES[op->opcode].data == IN_PIECES_META ? IN_META : NO_DATA;
-    bad = check_addr(meta, data, (size_t)len, payload, &dgram, &m);
-    if (!bad) bad = check_user(op->user, INWARD);
-    if (bad) return bad;
-    struct held *held = held_slot(d, op->user);
+// The op push_pieces checked, of `count` pieces at `data` and head m, queued: enqueue, for an op that gathers. Its assigns is
+// left out as enqueue's is.
+/*@ requires SHARED_OK(d) && \valid_read(op) && \valid_read(m) && \separated(m, d);
+    requires op->opcode < RATEV_OPCODES && OPCODES[op->opcode].gathers != 0 && !no_slot(op->user);
+    requires 0 < count <= RATEV_MAX_PIECES && \valid_read(data + (0 .. count * sizeof(struct ratev_piece) - 1));
+    requires 0 <= m->head.addr_len <= 128 && m->control_len <= CONTROL;
+    ensures SHARED_OK(d);
+    ensures \result == 0 || \result == -RATEV_EINVAL || \result == -RATEV_ENOMEM || \result == -RATEV_EEXIST ||
+        \result == -RATEV_ENOENT || \result == -RATEV_EBUSY;
+    ensures \result == 0 ==> holds(d, \old(op->user)) && d->held[(uint32_t)\old(op->user)].phase == IN_OS;
+*/
+static int enqueue_pieces(struct shared *d, const struct ratev_op *op, const uint8_t *data, uint32_t count, const struct mhead *m) {
+    uint64_t user = op->user;
+    uint32_t opcode = op->opcode, msg = OPCODES[opcode].head;
+    struct held *held = held_slot(d, user);
+    //@ assert SHARED_OK(d);
     if (!held) return -RATEV_ENOMEM;
     if (held->bytes) return -RATEV_EEXIST;
-    bad = backend_room(d, op);
+    int bad = backend_room(d, op);
     if (bad) return bad;
-    uint32_t msg = OPCODES[op->opcode].head;
     size_t size = PIECES_SIZE(count);
     unsigned k = class_of(size + msg);
     uint8_t *bytes = pooled(d, k);
+    //@ assert SHARED_OK(d);
     if (!bytes) return -RATEV_ENOMEM;
-    fill(bytes, meta, msg, &m, NULL, 0);
-    bad = gather(d, data, count, (struct pieces *)(bytes + msg));
+    //@ assert buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size + msg <= 1 << (MIN_SHIFT + k);
+    fill(bytes, msg ? IN_META : NO_DATA, msg, m, NULL, 0);
+    bad = gather(d, data, count, bytes + msg);
+    //@ assert SHARED_OK(d);
     if (bad) {
         unpool(d, bytes, k);
         return bad;
     }
-    hold(d, held, (struct held){.user = op->user, .bytes = bytes, .len = size, .msg = msg, .class = k, .opcode = op->opcode});
+    hold(d, held, (struct held){.user = user, .bytes = bytes, .len = size, .msg = msg, .class = k, .opcode = opcode});
+    //@ assert holds(d, user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
     backend_queue(d, op, held);
     return 0;
 }
 
+// push of an op that gathers: apart, so the others' path never asks about pieces. Errors in push's order.
+/*@ requires SHARED_OK(d) && \valid_read(op) && op->opcode < RATEV_OPCODES && OPCODES[op->opcode].gathers != 0;
+    requires data != \null ==> \valid_read(data + (0 .. data_len - 1));
+    ensures SHARED_OK(d);
+    ensures \result == 0 || \result == -RATEV_EINVAL || \result == -RATEV_EAFNOSUPPORT || \result == -RATEV_EOPNOTSUPP ||
+        \result == -RATEV_ENOMEM || \result == -RATEV_EEXIST || \result == -RATEV_ENOENT || \result == -RATEV_EBUSY;
+    ensures reserved(\old(op->user)) ==> \result == -RATEV_EINVAL;
+    ensures no_slot(\old(op->user)) ==> \result == -RATEV_EINVAL || \result == -RATEV_EAFNOSUPPORT || \result == -RATEV_EOPNOTSUPP;
+    ensures \old(!len_ok(*op, data, data_len, id)) ==> \result == -RATEV_EINVAL;
+    // Never of a lent buffer (id): the list of pieces is the caller's.
+    ensures \result == 0 ==> id == 0 && holds(d, \old(op->user)) && d->held[(uint32_t)\old(op->user)].phase == IN_OS;
+*/
+static __attribute__((noinline)) int push_pieces(struct shared *d, const struct ratev_op *op, const uint8_t *data, size_t data_len, uint64_t id) {
+    int64_t len = check_len(op, data, data_len, id);
+    if (len < 0) return (int)len;
+    uint32_t count = (uint32_t)((size_t)len / sizeof(struct ratev_piece));
+    if (!len || (size_t)len % sizeof(struct ratev_piece) || (size_t)len > RATEV_MAX_PIECES * sizeof(struct ratev_piece)) return -RATEV_EINVAL;
+    int bad = check_user(op->user, NOWHERE);
+    if (bad) return bad;
+    //@ assert id == 0 && data != \null && len == count * sizeof(struct ratev_piece) && len <= data_len && 0 < count <= RATEV_MAX_PIECES;
+    // What a segment divides: the pieces' bytes together. One past its buffer is gather's to refuse.
+    struct ratev_piece piece;
+    size_t payload = 0;
+    /*@ loop invariant 0 <= i <= count;
+        loop assigns i, payload, piece;
+        loop variant count - i; */
+    for (uint32_t i = 0; i < count; i++) {
+        piece_at(data, i, &piece);
+        payload += piece.len;
+    }
+    struct ratev_dgram dgram;
+    struct mhead m;
+    bad = check_addr(OPCODES[op->opcode].data == IN_PIECES_META ? IN_META : NO_DATA, data, (size_t)len, payload, &dgram, &m);
+    if (!bad) bad = check_user(op->user, INWARD);
+    return bad ? bad : enqueue_pieces(d, op, data, count, &m);
+}
 
 // push and push_buf_at: `id` 0 copies `data` in (or allocates for output); another id is a lent
 // buffer, whose `data_len` bytes from `at` the op sends or receives into. Each check is a checker
@@ -1530,6 +1674,27 @@ static void write_msg(const struct held *held, void *msg, size_t msg_len) {
     memcpy(msg, &m, size);
 }
 
+// Frees a taken op's slot: its buffers to the caller, its own bytes to the pool. Apart from take_held for the proof:
+// the copies stay out of its goals.
+/*@ requires SHARED_OK(d) && away(d) && d->slot < DRIVERS;
+    requires (uint32_t)held->user < d->held_cap && held == &d->held[(uint32_t)held->user] && held->bytes != \null;
+    assigns held->bytes, d->lent[0 .. d->lent_cap - 1].phase, d->lent[0 .. d->lent_cap - 1].sends,
+        d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
+    ensures SHARED_OK(d) && held->bytes == \null;
+    // What its assigns leave, stated for take_held's prover.
+    ensures d->slot == \old(d->slot) && d->held == \old(d->held) && d->held_cap == \old(d->held_cap);
+    ensures table[d->slot].driver == \old(table[d->slot].driver) && table[d->slot].generation == \old(table[d->slot].generation);
+*/
+static void vacate(struct shared *d, struct held *held) {
+    // Only a take's op gathers here: its bytes aren't plain, for take_buf, nor in a lent buffer, for ratev_buf_free.
+    if (GATHERS(held->opcode)) give_back(d, held->bytes + held->msg, (uint32_t)((held->len - PIECES_SIZE(0)) / sizeof(struct slice)));
+    //@ assert SHARED_OK(d) && *held == \at(*held, Pre);
+    //@ assert d->held == \at(d->held, Pre) && d->held_cap == \at(d->held_cap, Pre) && d->lent == \at(d->lent, Pre) && d->lent_cap == \at(d->lent_cap, Pre) && d->slot == \at(d->slot, Pre);
+    uint8_t *own = release(d, held);
+    //@ assert SHARED_OK(d) && table[d->slot].driver == \at(table[d->slot].driver, Pre) && table[d->slot].generation == \at(table[d->slot].generation, Pre);
+    if (own) unpool(d, own, held->class);
+}
+
 // take_msg's work once the owner is known: the op's arrived bytes, at most out_len, then its
 // message, then its slot freed. Apart from take_msg for the proof, so the handle table isn't in
 // its goals.
@@ -1541,7 +1706,8 @@ static void write_msg(const struct held *held, void *msg, size_t msg_len) {
         (msg == \null || \separated((uint8_t *)msg + (0 .. msg_len - 1), h.bytes + (0 .. held_size(h) - 1)));
     assigns out[0 .. took_of(d, user, out_len) - 1], ((uint8_t *)msg)[0 .. msg_len - 1],
         { d->held[i].bytes | integer i; i == (uint32_t)user && i < d->held_cap },
-        d->lent[0 .. d->lent_cap - 1].phase, d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
+        d->lent[0 .. d->lent_cap - 1].phase, d->lent[0 .. d->lent_cap - 1].sends,
+        d->spare[0 .. CLASSES * SPARES - 1], d->spares[0 .. CLASSES - 1], d->spare_bytes;
     ensures SHARED_OK(d) && d->slot == \old(d->slot);
     ensures table[d->slot].driver == \old(table[d->slot].driver) && table[d->slot].generation == \old(table[d->slot].generation);
     ensures !\old(holds(d, user)) <==> \result == -RATEV_ENOENT;
@@ -1566,8 +1732,7 @@ static int take_held(struct shared *d, uint64_t user, uint8_t *out, size_t out_l
     /*@ assert out != \null && (msg == \null || \separated(out + (0 .. out_len - 1), (uint8_t *)msg + (0 .. msg_len - 1))) ==>
             \forall integer i; 0 <= i < n ==> out[i] == \at(d->held[(uint32_t)user].bytes[d->held[(uint32_t)user].msg + i], Pre); */
     //@ assert \separated(&table[d->slot], d) && \separated(&table[d->slot], d->held + (0 .. d->held_cap - 1)) && \separated(&table[d->slot], d->lent + (0 .. d->lent_cap - 1));
-    uint8_t *own = release(d, held);
-    if (own) unpool(d, own, held->class);
+    vacate(d, held);
     return out ? (int)n : 0;
 }
 
@@ -1602,6 +1767,9 @@ int ratev_driver_take_msg(int64_t handle, uint64_t user, uint8_t *out, size_t ou
     //@ assert took_of(d, user, out_len) == \at(took(handle, user, out_len), Pre) || !holds(d, user);
     //@ check out != \null ==> theirs(d, out, out_len);
     //@ check msg != \null ==> theirs(d, (uint8_t *)msg, msg_len);
+    // Where take_held writes, in this function's terms.
+    //@ assert d->held_cap <= 2 * RATEV_MAX_HELD && d->lent_cap <= RATEV_MAX_HELD;
+    //@ assert took_of(d, user, out_len) <= \at(took(handle, user, out_len), Pre);
     int n = take_held(d, user, out, out_len, msg, msg_len);
     //@ assert d == drv(handle) && live(handle);
     return n;
@@ -1830,10 +1998,11 @@ static void unlend(struct shared *d, uint32_t index) {
     /*@ assert \forall integer k_, j_; 0 <= k_ < CLASSES && k_ * SPARES <= j_ < k_ * SPARES + d->spares[k_] ==> spare_ok(d, k_, j_); */
 }
 
-/*@ // Lent buffer `id` is HELD by an op the OS still has: freeing it would pull bytes from under the OS.
+/*@ // Lent buffer `id` is HELD by an op the OS still has, or read by the sends that gather it: freeing it would pull
+    // bytes from under the OS.
     predicate busy(struct shared *d, uint64_t id) =
         \let l = d->lent[id % RATEV_MAX_HELD];
-        l.phase == HELD && d->held[(uint32_t)l.user].phase != FREED;
+        l.phase == SENDING || (l.phase == HELD && d->held[(uint32_t)l.user].phase != FREED);
 */
 // ratev_buf_free's work once the owner is known: 0, -ENOENT or -EBUSY. A LENT buffer goes back to
 // the pool and its entry to the free list; a HELD one too once the OS let go of it, its held slot
@@ -1858,6 +2027,7 @@ static void unlend(struct shared *d, uint32_t index) {
     ensures \forall integer k; 0 <= k < d->lent_cap && d->lent[k].phase != UNLENT ==> d->lent[k] == \old(d->lent[k]);
     ensures \forall integer k; 0 <= k < d->lent_cap && \old(d->lent[k].phase == HELD && d->held[(uint32_t)d->lent[k].user].phase != FREED) ==>
         d->lent[k] == \old(d->lent[k]) && d->held[(uint32_t)d->lent[k].user].phase == \old(d->held[(uint32_t)d->lent[k].user].phase);
+    ensures \forall integer k; 0 <= k < d->lent_cap && \old(d->lent[k].phase) == SENDING ==> d->lent[k] == \old(d->lent[k]);
 */
 static int free_lent(struct shared *d, uint64_t id) {
     struct lent *lent = lent_of(d, id);
@@ -1975,7 +2145,8 @@ static void free_returns(struct shared *d, struct returned *then) {
         if (free_lent(d, r->id)) DROPPED_RETURN();
         // No id became lent, a buffer the OS has stays so, and this one is freed unless it is one.
         /*@ assert \forall uint64_t x; \let k = x % RATEV_MAX_HELD; \at(lends(d, x) && busy(d, x), LoopCurrent) ==>
-                d->lent[k] == \at(d->lent[k], LoopCurrent) && d->held[(uint32_t)d->lent[k].user].phase == \at(d->held[(uint32_t)d->lent[k].user].phase, LoopCurrent); */
+                d->lent[k] == \at(d->lent[k], LoopCurrent) && (d->lent[k].phase == HELD ==>
+                    d->held[(uint32_t)d->lent[k].user].phase == \at(d->held[(uint32_t)d->lent[k].user].phase, LoopCurrent)); */
         //@ assert \forall uint64_t x; \at(lends(d, x) && busy(d, x), LoopCurrent) ==> lends(d, x) && busy(d, x);
         //@ assert \forall uint64_t x; !\at(lends(d, x), LoopCurrent) ==> !lends(d, x);
         //@ assert \let p = r; !lends(d, p->id) || busy(d, p->id);

@@ -2,7 +2,7 @@
 lent_serial	lent_of	killed	l->phase != UNLENT && l->serial == ID_SERIAL(id)	l->phase != UNLENT
 lent_slot	lent_of	killed	index >= d->lent_cap || ID_SLOT(id) != d->slot	index >= d->lent_cap
 lent_phase	lent_of	killed	l->phase != UNLENT && l->serial	l->serial
-lent_bound	lent_of	killed	index >= d->lent_cap ||	index > d->lent_cap ||
+lent_bound	lent_of	killed	index >= d->lent_cap || ID_SLOT	index > d->lent_cap || ID_SLOT
 owned_generation	owned	killed	    if (table[slot].generation != generation) return NULL;\n	
 owned_owner	owned	killed	!= self()) return NULL;	== 0) return NULL;
 owned_slot	owned	killed	    if (slot >= DRIVERS) return NULL;\n	
@@ -12,7 +12,7 @@ held_user	held_of	killed	 && d->held[index].user == user ?	 ?
 held_bound	held_of	killed	index < d->held_cap &&	index <= d->held_cap &&
 held_free	held_of	killed	 && d->held[index].bytes &&	 &&
 release_phase	release	killed	.phase = LENT;	.phase = UNLENT;
-release_class	take_held	killed	unpool(d, own, held->class)	unpool(d, own, class_of(held->len))
+release_class	vacate	killed	unpool(d, own, held->class)	unpool(d, own, class_of(held->len))
 reaped_phase	let_go	killed	held->phase = FREED;	held->phase = IN_OS;
 reaped_result	let_go	killed	held->result = result;	held->result = result + 1;
 arrived_cap	arrived	killed	return n < held->len ? n : held->len;	return n;
@@ -22,13 +22,13 @@ class_small	class_of	killed	if (len <= (1u << MIN_SHIFT)) return 0;	if (len < (1
 take_len	ratev_driver_take	killed	out, out_len, NULL, 0)	out, out_len + 1, NULL, 0)
 opcode_own_fd	check_opcode	killed	    if (driver_fd(d, op->fd)) return -RATEV_EBADF;\n	
 opcode_bound	check_opcode	killed	if (op->opcode >= RATEV_OPCODES) return -RATEV_EINVAL;	if (op->opcode > RATEV_OPCODES) return -RATEV_EINVAL;
-opcode_close	check_opcode	killed	return theirs ? -RATEV_EBADF : 0;	return 0;
-user_notify	check_user	killed	if (user == NOTIFY_USER || TAGGED(user)) return	if (TAGGED(user)) return
-user_tagged	check_user	killed	if (user == NOTIFY_USER || TAGGED(user)) return	if (user == NOTIFY_USER) return
+opcode_close	check_opcode	killed	return any_driver_fd(op->fd) ? -RATEV_EBADF : 0;	return 0;
+user_notify	check_user	killed	if (user == NOTIFY_USER || TAGGED(user) || (uint32_t)user == POLL_USER) return	if (TAGGED(user) || (uint32_t)user == POLL_USER) return
+user_tagged	check_user	killed	if (user == NOTIFY_USER || TAGGED(user) || (uint32_t)user == POLL_USER) return	if (user == NOTIFY_USER || (uint32_t)user == POLL_USER) return
 user_zero	check_user	killed	(user == 0 || (uint32_t)user >= RATEV_MAX_HELD)	((uint32_t)user >= RATEV_MAX_HELD)
 user_bound	check_user	killed	(uint32_t)user >= RATEV_MAX_HELD)	(uint32_t)user > RATEV_MAX_HELD)
-len_lent	check_len	killed	if ((id && !k.plain) || data_len < k.tail)	if (data_len < k.tail)
-len_tail	check_len	killed	op->len : k.way == INWARD ? data_len - k.tail : 0;	op->len : k.way == INWARD ? data_len : 0;
+len_lent	check_len	killed	if ((id && !KINDS[kind].plain) || data_len < KINDS[kind].tail)	if (data_len < KINDS[kind].tail)
+len_tail	check_len	killed	KINDS[kind].way == INWARD ? data_len - KINDS[kind].tail : 0;	KINDS[kind].way == INWARD ? data_len : 0;
 len_head	check_len	killed	if (len > RATEV_MAX_DATA - head ||	if (len > RATEV_MAX_DATA ||
 len_exact	check_len	killed	 || (KINDS[kind].exact && len != KINDS[kind].exact)) return	) return
 len_null	check_len	killed	return !id && KINDS[kind].way == INWARD && data_len && !data ? EINVAL64	return !id && KINDS[kind].way == INWARD && !data_len && !data ? EINVAL64
@@ -65,12 +65,12 @@ info_size	ratev_driver_info	killed	if (!info || size < sizeof *info) return -RAT
 info_null	ratev_driver_info	killed	if (!info || size < sizeof *info) return -RATEV_EINVAL;	if (size < sizeof *info) return -RATEV_EINVAL;
 info_restart	write_info	killed	    if (!d->timed) d->idle_ns = 0;	    d->idle_ns = 0;
 info_untimed	write_info	killed	    d->timed = 1;\n	
-trust_wait_shared	ratev_driver_poll	killed	/*@ requires SHARED_OK(d);\n    ensures SHARED_OK(d);\n    ensures wait_min_complete	/*@ requires SHARED_OK(d);\n    ensures wait_min_complete
+trust_wait_shared	ratev_driver_poll	killed	wait_result, waits;\n    ensures SHARED_OK(d);\n	wait_result, waits;\n
 trust_reap_shared	ratev_driver_poll	killed	    ensures SHARED_OK(d);\n    ensures 0 <= \result <= cap;\n    ensures reap_cap	    ensures 0 <= \result <= cap;\n    ensures reap_cap
 trust_reap_cap	ratev_driver_poll	killed	    ensures 0 <= \result <= cap;\n    ensures reap_cap	    ensures 0 <= \result;\n    ensures reap_cap
 push_at	push	killed	(size_t)len, id, at, &m);	(size_t)len, id, 0, &m);
 enqueue_exists	split:enqueue	killed	    if (held && held->bytes) return -RATEV_EEXIST;\n	
-enqueue_busy	split:enqueue	killed	    if (lent && lent->phase == HELD) return -RATEV_EBUSY;\n	
+enqueue_busy	split:enqueue	killed	    if (lent && lent->phase != LENT) return -RATEV_EBUSY;\n	
 enqueue_size	split:enqueue	killed	    if (lent && (at > lent->size || len > lent->size - at)) return -RATEV_EINVAL;\n	
 enqueue_at_len	split:enqueue	killed	if (lent && (at > lent->size || len > lent->size - at)) return	if (lent && (at > lent->size || len > lent->size)) return
 enqueue_at_end	split:enqueue	killed	if (lent && (at > lent->size || len > lent->size - at)) return	if (lent && len > lent->size - at) return
@@ -82,13 +82,14 @@ pooled_class	pooled	killed	uint8_t *bytes = d->spare[k * SPARES + --d->spares[k]
 pooled_size	pooled	killed	return new_block(d, size);	return new_block(d, size / 2);
 unpool_full	unpool	killed	d->spares[k] == SPARES || 	
 unpool_class	unpool	killed	d->spare[k * SPARES + d->spares[k]++] = bytes;	d->spare[(k ? k - 1 : 0) * SPARES + d->spares[k]++] = bytes;
-enqueue_class	split:enqueue	killed	unsigned k = class_of(size + msg);	unsigned k = class_of(size);
+enqueue_class	split:enqueue	killed	unsigned k = class_of(size + msg);\n        //@ assert lent	unsigned k = class_of(size);\n        //@ assert lent
 take_arrived	take_held	killed	size_t n = out_len < arrived(held) ? out_len : arrived(held);	size_t n = out_len < held->len ? out_len : held->len;
 take_head	take_held	killed	copy_bytes(out, held->bytes + held->msg, n);	copy_bytes(out, held->bytes, n);
-take_release	take_held	killed	    uint8_t *own = release(d, held);\n    if (own) unpool(d, own, held->class);\n	
+take_release	take_held	killed	    vacate(d, held);\n	
 take_busy	take_held	killed	    if (held->phase != FREED) return -RATEV_EBUSY;\n    //@ assert held_ok	    //@ assert held_ok
 write_msg_room	bytes:write_msg	killed	if (!msg || !size || msg_len < size) return;	if (!msg || !size) return;
-free_busy	split:free_lent	killed	    if (held && held->phase != FREED) return -RATEV_EBUSY;\n	
+free_busy	split:free_lent	killed	if (lent->phase == SENDING || (held && held->phase != FREED)) return	if (lent->phase == SENDING) return
+free_sending	split:free_lent	killed	if (lent->phase == SENDING || (held && held->phase != FREED)) return	if (held && held->phase != FREED) return
 free_stale	split:free_lent	killed	    if (!lent) return -RATEV_ENOENT;\n    uint32_t index	    uint32_t index
 free_release	split:free_lent	killed	    if (held) release(d, held);\n	
 unlend_phase	unlend	killed	{.next = d->lent_free, .phase = UNLENT}	{.next = d->lent_free, .phase = LENT}
@@ -168,3 +169,17 @@ deque_steal_slot	deque:ratev_deque_steal	killed	&q->slots[(uint64_t)t & q->mask]
 deque_steal_top	deque:ratev_deque_steal	killed	if (!__atomic_compare_exchange_n(&q->top, &t, t + 1,	if (!__atomic_compare_exchange_n(&q->top, &t, t + 2,
 deque_len_clamp	deque:ratev_deque_len	killed	(uint64_t)n > q->mask ? (uint32_t)(q->mask + 1)	(uint64_t)n > q->mask ? (uint32_t)q->mask
 deque_len_null	deque:ratev_deque_len	killed	    if (!q) return 0;\n    int64_t t	    int64_t t
+gather_held	gather	killed	        if (l->phase == HELD) return -RATEV_EBUSY;\n	
+gather_entry	gather	killed	entries[i] = (uint32_t)ID_INDEX(piece.id);	entries[i] = (uint32_t)piece.id;
+give_back_phase	give_back	killed	 || d->lent[index].phase != SENDING) continue;	) continue;
+give_back_bound	give_back	killed	if (index >= d->lent_cap || d->lent[index]	if (d->lent[index]
+send_by_unlent	send_by	killed	d->lent[index].phase = phase;	d->lent[index].phase = UNLENT;
+pieces_class	split:enqueue_pieces	killed	class_of(size + msg);\n    uint8_t *bytes = pooled(d, k);\n    //@ assert SHARED_OK(d);\n    if (!bytes) return -RATEV_ENOMEM;\n    //@ assert buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size + msg	class_of(size);\n    uint8_t *bytes = pooled(d, k);\n    //@ assert SHARED_OK(d);\n    if (!bytes) return -RATEV_ENOMEM;\n    //@ assert buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size + msg
+pieces_len	split:enqueue_pieces	killed	.bytes = bytes, .len = size, .msg = msg, .class = k, .opcode = opcode});\n    //@ assert holds	.bytes = bytes, .len = 0, .msg = msg, .class = k, .opcode = opcode});\n    //@ assert holds
+pieces_eexist	split:enqueue_pieces	killed	    if (held->bytes) return -RATEV_EEXIST;\n    int bad = backend_room	    int bad = backend_room
+pieces_count	push_pieces	killed	 || (size_t)len > RATEV_MAX_PIECES * sizeof(struct ratev_piece)) return	) return
+pieces_user	push_pieces	killed	    if (!bad) bad = check_user(op->user, INWARD);\n    return bad ?	    return bad ?
+take_give_back	vacate	killed	give_back(d, held->bytes + held->msg, (uint32_t)((held->len - PIECES_SIZE(0)) / sizeof(struct slice)));	give_back(d, held->bytes + held->msg, (uint32_t)(held->len / sizeof(struct slice)));
+entry_bound	bytes:entry_at	killed	->entries[i];	->entries[i + 1];
+piece_past	bytes:piece_at	killed	memcpy(piece, data + i * sizeof *piece	memcpy(piece, data + (i + 1) * sizeof *piece
+write_piece_past	bytes:write_piece	killed	p->slices[i].len = len;	p->slices[i + 1].len = len;

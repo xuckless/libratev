@@ -274,8 +274,11 @@ struct pieces {
     _Alignas(16) uint8_t os[64]; // uring: a msghdr
     uint32_t count;
     uint32_t entries[RATEV_MAX_PIECES];
-    struct slice slices[RATEV_MAX_PIECES]; // last: only `count` of them are held
+    _Alignas(16) struct slice slices[RATEV_MAX_PIECES]; // last: only `count` of them are held
 };
+// The held bytes of a SENDV of `count` pieces.
+#define PIECES_SIZE(count) (sizeof(struct pieces) - (RATEV_MAX_PIECES - (count)) * sizeof(struct slice))
+_Static_assert(PIECES_SIZE(0) == offsetof(struct pieces, slices), "nothing follows the last slice");
 #define LENT_NONE UINT32_MAX
 // A lent buffer's id: serial << 30 | the driver's handle slot << 20 | its entry, never 0. The
 // slot makes every other live driver's ids miss; serials go on across a slot's opens, so a
@@ -351,6 +354,9 @@ struct shared {
     predicate block(uint8_t *p, integer k) =
         0 <= k < CLASSES && \offset(p) == 0 && \block_length(p) == 1 << (MIN_SHIFT + k);
 
+    // An op that gathers holds a struct pieces, of one piece at least.
+    predicate gathers_len(integer opcode, integer len) = OPCODES[opcode].gathers != 0 ==> PIECES_SIZE(1) <= len <= PIECES_SIZE(RATEV_MAX_PIECES);
+
     // Held slot i: free, or op `user`'s, with its user's low 32 bits as its index and its
     // bytes the driver's to write: its own, or lent buffer `lent - 1`'s.
     predicate held_val(struct held h, integer i, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
@@ -361,6 +367,7 @@ struct shared {
             h.len <= RATEV_MAX_DATA &&
             h.msg == OPCODES[h.opcode].head &&
             h.len + h.msg <= RATEV_MAX_DATA &&
+            gathers_len(h.opcode, h.len) &&
             h.lent <= lc &&
             (h.lent != 0 ==> h.msg == 0) &&
             (h.lent == 0 ==> block(h.bytes, h.class) && held_size(h) <= \block_length(h.bytes) &&
@@ -370,7 +377,7 @@ struct shared {
     // Lent entry: UNLENT and linked to an entry or none, or lent under a serial in
     // 1 ..= LENT_SERIALS with its bytes.
     predicate lent_val(struct lent l, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
-        (l.phase == UNLENT || l.phase == LENT || l.phase == HELD || (l.phase == SENDING && l.sends > 0)) &&
+        (l.phase == UNLENT || l.phase == LENT || l.phase == HELD || l.phase == SENDING) &&
         (l.phase == UNLENT ==> l.next == LENT_NONE || l.next < lc) &&
         (l.phase != UNLENT ==>
             1 <= l.serial <= LENT_SERIALS && l.size <= RATEV_MAX_DATA && block(l.bytes, l.class) &&

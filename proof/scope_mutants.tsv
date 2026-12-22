@@ -44,8 +44,8 @@ poll_reaps_twice	    int got = backend_reap(d, out, cap);	    backend_reap(d, ou
 pieces_free_sending	lent->phase == SENDING || (held	(held
 pieces_push_sending	if (lent && lent->phase != LENT) return	if (lent && lent->phase == HELD) return
 pieces_take_held	        if (l->phase == HELD) return -RATEV_EBUSY;\n	
-pieces_kept	    if (GATHERS(held->opcode)) give_back(d, (const struct pieces *)(bytes + held->msg));\n	
-pieces_back_early	if (!--l->sends) l->phase = LENT;	--l->sends; l->phase = LENT;
-pieces_uncounted	l->sends = l->phase == SENDING ? l->sends + 1 : 1;	l->sends = 1;
+pieces_kept	    if (GATHERS(held->opcode)) give_back(d, held->bytes + held->msg, (uint32_t)((held->len - PIECES_SIZE(0)) / sizeof(struct slice)));\n	
+pieces_back_early	send_by(d, index, sends ? SENDING : LENT, sends);	send_by(d, index, LENT, sends);
+pieces_uncounted	l->phase == SENDING ? l->sends + 1 : 1);	1);
 pieces_long	piece.at > l->size || piece.len > l->size - piece.at ||	piece.at > l->size ||
-pieces_misplaced	(void *)(l->bytes + piece.at)	(void *)l->bytes
+pieces_misplaced	l->bytes + piece.at, piece.len	l->bytes, piece.len
