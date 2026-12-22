@@ -55,6 +55,7 @@ or harness is dropped meanwhile.
 | The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
 | `make scope` (f1ca553) | `common.c`: `held_slot`, `lent_room`, whose contracts are trusted | Their tables' first size got a name, `FIRST_CAP`; no code changed. |
 | 2.8 | `common.c`: `push` (POLL's events); new there: `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | `make prove` (3,466 of 3,466 goals), `make prove-vacuity` (0 of 63 probes proved) and `make eva` passed. `make mutants` was stopped after 50 of its 169 rows, all as expected; none of 2.8's 18 rows has run. |
+| 2.8 | `iocp.c`: `backend_wait`'s `start` and `finish`, `free_orphan` | They also close an AFD poll's duplicate of its socket. GenMC's router harness models the records, not that handle; only CI's Windows tests and fuzz ran it. |
 | 2.8 | `uring.c`: `backend_wait`, `backend_reap` | `make genmc` passed, before this was rebased on the simulator's changes and a redundant check left the clock's path of `backend_wait`. |
 
 ## Status
