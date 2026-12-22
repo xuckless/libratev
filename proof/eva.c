@@ -57,10 +57,27 @@ int backend_room(struct shared *d, const struct ratev_op *op) {
 void backend_queue(struct shared *d, const struct ratev_op *op, struct held *held) {
     (void)d, (void)op, (void)held;
 }
+// These two record their calls in common.c's ghosts, as their contracts there say: with one false, Eva
+// takes nothing after the call to run, and checks none of it.
+/*@ ghost
+    extern uint32_t wait_min_complete, wait_min_usec;
+    extern int64_t wait_max_ns;
+    extern int wait_result, waits;
+    extern size_t reap_cap;
+    extern int reap_result, reaps;
+*/
 int backend_wait(struct shared *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
     (void)min_complete, (void)min_usec, (void)max_ns;
     if (d->timed) d->idle_ns += Frama_C_unsigned_int_interval(0, UINT_MAX);
-    return Frama_C_nondet(0, -RATEV_EINTR);
+    int result = Frama_C_nondet(0, -RATEV_EINTR);
+    /*@ ghost
+        wait_min_complete = min_complete;
+        wait_min_usec = min_usec;
+        wait_max_ns = max_ns;
+        wait_result = result;
+        waits++;
+    */
+    return result;
 }
 int backend_reap(struct shared *d, struct ratev_done *out, size_t cap) {
     size_t n = 0;
@@ -75,6 +92,11 @@ int backend_reap(struct shared *d, struct ratev_done *out, size_t cap) {
         out[n++] = (struct ratev_done){h->user, result, 0};
         reaped(d, h->user, result, Frama_C_interval(0, 3));
     }
+    /*@ ghost
+        reap_cap = cap;
+        reap_result = (int)n;
+        reaps++;
+    */
     return (int)n;
 }
 
@@ -106,7 +128,7 @@ int main(void) {
                               Frama_C_unsigned_int_interval(0, UINT_MAX)};
         size_t len = Frama_C_size_t_interval(0, ROOM);
         // NULL and a buffer at call sites of their own: Eva would join them into one pointer.
-        switch (Frama_C_interval(0, 18)) {
+        switch (Frama_C_interval(0, 19)) {
         case 0: ratev_driver_push(handle, &op, data, len); break;
         case 1: ratev_driver_push(handle, &op, NULL, len); break;
         case 2: ratev_driver_push_buf(handle, &op, id, any_u64()); break;
@@ -125,6 +147,7 @@ int main(void) {
         case 15: ratev_driver_push_buf_at(handle, &op, Frama_C_nondet(0, 1) ? id : any_u64(), any_u64(), any_u64()); break;
         case 16: ratev_driver_poll(handle, done, Frama_C_size_t_interval(0, 64), Frama_C_unsigned_int_interval(0, UINT_MAX), Frama_C_unsigned_int_interval(0, UINT_MAX), Frama_C_long_long_interval(LLONG_MIN, LLONG_MAX)); break;
         case 17: ratev_driver_info(handle, &info, Frama_C_size_t_interval(0, sizeof info)); break;
+        case 18: ratev_driver_info(handle, NULL, sizeof info); break;
         default: ratev_driver_drain(handle, Frama_C_interval(INT_MIN, INT_MAX)); break;
         }
         struct ratev_lent lent = {ptr, size};
