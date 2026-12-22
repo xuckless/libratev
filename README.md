@@ -91,6 +91,7 @@ them and `make test` runs each against [examples/smoke.c](examples/smoke.c): eig
 
 - [CONTRACT.md](docs/CONTRACT.md): the ABI, what every backend must do and what every binding may rely on
 - [DRIVER_PROOFS.md](docs/DRIVER_PROOFS.md): what is proved, how each proof was checked, what is assumed and left
+- [BENCHMARKS.md](docs/BENCHMARKS.md): against zio, libxev, libuv, compio-driver and bare io_uring and epoll, losses included
 - [NERFS.md](docs/NERFS.md): every place the driver gives up speed on purpose, with its cost
 - [IO_URING.md](docs/IO_URING.md): every io_uring feature, used or not, and why; [C_DRIVERS.md](docs/C_DRIVERS.md): against libuv, liburing, libxev and others
 - [ISSUES.md](docs/ISSUES.md): kernel and proof-tool bugs met
@@ -103,5 +104,7 @@ The proofs and checks, all in the Makefile: `make prove`, `make prove-vacuity`, 
 
 ABI 3.2, numbered on from the driver it was inside ratio ([what each version changed](docs/CONTRACT.md#2-version)). CI builds and tests it on Linux (io_uring and epoll), macOS,
 FreeBSD and Windows. The ABI is stable within a major version.
+
+**The driver is frozen at 3.2**: it changes for a bug, for a fix of the kernel bugs it works around ([ISSUES.md](docs/ISSUES.md)), or for a new io_uring or epoll feature worth having.
 
 Copyright 2026 xuckless. Apache 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).

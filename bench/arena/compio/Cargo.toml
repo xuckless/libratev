@@ -1,0 +1,13 @@
+[package]
+name = "compio_server"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+compio-driver = "0.12"
+compio-buf = "0.8"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

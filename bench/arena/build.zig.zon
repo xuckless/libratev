@@ -1,0 +1,18 @@
+.{
+    .name = .arena,
+    .version = "0.0.0",
+    .fingerprint = 0x2c91dfdb316607c9,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        // The fork Anole uses, at the commit its build.zig.zon pins.
+        .zio = .{
+            .url = "git+https://github.com/xuckless/zio#d7380db551367a3ba82ce3fc9c030ab803c8781b",
+            .hash = "zio-0.19.0-xHbVVOBZMQCJVtpGMXcCeMX6kmEZVQZWRFfELn9ADiMh",
+        },
+        .libxev = .{
+            .url = "git+https://github.com/mitchellh/libxev#451a2bc03644c2b70fb28a808313d12989bfa8e3",
+            .hash = "libxev-0.0.0-86vtc8QQFACz0sVc7U-VDiDIgH-XfBuEY5JpABLjHNpn",
+        },
+    },
+    .paths = .{""},
+}

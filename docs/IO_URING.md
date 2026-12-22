@@ -33,6 +33,8 @@ What ratio does now, a policy any binding can copy: after a task run that pushed
 
 Enters per request fell from 2.1 to under 0.1, user cycles per request by 30–35% (the syscall's own cache and TLB cost lands in user time), system time by 1 µs. The runtime's fairness bound is untouched: batched is FIFO.
 
+**And reap at most about 128 completions a wait** (the `cap` of `ratev_driver_poll`). With thousands of busy connections one wait can bring thousands; handled all at once, the bytes the first of them received have left the cache by the time their replies are sent. At 4,096 busy connections it is worth 5% of the requests to libratev and 6% to a bare ring; at 64, nothing either way ([BENCHMARKS.md](BENCHMARKS.md)).
+
 ## The driver's own cost per op
 
 `bench/driver_ops.c`, one thread on one P core: push, wait, reap and take of a batch of ops that complete at once, so what is left of `perf stat`'s user cycles is the driver's code and the syscall's edge. 2026-12-21, gcc 16.2.1 `-O2`, static library, under a machine-wide lock that keeps other jobs out; medians of 5 interleaved rounds [min–max], user cycles per op at 32 ops a wait (RECV and SEND of 64 bytes on a socket pair; lent: `push_buf`, `take_buf`):

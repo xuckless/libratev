@@ -1,0 +1,13 @@
+.{
+    .name = .arena_anole,
+    .version = "0.0.0",
+    .fingerprint = 0xc35dc50c830dbf99,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .anole = .{
+            .url = "git+https://github.com/xuckless/anole?ref=v0.7.0#93310a057821ded31aac909a040c88209ace87c0",
+            .hash = "anole-0.7.0-WO_-F0UyOgEvk7xnyBJwf0O2nhkJOrr3-xh-W7XLT1xm",
+        },
+    },
+    .paths = .{""},
+}
