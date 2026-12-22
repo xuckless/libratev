@@ -138,6 +138,10 @@ const int ZC_COPIES = 0;
 // The driver's own fds, in shared.fds: the ring and the notify eventfd.
 enum { RING, EVENT };
 
+// Where every driver's eventfd READ writes its count, which nobody reads. Not in the driver: the
+// kernel lets go of the READ some time after close (CONTRACT.md §11), and close frees the driver.
+static uint64_t notify_count;
+
 struct ratev_driver {
     struct shared shared;
     uint32_t features; // 1 << enum feature, for each in use
@@ -151,7 +155,6 @@ struct ratev_driver {
     int min_wait;
     // Whether a read on event_fd is in flight; re-armed by wait after reap sees it.
     int notify_armed;
-    uint64_t notify_count;
 
     void *ring;
     size_t ring_size;
@@ -454,8 +457,8 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
     if (sqe) {
         sqe->opcode = IORING_OP_READ;
         sqe->fd = d->shared.fds[EVENT];
-        sqe->addr = (uint64_t)(uintptr_t)&d->notify_count;
-        sqe->len = sizeof d->notify_count;
+        sqe->addr = (uint64_t)(uintptr_t)&notify_count;
+        sqe->len = sizeof notify_count;
         sqe->off = (uint64_t)-1;
         sqe->user_data = NOTIFY_USER;
         d->sq_local_tail++;
