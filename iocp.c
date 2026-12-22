@@ -157,7 +157,10 @@ static const int32_t AT_END[RATEV_OPCODES] = {
     [RATEV_FTRUNCATE] = END_FAILS,
     [RATEV_SHUTDOWN] = END_FAILS,
     [RATEV_POLL] = RATEV_POLL_READ,
+    [RATEV_SENDV] = END_FAILS,
 };
+_Static_assert(sizeof(struct slice) == sizeof(WSABUF) && offsetof(struct slice, bytes) == offsetof(WSABUF, buf) && offsetof(struct slice, len) == offsetof(WSABUF, len),
+               "a slice is a WSABUF");
 _Static_assert(SHUT_NATIVE(RATEV_SHUT_READ) == SD_RECEIVE && SHUT_NATIVE(RATEV_SHUT_WRITE) == SD_SEND &&
                    SHUT_NATIVE(RATEV_SHUT_READ | RATEV_SHUT_WRITE) == SD_BOTH,
                "SHUT_NATIVE is shutdown's how");
@@ -742,6 +745,11 @@ static int32_t overlap(struct io *io, int32_t fd, uint64_t offset) {
         int sends = io->opcode == RATEV_SEND || io->opcode == RATEV_SEND_ZC;
         return wsa_started(io->opcode, (sends ? WSASend(s, &io->buf, 1, NULL, 0, &io->ov, NULL)
                                               : WSARecv(s, &io->buf, 1, NULL, &io->flags, &io->ov, NULL)) == 0);
+    }
+    case RATEV_SENDV: {
+        struct pieces *p = (struct pieces *)io->bytes;
+        if ((r = bind_port(h))) return r;
+        return wsa_started(io->opcode, WSASend(s, (WSABUF *)p->slices, p->count, NULL, 0, &io->ov, NULL) == 0);
     }
     // SENDMSG and RECVMSG are SENDTO and RECVFROM: to_control refused any metadata at push, and
     // a SENDMSG to a connected socket's peer names none.

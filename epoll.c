@@ -58,6 +58,7 @@ static const enum waits WAITS[RATEV_OPCODES] = {
     [RATEV_SENDMSG] = WRITING,
     [RATEV_RECVMSG] = READING,
     [RATEV_POLL] = POLLING,
+    [RATEV_SENDV] = WRITING,
 };
 // Datagram ops, whose neighbours on one fd and side go to the kernel together: consecutive
 // sends in one sendmmsg, receives in one recvmmsg, up to BATCH (CONTRACT.md §14, "epoll").
@@ -374,6 +375,11 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, uint32_t events) {
         return result(send(o->fd, o->bytes, o->len, MSG_DONTWAIT | MSG_NOSIGNAL));
     case RATEV_SEND:
         return result(send(o->fd, o->bytes, o->len, MSG_DONTWAIT | MSG_NOSIGNAL));
+    case RATEV_SENDV: {
+        struct pieces *p = (struct pieces *)o->bytes;
+        struct msghdr m = {.msg_iov = (struct iovec *)p->slices, .msg_iovlen = p->count};
+        return result(sendmsg(o->fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL));
+    }
     case RATEV_SENDTO:
     case RATEV_SENDMSG: {
         struct msghdr m;

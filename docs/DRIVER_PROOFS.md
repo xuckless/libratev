@@ -52,6 +52,7 @@ or harness is dropped meanwhile.
 
 | Since | Functions | What has run |
 |---|---|---|
+| 3.1, SENDV | `common.c`: `push`, `enqueue`, `release`, `free_lent`; new there: `gather`, `give_back`; `common.h`: `lent_val` (a SENDING entry, which no contract says more of yet). `uring.c`: `how_first`, `prepare` | `make scope` (its `pieces` scope to the end: 234,674 states, one owner for each block and the right count for each entry) and its 8 mutants; `make sim` (`gathered`, `gathered_unix`) and its 4. |
 | Leaner hot path | `common.c`: `reaped`, `check_len` (reads its row in place), `free_returns` (kept apart); `common.h`: `let_go`, new, which `reaped`'s mutants now change. `uring.c`: `backend_room`, `backend_queue`, `backend_reap`, `list`, `next_sqe`; new there: `grow`, `fresh_sqe`, `report` | `make prove` of `let_go`, `reaped`, `check_len` and `held_of` (96 of 96 goals). For `uring.c`, `make sim` and its mutants. |
 | The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
 | `make scope` (f1ca553) | `common.c`: `held_slot`, `lent_room`, whose contracts are trusted | Their tables' first size got a name, `FIRST_CAP`; no code changed. |

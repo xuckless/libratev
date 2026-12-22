@@ -40,7 +40,7 @@ extern "C" {
 // The ABI's version: the major changes with any incompatible change, the minor
 // with additions (CONTRACT.md, "Version").
 #define RATEV_DRIVER_VERSION_MAJOR 3
-#define RATEV_DRIVER_VERSION_MINOR 0
+#define RATEV_DRIVER_VERSION_MINOR 1
 
 // Every error the driver gives, negated, and every op result's error. The
 // values are Linux's (asm-generic), so the io_uring backend passes the
@@ -139,7 +139,10 @@ enum ratev_opcode {
                           // leaving the fd open (2.7)
     RATEV_POLL = 22,      // fd, len (RATEV_POLL_*, or'ed): completes once, when any of these holds, now or
                           // later; result is those that hold. For code that makes its own calls (2.8)
-    RATEV_OPCODES = 23,
+    RATEV_SENDV = 23,     // fd, data (1 to RATEV_MAX_PIECES struct ratev_piece): SEND of bytes that lie in several
+                          // lent buffers, one after the other, by one call of the OS: a head and its
+                          // body (3.1). A datagram socket sends them as one datagram
+    RATEV_OPCODES = 24,
 };
 
 // The most bytes one op may carry in or out. SENDTO and RECVFROM carry 256 fewer: the
@@ -148,6 +151,17 @@ enum ratev_opcode {
 #define RATEV_MAX_DATAGRAM (RATEV_MAX_DATA - 256u)
 // SENDMSG and RECVMSG carry 512 fewer: the driver keeps the address and the control messages.
 #define RATEV_MAX_DATAGRAM_MSG (RATEV_MAX_DATA - 512u)
+
+// SENDV's data: bytes at .. at + len of lent buffer `id`. A buffer that SENDVs send is theirs to read, any
+// number of them at once, and one may name it more than once: until the last is taken, nobody may
+// write it, and push_buf and ratev_buf_free of it give -EBUSY. The caller may read it all along. take
+// gives them back, each buffer lent under its own id again, and has no bytes; take_buf refuses a SENDV.
+#define RATEV_MAX_PIECES 16u
+struct ratev_piece {
+    uint64_t id;
+    uint64_t at;
+    uint64_t len;
+};
 
 // OPENAT's path, its NUL included: Linux's PATH_MAX.
 #define RATEV_FILE_PATH_MAX 4096u

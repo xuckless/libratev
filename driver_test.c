@@ -214,11 +214,15 @@ static void bad_numbers(int64_t d) {
     static uint8_t bytes[sizeof(struct ratev_dgram)];
     struct ratev_addr to = {.family = RATEV_AF_INET, .port = 9, .bytes = {127, 0, 0, 1}};
     memcpy(bytes, &to, sizeof to);
+    struct ratev_piece piece = {.len = 1};
+    uint8_t *ptr;
+    CHECK("alloc", ratev_buf_alloc(d, 1, &piece.id, &ptr), 0);
     for (uint32_t opcode = 0; opcode < RATEV_OPCODES; opcode++) {
         if (opcode == RATEV_NOP || opcode == RATEV_TIMEOUT || opcode == RATEV_CANCEL || opcode == RATEV_OPENAT) continue;
         size_t len = opcode == RATEV_CONNECT || opcode == RATEV_SENDTO ? sizeof to : opcode == RATEV_SENDMSG ? sizeof bytes : 1;
         for (size_t i = 0; i < sizeof fds / sizeof *fds; i++) {
             struct call call = {.op = {.opcode = opcode, .fd = fds[i], .len = 1}, .in = bytes, .in_len = len};
+            if (opcode == RATEV_SENDV) call.in = &piece, call.in_len = sizeof piece;
             int32_t result, taken;
             run(d, &call, 1, &result, &taken);
             char name[64];
@@ -231,6 +235,7 @@ static void bad_numbers(int64_t d) {
 #endif
         }
     }
+    CHECK("free", ratev_buf_free(d, piece.id), 0);
 }
 
 // A CANCEL that names a user the driver keeps finds nothing, the op with data whose tagged user it
@@ -1412,6 +1417,7 @@ static void quiet_waits(int64_t d) {
         {"SENDMSG to a full Unix socket", FULL, RATEV_SENDMSG, 8},
         {"SEND to a full connected Unix socket", FULL_PEER, RATEV_SEND, 8},
         {"SENDMSG to a full connected Unix socket", FULL_PEER, RATEV_SENDMSG, 8},
+        {"SENDV to a full connected Unix socket", FULL_PEER, RATEV_SENDV, 8},
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         const char *name = rows[i].name;
@@ -1463,7 +1469,16 @@ static void quiet_waits(int64_t d) {
         if (rows[i].what == FULL) memcpy(in + sizeof count, &at, sizeof at);
         size_t in_len = sizeof count + (rows[i].opcode == RATEV_SENDTO ? sizeof at : rows[i].opcode == RATEV_SENDMSG ? sizeof(struct ratev_dgram) : 0);
         struct ratev_op op = {.user = 1, .opcode = rows[i].opcode, .fd = fd, .len = 1, .offset = -1};
-        CHECK(name, ratev_driver_push(d, &op, in, in_len), 0);
+        struct ratev_piece halves[2] = {{.len = 3}, {.at = 3, .len = 5}};
+        if (rows[i].opcode == RATEV_SENDV) {
+            uint8_t *ptr;
+            CHECK(name, ratev_buf_alloc(d, sizeof count, &halves[0].id, &ptr), 0);
+            memcpy(ptr, &count, sizeof count);
+            halves[1].id = halves[0].id;
+            CHECK(name, ratev_driver_push(d, &op, (const uint8_t *)halves, sizeof halves), 0);
+        } else {
+            CHECK(name, ratev_driver_push(d, &op, in, in_len), 0);
+        }
         struct timespec before, after;
         clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &before);
         struct ratev_done none;
@@ -1489,6 +1504,7 @@ static void quiet_waits(int64_t d) {
         int32_t results[2] = {0, NOT_YET};
         until(d, results, 1, 0, NULL, 0);
         CHECK(name, results[1], rows[i].result);
+        if (rows[i].opcode == RATEV_SENDV) CHECK(name, ratev_buf_free(d, halves[0].id), 0);
         // The datagram comes whole, behind the ones of a byte that filled the queue.
         if (n) {
             long got = 1;
@@ -1832,6 +1848,180 @@ static int on_uring(void) {
 }
 #endif
 
+// A TCP connection: fds[0] its client, fds[1] its server.
+static void tcp_pair(int64_t d, int fds[2]) {
+    int listener = ratev_tcp_listen(0x7f000001, 0, 4);
+    fds[0] = ratev_tcp_socket();
+    struct ratev_addr at;
+    CHECK("a pair's listener", ratev_local_addr(listener, &at, sizeof at), 0);
+    struct call connect = {.op = {.opcode = RATEV_CONNECT, .fd = fds[0]}, .in = &at, .in_len = sizeof at};
+    int32_t result, taken;
+    run(d, &connect, 1, &result, &taken);
+    CHECK("a pair's connect", result, 0);
+    fds[1] = accepted(d, listener);
+    CHECK("a pair's connection", fds[1] >= 0, 1);
+    CHECK("a pair's listener", ratev_close(listener), 0);
+}
+
+// SENDV (CONTRACT.md §6, "Sent together"): what it sends, what it refuses, and who has its buffers
+// meanwhile, a step a row. HEAD is "HTTP/1.1 ", BODY "hello", GONE an id freed, OTHER another driver's.
+static void gathered(int64_t d) {
+    enum call { SENDV, REAP, TAKE, TAKE_BUF, FREE, SEND, READ };
+    enum buf { HEAD, BODY, GONE, OTHER, BUFS };
+    struct at { enum buf buf; uint64_t at, len; };
+    static const struct {
+        const char *name;
+        enum call call;
+        uint64_t user; // or the buffer of FREE
+        struct at pieces[3];
+        size_t bytes;     // SENDV's data_len, or 0: the pieces named
+        const char *text; // READ: what the peer got
+        int want;
+    } rows[] = {
+        {"a head and its body", SENDV, 1, {{HEAD, 0, 9}, {BODY, 0, 5}}, 0, NULL, 0},
+        {"free a buffer being sent", FREE, BODY, {{0}}, 0, NULL, -RATEV_EBUSY},
+        {"another op on it", SEND, 2, {{BODY, 0, 5}}, 0, NULL, -RATEV_EBUSY},
+        {"but another SENDV may send it", SENDV, 2, {{BODY, 1, 3}}, 0, NULL, 0},
+        {"over a held user", SENDV, 2, {{BODY, 0, 5}}, 0, NULL, -RATEV_EEXIST},
+        {"the first is sent", REAP, 1, {{0}}, 0, NULL, 14},
+        {"and the second", REAP, 2, {{0}}, 0, NULL, 3},
+        {"in order", READ, 0, {{0}}, 0, "HTTP/1.1 helloell", 0},
+        {"sent, not taken: still busy", FREE, HEAD, {{0}}, 0, NULL, -RATEV_EBUSY},
+        {"take_buf has no one buffer to give", TAKE_BUF, 1, {{0}}, 0, NULL, -RATEV_EINVAL},
+        {"take gives them back", TAKE, 1, {{0}}, 0, NULL, 0},
+        {"taken twice", TAKE, 1, {{0}}, 0, NULL, -RATEV_ENOENT},
+        {"the other SENDV has the body still", SEND, 1, {{BODY, 0, 5}}, 0, NULL, -RATEV_EBUSY},
+        {"take the last", TAKE, 2, {{0}}, 0, NULL, 0},
+        {"now it is the caller's: a plain send", SEND, 1, {{BODY, 0, 5}}, 0, NULL, 0},
+        {"a SENDV of a buffer an op has", SENDV, 2, {{HEAD, 0, 9}, {BODY, 0, 5}}, 0, NULL, -RATEV_EBUSY},
+        {"the send completes", REAP, 1, {{0}}, 0, NULL, 5},
+        {"its buffer back", TAKE, 1, {{0}}, 0, NULL, 0},
+        {"it was sent", READ, 0, {{0}}, 0, "hello", 0},
+        {"one buffer, three times", SENDV, 1, {{HEAD, 0, 4}, {BODY, 4, 1}, {HEAD, 4, 5}}, 0, NULL, 0},
+        {"is sent as named", REAP, 1, {{0}}, 0, NULL, 10},
+        {"in that order", READ, 0, {{0}}, 0, "HTTPo/1.1 ", 0},
+        {"and once taken", TAKE, 1, {{0}}, 0, NULL, 0},
+        {"an empty piece, at the end", SENDV, 1, {{HEAD, 9, 0}, {BODY, 0, 5}}, 0, NULL, 0},
+        {"adds nothing", REAP, 1, {{0}}, 0, NULL, 5},
+        {"to the bytes", READ, 0, {{0}}, 0, "hello", 0},
+        {"taken", TAKE, 1, {{0}}, 0, NULL, 0},
+        {"no pieces", SENDV, 1, {{0}}, SIZE_MAX, NULL, -RATEV_EINVAL},
+        {"half a piece", SENDV, 1, {{HEAD, 0, 9}}, sizeof(struct ratev_piece) / 2, NULL, -RATEV_EINVAL},
+        {"too many pieces", SENDV, 1, {{HEAD, 0, 9}}, (RATEV_MAX_PIECES + 1) * sizeof(struct ratev_piece), NULL, -RATEV_EINVAL},
+        {"a piece past its buffer", SENDV, 1, {{HEAD, 0, 9}, {BODY, 1, 5}}, 0, NULL, -RATEV_EINVAL},
+        {"an offset past it", SENDV, 1, {{BODY, 6, 0}}, 0, NULL, -RATEV_EINVAL},
+        {"a length that wraps", SENDV, 1, {{BODY, 1, UINT64_MAX}}, 0, NULL, -RATEV_EINVAL},
+        {"a freed buffer", SENDV, 1, {{HEAD, 0, 9}, {GONE, 0, 1}}, 0, NULL, -RATEV_ENOENT},
+        {"another driver's", SENDV, 1, {{OTHER, 0, 1}, {HEAD, 0, 9}}, 0, NULL, -RATEV_ENOENT},
+        {"on user 0", SENDV, 0, {{HEAD, 0, 9}}, 0, NULL, -RATEV_EINVAL},
+        {"what was refused holds nothing", FREE, HEAD, {{0}}, 0, NULL, 0},
+        {"nor the body", FREE, BODY, {{0}}, 0, NULL, 0},
+    };
+    static const char *const TEXTS[BUFS] = {"HTTP/1.1 ", "hello", "x", "x"};
+    int64_t other = ratev_driver_open(8);
+    int fds[2];
+    tcp_pair(d, fds);
+    uint64_t ids[BUFS];
+    for (int b = 0; b < BUFS; b++) {
+        uint8_t *ptr;
+        CHECK("gathered's buffers", ratev_buf_alloc(b == OTHER ? other : d, strlen(TEXTS[b]), &ids[b], &ptr), 0);
+        memcpy(ptr, TEXTS[b], strlen(TEXTS[b]));
+    }
+    CHECK("gathered's buffers", ratev_buf_free(d, ids[GONE]), 0);
+    int32_t results[3] = {0, NOT_YET, NOT_YET};
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        const struct at *at = rows[i].pieces;
+        uint64_t user = rows[i].user, id;
+        uint8_t *ptr;
+        size_t size;
+        switch (rows[i].call) {
+        case SENDV: {
+            struct ratev_piece pieces[RATEV_MAX_PIECES + 1] = {{0}};
+            size_t n = 0;
+            for (; n < 3 && (at[n].buf || at[n].at || at[n].len); n++) pieces[n] = (struct ratev_piece){ids[at[n].buf], at[n].at, at[n].len};
+            size_t len = rows[i].bytes == SIZE_MAX ? 0 : rows[i].bytes ? rows[i].bytes : n * sizeof *pieces;
+            CHECK(name, ratev_driver_push(d, &(struct ratev_op){.user = user, .opcode = RATEV_SENDV, .fd = fds[0]}, (const uint8_t *)pieces, len), rows[i].want);
+            break;
+        }
+        case REAP:
+            while (results[user] == NOT_YET) {
+                struct ratev_done done[4];
+                ratev_driver_wait(d, 1);
+                int n = ratev_driver_reap(d, done, 4);
+                for (int k = 0; k < n; k++) results[done[k].user] = done[k].result;
+            }
+            CHECK(name, results[user], rows[i].want);
+            results[user] = NOT_YET;
+            break;
+        case TAKE: CHECK(name, ratev_driver_take(d, user, NULL, 0), rows[i].want); break;
+        case TAKE_BUF: CHECK(name, ratev_driver_take_buf(d, user, &id, &ptr, &size), rows[i].want); break;
+        case FREE: CHECK(name, ratev_buf_free(d, ids[user]), rows[i].want); break;
+        case SEND: CHECK(name, ratev_driver_push_buf(d, &(struct ratev_op){.user = user, .opcode = RATEV_SEND, .fd = fds[0]}, ids[at->buf], at->len), rows[i].want); break;
+        case READ: {
+            char got[32] = {0};
+            for (size_t n = 0; n < strlen(rows[i].text);) {
+                int r = (int)t_read(fds[1], got + n, sizeof got - 1 - n);
+                CHECK(name, r > 0, 1);
+                n += (size_t)r;
+            }
+            CHECK(name, strcmp(got, rows[i].text), 0);
+            break;
+        }
+        }
+    }
+    CHECK("gathered's end", ratev_buf_free(other, ids[OTHER]) || ratev_driver_close(other) || ratev_close(fds[0]) || ratev_close(fds[1]), 0);
+}
+
+// RATEV_MAX_PIECES pieces of 256 KB, more than the sockets hold: each SENDV may send some, and the next
+// goes on where it stopped, maybe inside a piece. The peer gets every byte, in order.
+static void gathered_whole(int64_t d) {
+    enum { PIECE = 256 << 10, ALL = RATEV_MAX_PIECES * PIECE };
+    int fds[2];
+    tcp_pair(d, fds);
+    uint64_t id;
+    uint8_t *ptr;
+    static uint8_t got[1 << 16];
+    CHECK("a long SENDV", ratev_buf_alloc(d, ALL, &id, &ptr), 0);
+    for (uint32_t i = 0; i < ALL; i++) ptr[i] = (uint8_t)(i * 31 >> 7);
+    uint32_t sent = 0, received = 0;
+    int sending = 0, receiving = 0;
+    while (received < ALL) {
+        if (!sending && sent < ALL) {
+            struct ratev_piece pieces[RATEV_MAX_PIECES];
+            size_t n = 0;
+            for (uint32_t at = sent; at < ALL; at = (at / PIECE + 1) * PIECE) pieces[n++] = (struct ratev_piece){id, at, PIECE - at % PIECE};
+            CHECK("a long SENDV", ratev_driver_push(d, &(struct ratev_op){.user = 1, .opcode = RATEV_SENDV, .fd = fds[0]}, (const uint8_t *)pieces, n * sizeof *pieces), 0);
+            sending = 1;
+        }
+        if (!receiving) CHECK("a long SENDV's peer", ratev_driver_push(d, &(struct ratev_op){.user = 2, .opcode = RATEV_RECV, .fd = fds[1], .len = sizeof got}, NULL, 0), 0);
+        receiving = 1;
+        struct ratev_done done[2];
+        ratev_driver_wait(d, 1);
+        int n = ratev_driver_reap(d, done, 2);
+        for (int k = 0; k < n; k++) {
+            CHECK("a long SENDV", done[k].result > 0, 1);
+            CHECK("a long SENDV", ratev_driver_take(d, done[k].user, got, sizeof got), done[k].user == 2 ? done[k].result : 0);
+            if (done[k].user == 1) {
+                sending = 0;
+                sent += (uint32_t)done[k].result;
+                continue;
+            }
+            CHECK("a long SENDV's bytes", received + (uint32_t)done[k].result <= ALL && !memcmp(got, ptr + received, (size_t)done[k].result), 1);
+            received += (uint32_t)done[k].result;
+            receiving = 0;
+        }
+    }
+    while (sending) {
+        struct ratev_done done;
+        ratev_driver_wait(d, 1);
+        if (ratev_driver_reap(d, &done, 1) == 1) sending = 0, sent += (uint32_t)done.result;
+    }
+    CHECK("a long SENDV", sent, ALL);
+    ratev_driver_take(d, 1, NULL, 0);
+    CHECK("a long SENDV's end", ratev_buf_free(d, id) || ratev_close(fds[0]) || ratev_close(fds[1]), 0);
+}
+
 // SEND_ZC over TCP (Linux refuses zero copy on Unix sockets): the completion comes first and
 // counts the bytes; take_msg, or for a lent buffer take_buf_msg, gives -EBUSY until the OS let
 // go of the data ([uring]: the notification), then succeeds, and the peer gets the bytes as
@@ -1850,15 +2040,9 @@ static void send_zc(int64_t d) {
         {"send_zc from an offset", 5, 0},
         {"send_zc from an offset that can't pin", 5, 1},
     };
-    int listener = ratev_tcp_listen(0x7f000001, 0, 4), client = ratev_tcp_socket();
-    struct ratev_addr at;
-    CHECK("send_zc's listener", ratev_local_addr(listener, &at, sizeof at), 0);
-    struct call connect = {.op = {.opcode = RATEV_CONNECT, .fd = client}, .in = &at, .in_len = sizeof at};
-    int32_t result, taken;
-    run(d, &connect, 1, &result, &taken);
-    CHECK("send_zc's connect", result, 0);
-    int server = accepted(d, listener);
-    CHECK("send_zc's connection", server >= 0, 1);
+    int pair[2];
+    tcp_pair(d, pair);
+    int client = pair[0], server = pair[1];
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
         const char *name = rows[i].name;
         // A process that may lock memory (CAP_IPC_LOCK, as root has) pins past the limit.
@@ -1909,8 +2093,7 @@ static void send_zc(int64_t d) {
         CHECK(name, t_read(server, got, sizeof got), (int)sizeof got);
         CHECK(name, memcmp(got, "zero copy", sizeof got), 0);
     }
-    int fds[3] = {server, client, listener};
-    for (int k = 0; k < 3; k++) CHECK("send_zc's sockets", ratev_close(fds[k]), 0);
+    for (int k = 0; k < 2; k++) CHECK("send_zc's sockets", ratev_close(pair[k]), 0);
 }
 
 // A SEND_ZC that couldn't pin its pages (RLIMIT_MEMLOCK at 0) and is cut off before it is reaped:
@@ -3511,6 +3694,8 @@ int main(void) {
     close_cuts_many();
     lent_buffers(d);
     returns(d);
+    gathered(d);
+    gathered_whole(d);
     send_zc(d);
     send_zc_cut(d);
     reused_fd(d);

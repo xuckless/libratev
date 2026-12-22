@@ -113,3 +113,8 @@ unlist_older_file	reused	d->fds[l->fd].closes == l->closes + 1 && d->fds[l->fd].
 fds_older_file	reused	    if (f->closes != closes + 1) *f	    if (!f->closes) *f
 poll_cancel_misses	polls	            if (d->polls[k].user != op->addr) continue;	            if (d->polls[k].user == op->addr) continue;
 poll_user_kept	twins	 || target == POLL_USER ? CUT_USER	 ? CUT_USER
+# Seeded: SENDV.
+sendv_waits	gathered_unix	op->opcode != RATEV_SEND && op->opcode != RATEV_SENDV	op->opcode != RATEV_SEND
+sendv_one_piece	gathered	.msg_iovlen = p->count};	.msg_iovlen = 1};
+sendv_uncut	gathered	[RATEV_POLL] = 1, [RATEV_SENDV] = 1,	[RATEV_POLL] = 1,
+sendv_sigpipe	gathered	[RATEV_SENDV] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0}	[RATEV_SENDV] = {IORING_OP_SENDMSG, 0, 0, 0}

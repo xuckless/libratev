@@ -18,6 +18,7 @@ enum data {
     OUT_MSG,   // output: a head, then a buffer of op->len bytes (RECVFROM)
     IN_META,   // input: the payload, then a ratev_dgram; held as a struct mhead, then the payload (SENDMSG)
     OUT_META,  // output: a struct mhead, then a buffer of op->len bytes (RECVMSG)
+    IN_PIECES, // input: ratev_pieces, of lent buffers; held as a struct pieces (SENDV)
     IN_TIME,   // exactly 16 input bytes: int64_t seconds, nanoseconds (TIMEOUT)
     OUT_LEN,   // output: a buffer of op->len bytes
     IN_PATH,   // input: a path ending in its only NUL, and op->len its RATEV_O_* flags (OPENAT)
@@ -238,9 +239,10 @@ struct held {
 
 // A lent buffer's life (CONTRACT.md §6, "Lent buffers"): UNLENT entries are free and linked
 // through `next`; a LENT one is the caller's to read and write; a HELD one is op `user`'s, in
-// its held slot, until take or take_buf makes it LENT again. Whether the OS still has a HELD
+// its held slot, until take or take_buf makes it LENT again; a SENDING one is read by `sends` pieces of
+// SENDVs, whose held data names it, until the last is taken. Whether the OS still has a HELD
 // one is its held slot's business, not the entry's.
-enum lent_phase { UNLENT, LENT, HELD };
+enum lent_phase { UNLENT, LENT, HELD, SENDING };
 struct lent {
     uint8_t *bytes;
     size_t size;     // what the caller may use
@@ -249,6 +251,25 @@ struct lent {
     uint32_t class;  // the bytes' pool class
     uint32_t next;   // UNLENT: the next free entry, or LENT_NONE
     enum lent_phase phase;
+    uint32_t sends;  // SENDING: how many pieces of held SENDVs name it
+};
+
+// Bytes as the OS's own calls take them: a WSABUF on Windows, else an iovec (checked in the backends).
+struct slice {
+#ifdef _WIN32
+    unsigned long len;
+    char *bytes;
+#else
+    void *bytes;
+    size_t len;
+#endif
+};
+// A SENDV's held data: its pieces' bytes and their lent entries.
+struct pieces {
+    _Alignas(16) uint8_t os[64]; // uring: a msghdr
+    uint32_t count;
+    uint32_t entries[RATEV_MAX_PIECES];
+    struct slice slices[RATEV_MAX_PIECES]; // last: only `count` of them are held
 };
 #define LENT_NONE UINT32_MAX
 // A lent buffer's id: serial << 30 | the driver's handle slot << 20 | its entry, never 0. The
@@ -344,7 +365,7 @@ struct shared {
     // Lent entry: UNLENT and linked to an entry or none, or lent under a serial in
     // 1 ..= LENT_SERIALS with its bytes.
     predicate lent_val(struct lent l, struct shared *d, struct held *hb, integer hc, struct lent *lb, integer lc) =
-        (l.phase == UNLENT || l.phase == LENT || l.phase == HELD) &&
+        (l.phase == UNLENT || l.phase == LENT || l.phase == HELD || (l.phase == SENDING && l.sends > 0)) &&
         (l.phase == UNLENT ==> l.next == LENT_NONE || l.next < lc) &&
         (l.phase != UNLENT ==>
             1 <= l.serial <= LENT_SERIALS && l.size <= RATEV_MAX_DATA && block(l.bytes, l.class) &&

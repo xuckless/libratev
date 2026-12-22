@@ -141,6 +141,8 @@ static const struct scenario {
     {"recvmsg", OP(RECVMSG), REUSES_FDS | VARIES, {DGRAM}, WAITS(PLAIN), 2, 0, 1, 1, 4, NULL, 0, 0},
     {"files", OP(OPENAT) | OP(FSYNC) | OP(STATX) | OP(FTRUNCATE) | OP(ACCEPT) | OP(CLOSE), CANCELS_OPS, {REGULAR, LISTENER}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
     {"lent", OP(SEND_ZC) | OP(RECV) | OP(SEND), LENDS | CANCELS_OPS | SHUTS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
+    {"gathered", OP(SENDV) | OP(CLOSE), CANCELS_OPS | REUSES_FDS | SHUTS | VARIES, {STREAM}, WAITS(PLAIN), 2, 0, 2, 1, 4, NULL, 0, 0},
+    {"gathered_unix", OP(SENDV), CANCELS_OPS | CLOSES_FDS | UNIX, {DGRAM}, WAITS(PLAIN), 2, 0, 0, 0, 4, NULL, 0, 0},
     {"twins", OP(RECV) | OP(TIMEOUT), TWINS | CANCELS_OPS | CANCELS_KEPT, {STREAM}, WAITS(PLAIN), 3, 1, 0, 0, 4, NULL, 0, 0},
     {"drains", OP(RECV) | OP(SEND) | OP(TIMEOUT) | OP(CONNECT) | OP(READABLE), DRAINS, {STREAM}, WAITS(PLAIN), 2, 0, 1, 0, 4, NULL, 0, 0},
 };
@@ -588,6 +590,10 @@ static void push_op(uint32_t opcode, int fd, uint64_t user, uint64_t target_user
     case IN_META: len = 2 + sizeof(struct ratev_dgram); memcpy(data.b + 2, &(struct ratev_dgram){.peer = addr, .tos = 1}, sizeof(struct ratev_dgram)); break;
     case IN_TIME: len = 16; memcpy(data.b, (const int64_t[2]){0, 1000}, len); break;
     case IN_PATH: len = 2; memcpy(data.b, "f", 2); op.len = RATEV_O_WRITE; break;
+    case IN_PIECES:
+        len = 2 * sizeof(struct ratev_piece);
+        for (int i = 0; i < 2; i++) memcpy(data.b + (size_t)i * sizeof(struct ratev_piece), &(struct ratev_piece){W.gathered[i].id, (uint64_t)k, 1}, sizeof(struct ratev_piece));
+        break;
     case OUT_STAT: op.len = 0; break;
     case EVENTS: op.len = opcode == RATEV_POLL ? POLL_MASK : op.len; break;
     default: break;
@@ -842,7 +848,7 @@ static void act_shut(int a, int drain) {
         NOTE("  = %d\n", r);
         CHECK(r == 0 || (r == -RATEV_ETIME && a >= 0), "drain(%d) gives %d", a, r);
     }
-    for (size_t i = 0; i < the_driver()->shared.lent_cap; i++) lent += the_driver()->shared.lent[i].phase == LENT;
+    for (size_t i = 0; i < the_driver()->shared.lent_cap; i++) lent += the_driver()->shared.lent[i].phase == LENT || the_driver()->shared.lent[i].phase == SENDING;
     // Held bytes the kernel may still use are leaked, and no others (CONTRACT.md §11).
     for (int k = 0; k < SLOTS && !drain; k++) busy += has_data(W.ops[k].opcode) && (W.ops[k].phase == QUEUED || W.ops[k].phase == INFLIGHT || (W.ops[k].phase == REAPED && in_kernel(k, 0)));
     W.over = 1;
@@ -1066,6 +1072,10 @@ static void begin(void) {
     CHECK(W.driver > 0, "open gives %lld", (long long)W.driver);
     struct ratev_info info;
     if (sc->may & GAUGED) CHECK(ratev_driver_info(W.driver, &info, sizeof info) == sizeof info, "info fails");
+    for (int i = 0; i < 2 && sc->ops & OP(SENDV); i++) {
+        CHECK(ratev_buf_alloc(W.driver, SLOTS, &W.gathered[i].id, &W.gathered[i].ptr) == 0, "buf_alloc fails");
+        for (int k = 0; k < SLOTS; k++) W.gathered[i].ptr[k] = SENT(k, i);
+    }
     // Which began with the rings, at 0.
     the_driver()->waited = sc->start;
 }

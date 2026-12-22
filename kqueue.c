@@ -47,6 +47,7 @@ static const enum waits WAITS[RATEV_OPCODES] = {
     [RATEV_SENDMSG] = WRITING,
     [RATEV_RECVMSG] = READING,
     [RATEV_POLL] = POLLING,
+    [RATEV_SENDV] = WRITING,
 };
 // Each fd has a list of waiting ops per enum waits but NEVER.
 #define SIDES 3
@@ -370,6 +371,7 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
     // SEND_ZC is SEND: a readiness API has no zero-copy send to wait on.
     case RATEV_SEND:
     case RATEV_SEND_ZC:
+    case RATEV_SENDV:
     case RATEV_SENDTO:
     case RATEV_SENDMSG: {
 #ifdef SO_NOSIGPIPE
@@ -380,6 +382,11 @@ static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *
         if (!ev && nonblocking(o->fd) < 0) return error_of(errno);
         if (!ev && setsockopt(o->fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) < 0) return error_of(errno == EINVAL ? EPIPE : errno);
 #endif
+        if (o->opcode == RATEV_SENDV) {
+            struct pieces *p = (struct pieces *)o->bytes;
+            struct msghdr v = {.msg_iov = (struct iovec *)p->slices, .msg_iovlen = (int)p->count};
+            return result(sendmsg(o->fd, &v, SEND_FLAGS), EAGAIN);
+        }
         if (o->opcode != RATEV_SENDTO && o->opcode != RATEV_SENDMSG) return result(send(o->fd, o->bytes, o->len, SEND_FLAGS), EAGAIN);
         // A SENDMSG names no destination for the connected peer, and its control messages.
         struct head *h = (struct head *)o->bytes;

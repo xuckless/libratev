@@ -78,6 +78,7 @@ static const struct {
     [RATEV_SHUTDOWN] = {IORING_OP_SHUTDOWN, 0, 0, 0},
     // READABLE, with op->len's events.
     [RATEV_POLL] = {IORING_OP_POLL_ADD, 0, 0, 0},
+    [RATEV_SENDV] = {IORING_OP_SENDMSG, MSG_NOSIGNAL, 0, 0},
 };
 _Static_assert(RATEV_POLL_READ == POLLIN && RATEV_POLL_WRITE == POLLOUT && RATEV_POLL_PEER_HUP == POLLRDHUP &&
                    RATEV_POLL_ERROR == POLLERR && RATEV_POLL_HUP == POLLHUP,
@@ -402,7 +403,7 @@ static struct io_uring_sqe *next_sqe(struct ratev_driver *d) {
 static const uint8_t ON_FD[RATEV_OPCODES] = {
     [RATEV_READ] = 1, [RATEV_WRITE] = 1, [RATEV_CONNECT] = 1, [RATEV_RECV] = 1, [RATEV_SEND] = 1, [RATEV_READABLE] = 1,
     [RATEV_SENDTO] = 1, [RATEV_RECVFROM] = 1, [RATEV_SEND_ZC] = 1, [RATEV_RECV_DGRAM] = 1, [RATEV_SENDMSG] = 1,
-    [RATEV_RECVMSG] = 1, [RATEV_STATX] = 1, [RATEV_POLL] = 1,
+    [RATEV_RECVMSG] = 1, [RATEV_STATX] = 1, [RATEV_POLL] = 1, [RATEV_SENDV] = 1,
 };
 
 static uint32_t *bucket_of(struct ratev_driver *d, uint64_t user) {
@@ -496,11 +497,11 @@ int backend_room(struct shared *shared, const struct ratev_op *op) {
     return d->again_cap < shared->held_cap || fds || polls ? grow(d, op) : 0;
 }
 
-// How `op` goes first. SENDTO and SENDMSG are datagrams; a SEND's socket is asked once, until the
+// How `op` goes first. SENDTO and SENDMSG are datagrams; a SEND's or SENDV's socket is asked once, until the
 // library closes its number.
 static enum how how_first(const struct ratev_op *op, struct fd_ops *f) {
     if (op->opcode == RATEV_SENDTO || op->opcode == RATEV_SENDMSG) return TRIES;
-    if (op->opcode != RATEV_SEND) return WAITS;
+    if (op->opcode != RATEV_SEND && op->opcode != RATEV_SENDV) return WAITS;
     if (!f) return TRIES;
     if (!f->how) {
         int type = SOCK_STREAM;
@@ -568,6 +569,14 @@ static inline __attribute__((always_inline)) void prepare(struct ratev_driver *d
         m->hdr = (struct msghdr){.msg_name = head->addr_len ? head->addr : NULL, .msg_namelen = (socklen_t)head->addr_len, .msg_iov = &m->iov, .msg_iovlen = 1,
                                  .msg_control = mh && mh->control_len ? mh->control : NULL, .msg_controllen = mh ? mh->control_len : 0};
         sqe->addr = (uint64_t)(uintptr_t)&m->hdr;
+        sqe->len = 1;
+        break;
+    }
+    case IN_PIECES: {
+        struct pieces *p = (struct pieces *)held->bytes;
+        struct msghdr *m = (struct msghdr *)p->os;
+        *m = (struct msghdr){.msg_iov = (struct iovec *)p->slices, .msg_iovlen = p->count};
+        sqe->addr = (uint64_t)(uintptr_t)m;
         sqe->len = 1;
         break;
     }

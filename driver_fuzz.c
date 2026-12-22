@@ -180,6 +180,7 @@ static struct {
     uint8_t *ptr;
     size_t size;
     int held_by;
+    uint32_t senders; // the users whose SENDVs have it, a bit each
     size_t at;    // its op's first byte: no op writes outside at .. at + what arrived
     uint8_t fill; // every byte of it, when it was pushed
 } bufs[NBUFS];
@@ -194,7 +195,11 @@ static void fill(int k, uint8_t byte) {
 
 // A take freed user u's data: a lent buffer it held is the fuzzer's again.
 static void untake(int u) {
-    for (int k = 0; k < NBUFS; k++) if (bufs[k].id && bufs[k].held_by == u) fill(k, 'U');
+    for (int k = 0; k < NBUFS; k++) {
+        int had = bufs[k].held_by == u || bufs[k].senders == 1u << u;
+        bufs[k].senders &= ~(1u << u);
+        if (bufs[k].id && had) fill(k, 'U');
+    }
 }
 
 // Close leaves LENT buffers allocated (CONTRACT.md §11): the fuzzer frees its own first, and
@@ -202,7 +207,7 @@ static void untake(int u) {
 static void free_lent(int64_t d) {
     for (int k = 0; k < NBUFS; k++) {
         int r = bufs[k].id ? ratev_buf_free(d, bufs[k].id) : 0;
-        EXPECT(r == 0 || (r == -RATEV_EBUSY && bufs[k].held_by >= 0));
+        EXPECT(r == 0 || (r == -RATEV_EBUSY && (bufs[k].held_by >= 0 || bufs[k].senders)));
     }
 }
 
@@ -400,7 +405,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     EXPECT(ratev_buf_alloc(other, 16, &foreign, &foreign_ptr) == 0);
 
     while (in.left) {
-        switch (next(&in, 1) % 14) {
+        switch (next(&in, 1) % 15) {
         case 0:
         case 1: { // push
             uint32_t opcode = (uint32_t)next(&in, 1) % (RATEV_OPCODES + 1);
@@ -452,10 +457,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 memcpy(big, path, data_len);
                 op.len = next(&in, 1) % 128;
             }
+            // SENDV's pieces come in a case of their own: here none names a buffer.
+            if (opcode == RATEV_SENDV) data_len = 0;
             int r = ratev_driver_push(d, &op, bytes, data_len);
             if (r != 0 && spare >= 0) t_close(spare);
             int input = opcode == RATEV_WRITE || opcode == RATEV_CONNECT || opcode == RATEV_SEND || opcode == RATEV_TIMEOUT ||
-                        opcode == RATEV_SENDTO || opcode == RATEV_SEND_ZC || opcode == RATEV_SENDMSG || opcode == RATEV_OPENAT;
+                        opcode == RATEV_SENDTO || opcode == RATEV_SEND_ZC || opcode == RATEV_SENDMSG || opcode == RATEV_OPENAT || opcode == RATEV_SENDV;
             int output = opcode == RATEV_READ || opcode == RATEV_RECV || opcode == RATEV_RECVFROM || opcode == RATEV_RECV_DGRAM || opcode == RATEV_RECVMSG ||
                          opcode == RATEV_STATX;
             // OPENAT's path and flags, checked after its bytes are known to be there.
@@ -468,7 +475,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             // In push's order: what it refuses before reading the address, the address, then the rest.
             int early = opcode >= RATEV_OPCODES || USERS[u].takes == NOTHING ||
                         (input && (payload > most || (data_len && !bytes))) ||
-                        (opcode == RATEV_TIMEOUT && data_len != 16) || (output && opcode != RATEV_STATX && op.len > most) || bad_path || bad_halves || bad_mask ||
+                        (opcode == RATEV_TIMEOUT && data_len != 16) || (output && opcode != RATEV_STATX && op.len > most) || bad_path || bad_halves || bad_mask || (opcode == RATEV_SENDV && USERS[u].takes == ANY && model[u].data == NONE) ||
                         (opcode == RATEV_CONNECT && data_len != addr) || data_len < tail;
             int addressed = !early && (opcode == RATEV_CONNECT || opcode == RATEV_SENDTO || opcode == RATEV_SENDMSG);
             struct ratev_addr sent;
@@ -605,6 +612,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             // The model knows an op reaped only once its user has nothing else in flight.
             int u = bufs[k].held_by;
+            if (bufs[k].id && bufs[k].senders) {
+                EXPECT(r == -RATEV_EBUSY);
+                break;
+            }
             EXPECT(r == (!bufs[k].id ? -RATEV_ENOENT : u < 0 || (model[u].data == REAPED && !model[u].zc) ? 0 : r));
             EXPECT(r != -RATEV_EBUSY || (u >= 0 && (model[u].data == IN_FLIGHT || model[u].zc)));
             EXPECT(r == 0 || r == -RATEV_EBUSY || r == -RATEV_ENOENT);
@@ -628,7 +639,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             int fits = at <= size && len <= room;
             int r = at || next(&in, 1) % 2 ? ratev_driver_push_buf_at(d, &op, ids[which], at, len) : ratev_driver_push_buf(d, &op, ids[which], len);
             EXPECT(r == 0 || r == -RATEV_EINVAL || r == -RATEV_ENOENT || r == -RATEV_EBUSY || r == -RATEV_EEXIST);
-            EXPECT(r != 0 || (which == 0 && bufs[k].id && bufs[k].held_by < 0 && fits && opcode != RATEV_CONNECT &&
+            EXPECT(r != 0 || (which == 0 && bufs[k].id && bufs[k].held_by < 0 && !bufs[k].senders && fits && opcode != RATEV_CONNECT &&
                               USERS[u].takes == ANY && model[u].data == NONE));
             EXPECT(r != -RATEV_ENOENT || which != 0 || !bufs[k].id);
             if (r == 0) {
@@ -639,6 +650,33 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 model[u].zc = opcode == RATEV_SEND_ZC;
                 bufs[k].held_by = u;
                 bufs[k].at = at;
+            }
+            break;
+        }
+        case 14: { // SENDV: pieces of its own buffers, one maybe twice, or a dead or another driver's, or past the end
+            int u = (int)(next(&in, 1) % NUSERS), good = 1;
+            struct ratev_op op = {.user = USERS[u].user, .fd = fds[next(&in, 1) % 5], .opcode = RATEV_SENDV};
+            struct ratev_piece pieces[RATEV_MAX_PIECES + 1];
+            size_t n = next(&in, 1) % 8 ? (size_t)next(&in, 1) % 4 + 1 : next(&in, 1) % 2 ? 0 : RATEV_MAX_PIECES + (size_t)next(&in, 1) % 2;
+            uint32_t mask = 0;
+            for (size_t i = 0; i < n; i++) {
+                int k = (int)(next(&in, 1) % NBUFS), odd = (int)next(&in, 1) % 32;
+                uint64_t size = bufs[k].id ? bufs[k].size : 0, at = (uint64_t)next(&in, 4) % (size + 1);
+                pieces[i] = (struct ratev_piece){odd == 1 ? dead : odd == 2 ? foreign : bufs[k].id, at, odd == 3 ? size - at + 1 : odd == 4 ? UINT64_MAX : (uint64_t)next(&in, 4) % (size - at + 1)};
+                good &= (odd < 1 || odd > 4) && bufs[k].id && bufs[k].held_by < 0;
+                mask |= 1u << k;
+            }
+            good &= n > 0 && n <= RATEV_MAX_PIECES && USERS[u].takes == ANY && model[u].data == NONE;
+            int r = ratev_driver_push(d, &op, (const uint8_t *)pieces, n * sizeof *pieces);
+            memset(pieces, 0xee, sizeof pieces);
+            EXPECT(r == 0 || r == -RATEV_EINVAL || r == -RATEV_ENOENT || r == -RATEV_EBUSY || r == -RATEV_EEXIST);
+            // Its bytes together may pass RATEV_MAX_DATA, and the queue may be full.
+            EXPECT(good ? r == 0 || r == -RATEV_EINVAL || r == -RATEV_EBUSY : r != 0);
+            if (r == 0) {
+                model[u].in_flight++;
+                model[u].data = IN_FLIGHT;
+                model[u].len = model[u].plain = model[u].zc = 0;
+                for (int k = 0; k < NBUFS; k++) bufs[k].senders |= mask >> k & 1 ? 1u << u : 0;
             }
             break;
         }

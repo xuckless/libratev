@@ -42,6 +42,7 @@ const struct opcode OPCODES[RATEV_OPCODES] = {
     [RATEV_FTRUNCATE] = {NO_DATA, 0, 0, 0},
     [RATEV_SHUTDOWN] = {HOW, 0, 0, 0},
     [RATEV_POLL] = {EVENTS, 0, 0, 0},
+    [RATEV_SENDV] = {IN_PIECES, 0, 0, 0},
 };
 _Static_assert(sizeof(struct ratev_stat) <= STAT_ROOM, "STATX's room holds a ratev_stat");
 
@@ -62,6 +63,7 @@ static const struct kind {
     [OUT_MSG] = {OUTWARD, 0, 0, 0, 0},
     [IN_META] = {INWARD, sizeof(struct ratev_dgram), 0, 0, 0},
     [OUT_META] = {OUTWARD, 0, 0, 0, 0},
+    [IN_PIECES] = {INWARD, 0, 0, 0, 0},
     [IN_TIME] = {INWARD, 0, 2 * sizeof(int64_t), 0, 0},
     [OUT_LEN] = {OUTWARD, 0, 0, 0, 1},
     [IN_PATH] = {INWARD, 0, 0, 0, 0},
@@ -928,6 +930,14 @@ static uint32_t lend(struct shared *d, uint8_t *bytes, size_t size, unsigned k) 
     return index;
 }
 
+// A SENDV's buffers, back to the caller: each once no SENDV sends it.
+static __attribute__((noinline)) void give_back(struct shared *d, const struct pieces *p) {
+    for (uint32_t i = 0; i < p->count; i++) {
+        struct lent *l = &d->lent[p->entries[i]];
+        if (!--l->sends) l->phase = LENT;
+    }
+}
+
 // Frees a held slot whose op the OS is done with: a lent buffer goes back to its caller
 // (LENT); the driver's own bytes come back to the caller of release, in no table, for the pool
 // or a new lent entry. NULL for a lent buffer.
@@ -956,6 +966,7 @@ static uint8_t *release(struct shared *d, struct held *held) {
     // The slot is freed first, so the pool takes the bytes back under the invariant.
     uint8_t *bytes = held->bytes;
     if (held->lent) d->lent[held->lent - 1].phase = LENT;
+    if (held->opcode == RATEV_SENDV) give_back(d, (const struct pieces *)bytes);
     held->bytes = NULL;
     /*@ assert \forall integer i_; 0 <= i_ < CLASSES * SPARES ==> d->spare[i_] == \at(d->spare[i_], Pre); */
     /*@ assert \forall integer k_; 0 <= k_ < CLASSES ==> d->spares[k_] == \at(d->spares[k_], Pre); */
@@ -1248,6 +1259,33 @@ static void hold(struct shared *d, struct held *held, struct held h) {
         h.lent == id % RATEV_MAX_HELD + 1 && h.bytes == d->lent[id % RATEV_MAX_HELD].bytes + at && h.len == len &&
         at + len <= d->lent[id % RATEV_MAX_HELD].size;
 */
+// The held bytes of a SENDV of `count` pieces.
+#define PIECES_SIZE(count) (offsetof(struct pieces, slices) + (count) * sizeof(struct slice))
+// Makes `p` of a SENDV's `count` ratev_pieces at `data`, and their buffers its: all of them, or on an
+// error none. Apart, so that the other ops' push doesn't pay for it.
+static __attribute__((noinline)) int gather(struct shared *d, const uint8_t *data, uint32_t count, struct pieces *p) {
+    struct ratev_piece piece;
+    uint64_t room = RATEV_MAX_DATA;
+    for (uint32_t i = 0; i < count; i++) {
+        memcpy(&piece, data + i * sizeof piece, sizeof piece);
+        struct lent *l = lent_of(d, piece.id);
+        if (!l) return -RATEV_ENOENT;
+        if (l->phase == HELD) return -RATEV_EBUSY;
+        if (piece.at > l->size || piece.len > l->size - piece.at || piece.len > room) return -RATEV_EINVAL;
+        room -= piece.len;
+        p->entries[i] = (uint32_t)ID_INDEX(piece.id);
+        p->slices[i].bytes = (void *)(l->bytes + piece.at);
+        p->slices[i].len = piece.len;
+    }
+    p->count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        struct lent *l = &d->lent[p->entries[i]];
+        l->sends = l->phase == SENDING ? l->sends + 1 : 1;
+        l->phase = SENDING;
+    }
+    return 0;
+}
+
 // The op push checked, of held length `len` and head m, queued: its held slot, its lent buffer,
 // the backend's room, then its held bytes. Apart from push for the proof, so that its goals and
 // push's stay small. The op by pointer: a copy would reload the fd and opcode, which the caller
@@ -1279,14 +1317,14 @@ static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *d
     if (held && held->bytes) return -RATEV_EEXIST;
     struct lent *lent = id ? lent_of(d, id) : NULL;
     if (id && !lent) return -RATEV_ENOENT;
-    if (lent && lent->phase == HELD) return -RATEV_EBUSY;
+    if (lent && lent->phase != LENT) return -RATEV_EBUSY;
     if (lent && (at > lent->size || len > lent->size - at)) return -RATEV_EINVAL;
     int room = backend_room(d, op);
     if (room) return room;
     if (held) {
         // CONNECT holds its sockaddr alone; a datagram op its head, then its payload.
         uint32_t msg = OPCODES[opcode].head;
-        size_t size = kind == IN_PEER ? (size_t)m->head.addr_len : len;
+        size_t size = kind == IN_PEER ? (size_t)m->head.addr_len : kind == IN_PIECES ? PIECES_SIZE(len / sizeof(struct ratev_piece)) : len;
         //@ assert KINDS[kind].plain != 0 ==> msg == 0 && KINDS[kind].room == 0 && kind != IN_PEER;
         unsigned k = class_of(size + msg);
         //@ assert lent != \null ==> lent_ok(d, id % RATEV_MAX_HELD) && msg == 0 && at + size <= lent->size;
@@ -1295,7 +1333,13 @@ static int enqueue(struct shared *d, const struct ratev_op *op, const uint8_t *d
         if (!bytes) return -RATEV_ENOMEM;
         //@ assert lent == \null ==> buf_ok(d, bytes, 1 << (MIN_SHIFT + k)) && size + msg <= 1 << (MIN_SHIFT + k);
         //@ assert buf_ok(d, bytes, size + msg);
-        fill(bytes, kind, msg, m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
+        if (kind == IN_PIECES) {
+            int bad = gather(d, data, (uint32_t)(len / sizeof(struct ratev_piece)), (struct pieces *)bytes);
+            if (bad) unpool(d, bytes, k);
+            if (bad) return bad;
+        } else {
+            fill(bytes, kind, msg, m, lent || KINDS[kind].way != INWARD ? NULL : data, size);
+        }
         hold(d, held, (struct held){.user = user, .bytes = bytes, .len = size, .output = KINDS[kind].way == OUTWARD, .msg = msg,
                                     .lent = lent ? (uint32_t)ID_INDEX(id) + 1 : 0, .class = k, .opcode = opcode});
         //@ assert holds(d, user) && held->phase == IN_OS && \separated(held, held->bytes + (0 .. held_size(*held) - 1));
@@ -1338,6 +1382,7 @@ static int push(struct shared *d, const struct ratev_op *op, const uint8_t *data
     if (len < 0) return (int)len;
     if (kind == IN_PATH && (check_path(data, data_len) || check_flags(op->len))) return -RATEV_EINVAL;
     if (kind == HOW && (!op->len || op->len > (RATEV_SHUT_READ | RATEV_SHUT_WRITE))) return -RATEV_EINVAL;
+    if (kind == IN_PIECES && (!len || len % sizeof(struct ratev_piece) || len / sizeof(struct ratev_piece) > RATEV_MAX_PIECES)) return -RATEV_EINVAL;
     if (kind == EVENTS && (!op->len || (op->len & ~POLL_ASKS))) return -RATEV_EINVAL;
     // CONTRACT.md's order: the users the driver keeps before the address, an op with data's
     // user that keys no slot after it.
@@ -1779,7 +1824,7 @@ static int free_lent(struct shared *d, uint64_t id) {
     // A HELD buffer is free to go only once the OS let go of it: its held slot goes with it.
     //@ assert lent_ok(d, index) && held_linked(d, index);
     struct held *held = lent->phase == HELD ? held_of(d, lent->user) : NULL;
-    if (held && held->phase != FREED) return -RATEV_EBUSY;
+    if (lent->phase == SENDING || (held && held->phase != FREED)) return -RATEV_EBUSY;
     //@ assert held != \null ==> held->lent == index + 1;
     if (held) release(d, held);
     //@ assert \forall integer k; 0 <= k < d->lent_cap && k != index ==> d->lent[k] == \at(d->lent[k], Pre);

@@ -16,10 +16,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define SIZE 64
+#ifndef SIZE
+#define SIZE 64 // or -DSIZE=16384, with a batch that the socket holds
+#endif
 #define MOST 256
 
-enum bytes { NONE, COPIED, LENT };
+enum bytes { NONE, COPIED, LENT, PIECES };
 static const struct mode {
     const char *name;
     uint32_t opcode;
@@ -31,6 +33,7 @@ static const struct mode {
     {"recv_lent", RATEV_RECV, LENT, FEED},
     {"send", RATEV_SEND, COPIED, EMPTY},
     {"send_lent", RATEV_SEND, LENT, EMPTY},
+    {"sendv", RATEV_SENDV, PIECES, EMPTY}, // the same bytes in two pieces, of two buffers
     {"writable", RATEV_POLL, NONE, IDLE}, // a POLL that holds at once
     {"churn", RATEV_CLOSE, NONE, CHURN}, // a connected TCP pair made, then closed by two CLOSEs
 };
@@ -48,7 +51,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; argc >= 4 && i < sizeof MODES / sizeof *MODES; i++) m = strcmp(argv[1], MODES[i].name) ? m : &MODES[i];
     unsigned batch = m ? (unsigned)atoi(argv[2]) : 0;
     if (!batch || batch > MOST || batch % 2) {
-        fprintf(stderr, "usage: driver_ops nop|recv|recv_lent|send|send_lent|writable|churn BATCH(even, up to %d) OPS [poll] [timed]\n", MOST);
+        fprintf(stderr, "usage: driver_ops nop|recv|recv_lent|send|send_lent|sendv|writable|churn BATCH(even, up to %d) OPS [poll] [timed]\n", MOST);
         return 2;
     }
     uint64_t ops = strtoull(argv[3], NULL, 10);
@@ -76,7 +79,14 @@ int main(int argc, char **argv) {
         }
         for (unsigned i = 0; i < batch; i++) {
             struct ratev_op op = {.user = i + 1, .opcode = m->opcode, .fd = m->around == CHURN ? fds[i] : pair[0], .len = m->opcode == RATEV_POLL ? RATEV_POLL_WRITE : SIZE};
-            must((m->bytes == LENT ? ratev_driver_push_buf(d, &op, ids[i], SIZE) : ratev_driver_push(d, &op, in, SIZE)) == 0, "push");
+            int r;
+            if (m->bytes == PIECES) {
+                struct ratev_piece halves[2] = {{ids[i], 0, SIZE / 2}, {ids[(i + 1) % batch], SIZE / 2, SIZE / 2}};
+                r = ratev_driver_push(d, &op, (const uint8_t *)halves, sizeof halves);
+            } else {
+                r = m->bytes == LENT ? ratev_driver_push_buf(d, &op, ids[i], SIZE) : ratev_driver_push(d, &op, in, SIZE);
+            }
+            must(r == 0, "push");
         }
         for (unsigned got = 0; got < batch;) {
             if (!polls) ratev_driver_wait(d, batch - got);
@@ -85,7 +95,7 @@ int main(int argc, char **argv) {
                 uint64_t id;
                 size_t size;
                 must(done[i].result >= 0, "op");
-                if (m->bytes == COPIED) ratev_driver_take(d, done[i].user, in, SIZE);
+                if (m->bytes == COPIED || m->bytes == PIECES) ratev_driver_take(d, done[i].user, in, SIZE);
                 if (m->bytes == LENT) ratev_driver_take_buf(d, done[i].user, &id, &ptr, &size);
             }
             got += (unsigned)n;

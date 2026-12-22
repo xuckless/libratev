@@ -51,6 +51,7 @@ Errors are negative `RATEV_E*` values from `ratev.h`, the same numbers on every 
 | 2.7 | `ratev_driver_push_buf_at` ([§6](#lent-buffers)): push_buf from a byte offset of the lent buffer, so a partial SEND goes on where it stopped and a RECV appends to bytes not parsed yet, with no memmove; push_buf is the case at 0. `RATEV_SHUTDOWN` ([§8](#8-opcodes-and-their-data)): half-close, with `RATEV_SHUT_READ` and `RATEV_SHUT_WRITE`. Nothing a 2.6 binding calls changes. |
 | 2.8 | `RATEV_POLL` ([§8](#poll)): completes once an fd is readable, writable or hung up by its peer, for code that makes its own calls (OpenSSL, libpq, libcurl). `ratev_driver_poll` ([§9](#9-functions)): wait_min and reap in one call. `ratev_driver_info`: the backend, why Linux fell back to epoll, and the time blocked in waits. No signature changes, and no result this file promised: [iocp] READABLE's mask, never to be relied on, is now `RATEV_POLL_*` bits and not AFD's; [kqueue] READABLE on a regular file completes at once, as on Linux, where at end of file it never did. |
 | 3.0 | **Behaviour change:** a CLOSE cuts off the ops of its fd *number*, on every backend ([§10](#10-completion-and-cancel)). Up to 2.8, [uring] cut off every op on the *file*, so also those pushed on a dup of the fd: they now go on until they complete or are cancelled, as they always did on the other backends (but for [iocp], where Windows' `closesocket` itself ends all but the polls). A binding that counted on it cancels them itself. In return a CLOSE with very many ops pending on the ring takes far less time: 0.38 ms where it took 191 with 1,000,000 ([NERFS.md](NERFS.md) #34). push refuses one more kind of user, low 32 bits 2^31 + `RATEV_MAX_HELD` ([§7](#7-users)): no slab key of the form given there is one. No call and no layout changes. |
+| 3.1 | `RATEV_SENDV` ([§6](#sent-together)): one send of bytes that lie in up to 16 lent buffers, such as a head and its body; a buffer may be in any number of them at once. |
 | 1.1 | `take` copies only the bytes that arrived ([§6](#6-memory-and-buffers)), so its count is now at most the op's result. A 1.0 binding that used only the first `result` bytes runs unchanged. A driver's owner is a unique thread id, not an address that a later thread may reuse ([§5](#5-threads)). Errors are the `RATEV_E*` constants, Linux's numbers on every OS ([Errors](#errors)); on Linux nothing changes. |
 
 ## 3. Types
@@ -117,7 +118,7 @@ A driver handle is an `int64_t`. An address crosses the ABI as bytes with their 
 
 The driver owns all memory the OS reads or writes for an op ("held data"). The caller's buffers are touched only during `push` (input copied in) and `take` (output copied out).
 
-- An op "with data" is an input op (WRITE, CONNECT, SEND, SENDTO, SENDMSG, TIMEOUT) or an output op (READ, RECV, RECVFROM, RECV_DGRAM, RECVMSG). Its held data is kept by the low 32 bits of its user ([§7](#7-users)) from push until `take`, which may free it only after the op's own completion was reaped. Until then `take` gives -EBUSY.
+- An op "with data" is an input op (WRITE, CONNECT, SEND, SENDV, SENDTO, SENDMSG, TIMEOUT) or an output op (READ, RECV, RECVFROM, RECV_DGRAM, RECVMSG). Its held data is kept by the low 32 bits of its user ([§7](#7-users)) from push until `take`, which may free it only after the op's own completion was reaped. Until then `take` gives -EBUSY.
 - Input: `push` copies `data_len` bytes from `data`. The caller may reuse its buffer as soon as push returns; changes after push never reach the OS (driver_test: "bytes as pushed").
 - Output: `push` allocates `op->len` bytes. `take` copies only the bytes that arrived, `min(out_len, arrived)`, and never a byte the op's own OS call didn't write. Held buffers are reused (below) and may hold an earlier op's bytes, possibly another connection's, so a backend must never copy past `arrived`. Per opcode:
 
@@ -187,6 +188,29 @@ A lent buffer is held data like any op's while it is InFlight or Reaped: the hel
 - A SEND that sent `n` of `len` bytes goes on as `push_buf_at(d, op, id, at + n, len - n)`. A parser that has `k` bytes and needs more receives them with `push_buf_at(d, op, id, k, size - k)`.
 
 driver_test's `lent_buffers` has a row per rule; `send_zc` sends from an offset, also when the OS can't pin the pages and the driver sends the same bytes again; the `IOCP only` section closes over an op at one. `driver_fuzz` checks that no op changes a byte outside its range.
+
+### Sent together
+
+`RATEV_SENDV` (3.1) sends bytes that lie in several lent buffers by one call of the OS, with no copy into one: a response's head from one buffer and its body from another. It is pushed with plain `push`, whose data is an array of `struct ratev_piece` (`{id, at, len}`, 24 bytes each): bytes `at .. at + len` of lent buffer `id`. push copies the array, not the bytes.
+
+While a SENDV has a buffer, from push until its `take`, the buffer is **Sending**: the OS reads it, and so may the caller, but nobody writes it. A Sending buffer may go into further SENDVs, and into one more than once, so one buffer that holds a cached body serves any number of connections at a time. It is Lent again once the last SENDV that has it is taken.
+
+| From | Call | To | Result |
+|---|---|---|---|
+| Lent, Sending | `push` of a SENDV that names it | Sending | 0, as push |
+| Sending | `push_buf`, `push_buf_at`, `ratev_buf_free` | Sending | -EBUSY, also once the SENDV was reaped: take it first |
+| Sending | `take` or `take_msg` of a SENDV that has it, reaped | Lent, or Sending if another SENDV has it | 0: there are no bytes to copy out. The caller knows the ids; they and the pointers stay as they were |
+| Sending | `take_buf` of the SENDV | Sending | -EINVAL: there is no one buffer to give |
+| Sending | `ratev_buf_return` on another thread | Sending | 0, and the owner drops it, as a free would give -EBUSY |
+| Sending | `ratev_driver_close` | gone | left allocated, as a Lent one is ([Lent buffers](#lent-buffers)): take and free first, or `ratev_driver_drain`, which takes them |
+| InFlight, Reaped | `push` of a SENDV that names it | unchanged | -EBUSY |
+
+push refuses the whole SENDV, and changes nothing, if one piece is wrong: -EINVAL for none, more than 16, half a piece, a piece past its buffer's size or more than `RATEV_MAX_DATA` bytes in all; -ENOENT for an id that names no lent buffer; -EBUSY as above. A piece of no bytes is allowed.
+
+- **A partial send.** As SEND, it may send less than all. The caller goes on from the count: leave out the pieces that went, and move `at` in the one it stopped in.
+- **When it pays.** A piece costs a little to describe, a copy costs by the byte. On io_uring over a Unix stream (`bench/driver_ops.c`, one buffer copied in against two pieces): 310 ns and 373 at 64 bytes, 648 and 685 at 4 KB, 1,274 and 1,125 at 16 KB (medians of 5). So copy a short head and a short body into one buffer, and send a body of 16 KB or more as its own piece. Where both can be written into one lent buffer to begin with, one `push_buf` of it costs least: 312, 612 and 1,067.
+
+driver_test's `gathered` has a row per rule, `gathered_whole` goes on after partial sends, `make scope` tries every sequence of its calls in a small scope, `make sim` every order of the kernel's, and `driver_fuzz` pushes them at random.
 
 ### A quiet connection without a buffer
 
@@ -263,12 +287,13 @@ A backend that needs no tag must still refuse the same users, so that a binding 
 | `FTRUNCATE` (20, 2.5) | fd, offset (the length) | none | 0; -EINVAL for a length past `INT64_MAX` | `IORING_OP_FTRUNCATE` (6.9) | `ftruncate` at the next wait | -EOPNOTSUPP |
 | `SHUTDOWN` (21, 2.7) | fd, len (`RATEV_SHUT_READ` 1, `RATEV_SHUT_WRITE` 2, or both) | none | 0; -ENOTCONN on an unconnected socket, -ENOTSOCK on no socket | `IORING_OP_SHUTDOWN` (5.11), which a kernel worker runs | `shutdown` at the next wait; it never blocks | `shutdown` at the next wait |
 | `POLL` (22, 2.8) | fd, len (`RATEV_POLL_READ` 0x1, `WRITE` 0x4, `PEER_HUP` 0x2000, one or more) | none | > 0: the `RATEV_POLL_*` events that hold; see [below](#poll) | `IORING_OP_POLL_ADD` with the mask, one-shot | `EVFILT_READ`, `EVFILT_WRITE`, `EV_ONESHOT` | `IOCTL_AFD_POLL` on a socket; a zero-byte read on another handle, for READ alone |
+| `SENDV` (23, 3.1) | fd | input: 1 to `RATEV_MAX_PIECES` (16) `struct ratev_piece` (`data_len` a multiple of 24), whose bytes in lent buffers are sent in order ([§6](#sent-together)) | bytes sent, as SEND: maybe fewer than all; on a datagram socket one datagram | `IORING_OP_SENDMSG`, `MSG_NOSIGNAL` | `sendmsg` with an `iovec` a piece | `WSASend` with a `WSABUF` a piece |
 | `RECV_DGRAM` (14) | fd, len | output, `len` bytes; the flags, for `take_msg` | bytes received, at most `len`, of one datagram; a longer one's rest is lost and its `ratev_msg` says `RATEV_MSG_TRUNC`, with no sender. `take_buf_msg` of a lent one gives its bytes and the flag. On a stream socket: the backend's (Linux drops the bytes it counts), so don't | `IORING_OP_RECV`, `MSG_TRUNC`: the result is the datagram's whole length, which reap cuts to `len` and flags | `recvmsg(MSG_DONTWAIT)` with no name, its `msg_flags` read at once | `WSARecv`, overlapped; truncation as RECVFROM's |
 
 Notes:
 
 - **Every op's syscall is the backend's to run.** A blocking fd given to READ, RECV, WRITE, SEND or CONNECT must never block the owner thread. [uring]: the kernel handles it. [kqueue]: the call is non-blocking (`MSG_DONTWAIT` for sockets; pipes and files have no per-call flag, see [kqueue](#kqueue)), and waits for readiness when it would block.
-- **Signals.** The driver raises no SIGPIPE and leaves the program's handling of it alone, with one exception. SEND, SEND_ZC, SENDTO and SENDMSG never raise it. Nor does a WRITE: [epoll], [kqueue] on FreeBSD block it for the call on the calling thread and take the one the call raised; [kqueue] on macOS sets the file's `F_SETNOSIGPIPE`, for every holder; [uring] passes `RWF_NOSIGNAL`. **The exception:** io_uring before Linux 6.18 has no `RWF_NOSIGNAL`, and there a WRITE to a pipe or socket nobody reads raises SIGPIPE, which ends a program that doesn't ignore it, as `write(2)` would. A program that must run there ignores SIGPIPE itself, or sends to sockets with SEND. driver_test's `broken_pipe`.
+- **Signals.** The driver raises no SIGPIPE and leaves the program's handling of it alone, with one exception. SEND, SENDV, SEND_ZC, SENDTO and SENDMSG never raise it. Nor does a WRITE: [epoll], [kqueue] on FreeBSD block it for the call on the calling thread and take the one the call raised; [kqueue] on macOS sets the file's `F_SETNOSIGPIPE`, for every holder; [uring] passes `RWF_NOSIGNAL`. **The exception:** io_uring before Linux 6.18 has no `RWF_NOSIGNAL`, and there a WRITE to a pipe or socket nobody reads raises SIGPIPE, which ends a program that doesn't ignore it, as `write(2)` would. A program that must run there ignores SIGPIPE itself, or sends to sockets with SEND. driver_test's `broken_pipe`.
 <a id="poll"></a>
 
 - **POLL** (2.8) completes once, as soon as one of the events in `op->len` holds, or the fd fails or hangs up. It is for code that makes its own non-blocking calls: a library that says "I want to read" or "I want to write" (OpenSSL, libpq, libcurl) runs on any runtime with it ([examples/readiness.c](../examples/readiness.c)). READABLE is POLL with `RATEV_POLL_READ`, by the same path.
@@ -284,7 +309,7 @@ Notes:
 
   | Op | An interruption means | What the driver does |
   |---|---|---|
-  | READ, WRITE, RECV, SEND, SENDTO, RECVFROM, SENDMSG, RECVMSG, RECV_DGRAM, SEND_ZC, ACCEPT | nothing moved: once a byte did, the OS gives the count instead, which is the op's result, a short one | runs it again, from the same bytes and offset. A WRITE cut short is never run again: the caller goes on from the count |
+  | READ, WRITE, RECV, SEND, SENDV, SENDTO, RECVFROM, SENDMSG, RECVMSG, RECV_DGRAM, SEND_ZC, ACCEPT | nothing moved: once a byte did, the OS gives the count instead, which is the op's result, a short one | runs it again, from the same bytes and offset. A WRITE cut short is never run again: the caller goes on from the count |
   | CONNECT | an IP connect goes on by itself, and one more non-blocking `connect` would give -EALREADY; a Unix one did nothing | [uring] a blocking `connect` in a worker, which waits for the one in progress, or starts anew; the readiness backends' `connect` never blocks, so nothing interrupts it |
   | OPENAT, STATX; [epoll], [kqueue] FSYNC, FTRUNCATE too | nothing done that doing it again would not do | runs it again |
   | [uring] FSYNC, FTRUNCATE | the same, but the op holds no data, so the driver has no record of it | gives -EINTR: push it again. Also if a CANCEL interrupted it. Only some file systems do that (FUSE, CIFS, 9P) |
@@ -367,6 +392,7 @@ Queues the op; it reaches the OS at the next `wait`. Returns 0 (the op will comp
 | -EINVAL | data above `RATEV_MAX_DATA` (`data_len` for input, `len` for output); TIMEOUT's `data_len` not 16; input with `data_len` > 0 and `data` NULL |
 | -EINVAL | CONNECT's data not exactly 120 bytes; SENDTO's under 120, SENDMSG's under 256; SENDTO's or RECVFROM's payload above `RATEV_MAX_DATAGRAM`, SENDMSG's or RECVMSG's above `RATEV_MAX_DATAGRAM_MSG` |
 | -EINVAL | OPENAT's path or flags ([Files](#files)); SHUTDOWN's halves (`len` not 1, 2 or 3); POLL's events (`len` 0, or a bit that is not `RATEV_POLL_READ`, `WRITE` or `PEER_HUP`) |
+| -EINVAL | SENDV's data: no piece, half a piece or more than 16 |
 | -EINVAL | a reserved user ([§7](#7-users)): `UINT64_MAX` or tagged for any op |
 | -EAFNOSUPPORT, -EINVAL | CONNECT's, SENDTO's or SENDMSG's address: a family that is no `RATEV_AF_*`, or NONE (SENDMSG: NONE is the connected peer); a Unix path longer than the OS takes |
 | -EOPNOTSUPP, -EINVAL | SENDMSG's metadata: what the OS can't send, or out of range ([Datagram metadata](#datagram-metadata)) |
@@ -375,6 +401,7 @@ Queues the op; it reaches the OS at the next `wait`. Returns 0 (the op will comp
 | -EEXIST | an op with data already holds this user's slot ([§7](#7-users)) |
 | -EBUSY | the queue is full: call `wait` (which submits), then push again |
 | -ENOMEM | out of memory for the op's buffer |
+| -ENOENT, -EBUSY, -EINVAL | a SENDV's piece ([Sent together](#sent-together)) |
 
 A refused push changes nothing. The queue holds at least `entries` ops, counting a CLOSE as two; push gives -EBUSY only once that many are queued and not yet submitted. [uring]: the submission queue's size, `entries` rounded up to a power of two (four at least); a CLOSE needs two places, for a cancel and itself, and gives -EBUSY if it finds one; its other cancels go in as push submits the queue ([§10](#10-completion-and-cancel)). [kqueue]: exactly `entries`.
 

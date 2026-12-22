@@ -74,6 +74,7 @@ static struct world {
     int64_t driver;
     struct op ops[SLOTS];
     struct { uint64_t id; uint8_t *ptr; size_t size; int8_t op; uint8_t live; } bufs[BUFS];
+    struct { uint64_t id; uint8_t *ptr; } gathered[2]; // what SENDVs send, all of them at once: byte i of op k at [i].ptr[k]
     int8_t closing_fd;         // the fd ratev_close is closing now
     uint8_t draining, over, reaping, varies;
     uint8_t named;             // another thread's close has named its fd, and closes it yet
@@ -186,6 +187,14 @@ static void sends(struct req *r, int32_t *res) {
     uint32_t len = r->sqe.len;
     if (r->sqe.opcode == IORING_OP_SENDMSG) {
         const struct msghdr *m = (const struct msghdr *)bytes;
+        if (W.ops[r->op].opcode == RATEV_SENDV) {
+            CHECK(block_of(m->msg_iov) == r->block && m->msg_iovlen == 2 && !m->msg_name && !m->msg_control, "%s's iovecs", op_name(r));
+            for (int i = 0; i < 2; i++) {
+                CHECK(m->msg_iov[i].iov_base == W.gathered[i].ptr + r->op && m->msg_iov[i].iov_len == 1, "%s's piece %d is of other bytes", op_name(r), i);
+                CHECK(W.gathered[i].ptr[r->op] == SENT(r->op, i), "%s sends other bytes than those pushed", op_name(r));
+            }
+            return;
+        }
         CHECK(block_of(m->msg_iov) == r->block && block_of(m->msg_iov->iov_base) == r->block && m->msg_iovlen == 1, "%s's iovec is outside its memory", op_name(r));
         CHECK(!m->msg_name || (block_of(m->msg_name) == r->block && m->msg_namelen <= 128), "%s's address is outside its memory", op_name(r));
         bytes = m->msg_iov->iov_base;

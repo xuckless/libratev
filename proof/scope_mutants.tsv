@@ -12,12 +12,12 @@ lend_serial	    d->lent_serial = d->lent_serial % LENT_SERIALS + 1;\n
 lend_next	    d->lent_free = next != LENT_NONE && d->lent[next].phase == UNLENT ? next : LENT_NONE;	    d->lent_free = LENT_NONE;
 unlend_lost	    d->lent_free = index;\n	
 free_held_slot	    if (held) release(d, held);\n	
-free_busy	    if (held && held->phase != FREED) return -RATEV_EBUSY;\n	
+free_busy	if (lent->phase == SENDING || (held && held->phase != FREED)) return -RATEV_EBUSY;\n	
 free_stale	&& l->serial == ID_SERIAL(id) ?	?
 free_slot	|| ID_SLOT(id) != d->slot) return	) return
 take_notifying	if (held->phase != FREED) return -RATEV_EBUSY;\n    //@ assert held_ok(d, (uint32_t)user) && \separated	if (held->phase == IN_OS) return -RATEV_EBUSY;\n    //@ assert held_ok(d, (uint32_t)user) && \separated
 push_over	    if (held && held->bytes) return -RATEV_EEXIST;\n	
-push_held_buf	    if (lent && lent->phase == HELD) return -RATEV_EBUSY;\n	
+push_held_buf	    if (lent && lent->phase != LENT) return -RATEV_EBUSY;\n	
 push_long	    if (lent && (at > lent->size || len > lent->size - at)) return -RATEV_EINVAL;\n	
 push_at_long	|| len > lent->size - at)	|| len > lent->size)
 hold_no_lent	        d->lent[h.lent - 1].phase = HELD;\n	
@@ -41,3 +41,11 @@ fork_serial	that the parent has lent.\n        lent_serials[slot] = d->lent_seri
 poll_error_first	    // Also after an error: what	    if (waited < 0) return waited;\n    // Also after an error: what
 poll_error_hides	return got || waited >= 0 ? got : waited;	return waited >= 0 ? got : waited;
 poll_reaps_twice	    int got = backend_reap(d, out, cap);	    backend_reap(d, out, cap);\n    int got = backend_reap(d, out, cap);
+pieces_free_sending	lent->phase == SENDING || (held	(held
+pieces_push_sending	if (lent && lent->phase != LENT) return	if (lent && lent->phase == HELD) return
+pieces_take_held	        if (l->phase == HELD) return -RATEV_EBUSY;\n	
+pieces_kept	    if (held->opcode == RATEV_SENDV) give_back(d, (const struct pieces *)bytes);\n	
+pieces_back_early	if (!--l->sends) l->phase = LENT;	--l->sends; l->phase = LENT;
+pieces_uncounted	l->sends = l->phase == SENDING ? l->sends + 1 : 1;	l->sends = 1;
+pieces_long	piece.at > l->size || piece.len > l->size - piece.at ||	piece.at > l->size ||
+pieces_misplaced	(void *)(l->bytes + piece.at)	(void *)l->bytes

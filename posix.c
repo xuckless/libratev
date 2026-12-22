@@ -59,6 +59,10 @@ void close_rights(const struct mhead *m) {
     for (int n = rights(m->control, m->control_len, fds); n > 0; n--) close(fds[n - 1]);
 }
 
+_Static_assert(sizeof(struct slice) == sizeof(struct iovec) && offsetof(struct slice, bytes) == offsetof(struct iovec, iov_base) &&
+                   offsetof(struct slice, len) == offsetof(struct iovec, iov_len) && sizeof(struct msghdr) <= sizeof ((struct pieces *)0)->os,
+               "a slice is an iovec, and a SENDV's msghdr fits");
+
 // CLOCK_MONOTONIC, which io_uring's and kqueue's timers count on too.
 uint64_t ratev_clock_ns(void) {
     struct timespec now;
