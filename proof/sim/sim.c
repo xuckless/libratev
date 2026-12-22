@@ -293,6 +293,9 @@ static void restore(struct saved *s) {
     table[0] = s->slot;
     lent_serials[0] = s->serial;
     driver_fds[0] = s->fds;
+    // A step that was cut short may have left them.
+    forget_closes();
+    stopped = 0;
     for (int fd = 0; fd < FDS; fd++) *closes_of(fd) = s->closes[fd];
     each_range(s->bytes, 1);
 }
@@ -788,11 +791,14 @@ static void act_take(int k, int b) {
     retire(k);
 }
 
+// begin_close's, for a ratev_close of another thread that has yet to count and close (W.named).
+static uint32_t *named;
 static void act_close_fd(int fd, int b) {
     (void)b;
     NOTE("ratev_close(%d)\n", fd);
     W.closing_fd = (int8_t)fd;
-    CHECK(ratev_close(fd) == 0, "ratev_close fails");
+    CHECK((W.named ? (++*closes_of(fd), sim_close(fd)) : ratev_close(fd)) == 0, "ratev_close fails");
+    if (W.named) end_close(named), W.named = 0;
     W.closing_fd = NONE;
     for (int i = 0; i < SLOTS; i++) W.ops[i].cut |= W.ops[i].phase != FREE && W.ops[i].fd == fd;
 }
@@ -813,8 +819,14 @@ static int closable(int fd) {
     return sc->may & CLOSES_FDS && f != NONE && !W.files[f].passed && !W.files[f].closing && !queued_on(f);
 }
 
-static void sim_replace(void) {
+static void sim_name(void) {
     if (!closable(FIRST_FD) || !choose(2)) return;
+    NOTE("  another thread: is about to close fd %d\n", FIRST_FD);
+    named = begin_close(FIRST_FD);
+    W.named = 1;
+}
+static void sim_replace(void) {
+    if (W.named ? W.locked && !choose(2) : stopped || !closable(FIRST_FD) || !choose(2)) return;
     NOTE("  another thread: ");
     act_close_fd(FIRST_FD, 0);
     act_reuse(0, 0);

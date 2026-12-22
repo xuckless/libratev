@@ -602,9 +602,9 @@ static __attribute__((cold, noinline)) struct io_uring_sqe *cut_off(struct ratev
         id = link_of(d, id)->next;
     }
     // The cancel can't reach an op that reap will send again: resend sees this.
-    lock_table();
+    uint32_t *closer = begin_close(fd);
     __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);
-    unlock_table();
+    end_close(closer);
     return next_sqe(d);
 }
 
@@ -700,7 +700,7 @@ int backend_wait(struct shared *shared, uint32_t min_complete, uint32_t min_usec
 // Submits the op with data `held` of `user` again, from the same bytes, a SEND_ZC as a plain SEND: 0
 // if it went, else the op's result. -ECANCELED if its fd was closed, or it was cancelled, while no op
 // of it was in the kernel for that to find: the number may name another file by now. -ENOMEM if the
-// kernel didn't take it. Submitted under `table_lock`, so no close comes between the check and the
+// kernel didn't take it. Submitted with closes stopped, so none comes between the check and the
 // kernel's hold on the file. Or, for one that found no room (`full`), what it waits by: enum how.
 static __attribute__((cold, noinline)) int32_t resend(struct ratev_driver *d, uint64_t user, struct held *held, int full) {
     if (held->op == NO_FD) return -RATEV_ECANCELED;
@@ -712,8 +712,9 @@ static __attribute__((cold, noinline)) int32_t resend(struct ratev_driver *d, ui
     struct __kernel_timespec at;
     int32_t result = -RATEV_ECANCELED;
     lock_table();
+    stop_closes();
     // An OPENAT has no fd for a close to take.
-    if (opcode == RATEV_OPENAT || __atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes) {
+    if (opcode == RATEV_OPENAT || (!is_closing((int)held->op) && __atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes)) {
         again->how = full ? how_on((int)held->op, held) : again->how == WAITS ? WAITS : TRIES;
         switch (again->how) {
         case WAITS:
@@ -741,6 +742,7 @@ static __attribute__((cold, noinline)) int32_t resend(struct ratev_driver *d, ui
         else if (held->opcode == RATEV_SEND_ZC) held->flags |= RATEV_MSG_COPIED;
         if (!result) d->waiting += again->how >= POLLS, d->pausing += again->how == PAUSES;
     }
+    let_closes();
     unlock_table();
     return result;
 }

@@ -54,6 +54,7 @@ or harness is dropped meanwhile.
 |---|---|---|
 | The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
 | `make scope` (f1ca553) | `common.c`: `held_slot`, `lent_room`, whose contracts are trusted | Their tables' first size got a name, `FIRST_CAP`; no code changed. |
+| Closes side by side | `common.c`: `any_driver_fd`, `mark_driver_fds`, `keep_driver_fd` (atomic accesses), `check_opcode` (no lock), `ratev_driver_open`, `ratev_driver_close`; new there: `open_clear` | The contracts are unchanged; `check_opcode`'s and close's still allow the lock to be assigned. `make genmc`'s new harness, `closes`, and its mutants ran; the others did not. |
 | 3.0 | `common.c`: `check_user` (one more reserved user, in its contract too) | Nothing but the tests and `make sim`. `uring.c`: `backend_room`, `backend_queue`, `backend_reap`; new there: `cut_off`, `bucket_of`, `name_poll`, `link_of`, `ops_of`, `list`, `unlist`. |
 | Interrupted and paused ops | `uring.c`: `backend_queue`, `backend_wait`, `backend_reap`, `resend`; new there: `how_first`, `how_on`, `prepare`; `flags_to` is gone | No contract changed; `common.c` is untouched. `posix.c`'s `pause_until`, `epoll.c` and `kqueue.c` have none. GenMC not run. |
 | 2.8 | `common.c`: `push` (POLL's events); new there: `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | `make prove` (3,466 of 3,466 goals), `make prove-vacuity` (0 of 63 probes proved) and `make eva` passed. `make mutants` was stopped after 50 of its 169 rows, all as expected; none of 2.8's 18 rows has run. |
@@ -901,8 +902,8 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
 
 | Scenario | Calls | Pushes | Notifies | Faults | Reuse | CQ | States | Steps | Depth |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `zc` | SEND_ZC, CANCEL, `ratev_close`, close | 3 | 0 | 1 | 1 | 4 | 1,799,064 | 47,241,635 | 25 |
-| `zc_refused` | the same | 2 | 0 | 3 | 1 | 4 | 285,564 | 6,892,811 | 22 |
+| `zc` | SEND_ZC, CANCEL, `ratev_close`, close | 3 | 0 | 1 | 1 | 4 | 1,799,064 | 47,278,661 | 25 |
+| `zc_refused` | the same | 2 | 0 | 3 | 1 | 4 | 285,564 | 6,898,656 | 22 |
 | `zc_close` | SEND_ZC, CLOSE, close | 3 | 0 | 1 | 1 | 4 | 4,873,746 | 130,775,783 | 25 |
 | `zc_close_refused` | SEND_ZC, CLOSE | 2 | 0 | 3 | 1 | 4 | 128,834 | 2,255,206 | 21 |
 | `zc_drain` | SEND_ZC, RECV, drain | 2 | 0 | 1 | 0 | 4 | 2,227 | 2,847,885 | 16 |
@@ -919,10 +920,10 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
 | `dups` | RECV, POLL, READABLE, CLOSE, CANCEL; one file with two numbers | 3 | 0 | 0 | 1 | 4 | 1,013,199 | 18,322,611 | 20 |
 | `close_full` | RECV, CLOSE on a full queue that the kernel may refuse | 4 | 0 | 1 | 0 | 4 | 3,770,727 | 81,669,430 | 23 |
 | `datagrams` | SENDTO, RECVFROM, RECV_DGRAM, SENDMSG, RECVMSG, CANCEL; short counts | 2 | 0 | 1 | 0 | 4 | 28,501 | 316,979 | 18 |
-| `unix` | CONNECT, SEND, SENDTO, SENDMSG to Unix datagram sockets that may be full, RECVFROM, CANCEL, `ratev_close` | 2 | 0 | 1 | 1 | 4 | 196,165 | 8,571,345 | 60 |
-| `unix_reused` | SEND, CANCEL, `ratev_close`; a stream's number names a datagram socket next | 2 | 0 | 0 | 1 | 4 | 14,967 | 804,137 | 56 |
+| `unix` | CONNECT, SEND, SENDTO, SENDMSG to Unix datagram sockets that may be full, RECVFROM, CANCEL, `ratev_close` | 2 | 0 | 1 | 1 | 4 | 196,165 | 8,592,426 | 60 |
+| `unix_reused` | SEND, CANCEL, `ratev_close`; a stream's number names a datagram socket next | 2 | 0 | 0 | 1 | 4 | 15,795 | 873,143 | 54 |
 | `unix_drain` | `unix`'s ops, CANCEL, drain | 2 | 0 | 0 | 0 | 4 | 3,267 | 2,671,945 | 31 |
-| `interrupted` | WRITE, CONNECT, CLOSE, CANCEL, `ratev_close`, with two signals | 2 | 0 | 2 | 1 | 4 | 89,768 | 1,514,958 | 18 |
+| `interrupted` | WRITE, CONNECT, CLOSE, CANCEL, `ratev_close`, with two signals | 2 | 0 | 2 | 1 | 4 | 89,768 | 1,517,795 | 18 |
 | `interrupted_drain` | WRITE, CONNECT, drain, with two signals | 1 | 0 | 2 | 0 | 4 | 96 | 60,092 | 10 |
 | `recvmsg` | RECVMSG with fds sent along | 2 | 0 | 1 | 1 | 4 | 27,102 | 323,028 | 15 |
 | `files` | OPENAT, FSYNC, STATX, FTRUNCATE, ACCEPT, CLOSE, CANCEL | 2 | 0 | 1 | 0 | 4 | 11,967 | 127,938 | 13 |
@@ -947,7 +948,7 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
 
 ### Mutants
 
-Each of the 98 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
+Each of the 100 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
 undo the fixes made to `uring.c` in 28cf55a, 421b9ce, f186468, 012f10f and 65f1623, all found by hand or by the fuzzer before the simulator existed: a SEND_ZC sent again
 to a reused number ("SEND #0, pushed on file 0, reaches file 1", 5 steps), escaping its CANCEL (4 steps) or a drain ("drain waits for good", 2 steps),
 a lone notify lost over a poll and a reap (3 steps). Three undo the fixes above, and the rest are seeded.
@@ -992,6 +993,7 @@ The harnesses are in `proof/genmc/`. Four of them `#include` the real `common.c`
 |---|---|---|---|---|
 | `returns.c` (2.4 lease return stack) | real `common.c`: `ratev_buf_return`, `take_returns`, `owned`, close | owner: two lent buffers, one owner call (drains the stack), close. Two threads give back three ids: buffer 0, buffer 1, then buffer 0 again (a double give-back racing the first) | each give-back gives 0 or -EBADF; a buffer is freed exactly when one of its give-backs gave 0, and never twice; one whose give-backs all gave -EBADF stays allocated (a LENT buffer at close); every stack node is freed (no lost id); `ratev_test_dropped_returns` counts exactly the extra give-backs; no races. Node addresses are reused straight away, so an ABA on the head is possible in the model | 20,100, 43 s |
 | `notify.c` (notify from another thread) | real `common.c`: `ratev_driver_notify`, open, close, `owned` | owner: open, look for the wake, close, open again (same slot, next generation). Notifier: write a message, notify the first handle twice | an owner that sees the wake sees the message written before the notify; notify never touches a closed driver (no use after free); a notify on the closed handle gives -EBADF and never wakes the driver that took its slot | 10 |
+| `closes.c` (closes side by side) | real `closes.h` + `common.c`: `ratev_close`, `begin_close`, `stop_closes`, `await_closes`, open, close; the file table is a model | a thread closes one fd twice, the second time by mistake. Owner: open a driver, which may get the number, and close it | no close ever hits the fd of a driver that open gave, until its own close; six mutants, two of them a seq_cst made weaker, caught. That a resend keeps clear of a close by the same means is `make sim`'s (`zc`) | 477 |
 | `ring.c` (io_uring ring indices) | real `uring.c` + `common.c`: `free_sqes`, `next_sqe`, `submit`, `reap`, open, wait, close | owner: three NOPs with waits and reaps over two SQEs and one CQE, so both rings wrap while ops are in flight. A kernel thread consumes SQEs (acquire `sq_tail`, release `sq_head`) and posts CQEs (acquire `cq_head`, release `cq_tail`) | no race on any SQE or CQE byte: the driver never fills an SQE the kernel may still read, and never reads a CQE before its tail store; the kernel gets each op once, as pushed; the owner reaps each completion once, with the kernel's result | 606 (+490 blocked) |
 | `wake.c` (2.6, notify by MSG_RING) | real `uring.c` + `common.c`: `backend_notify`'s wake states, `reap`'s MSG_RING row, `wait`'s owed wake, open, close | notifier: notify three times or, as a race goes, once (each posts its CQE from its own thread, as `IORING_REGISTER_SEND_MSG_RING` does, by the CQ's protocol). Owner: a wait that may block and a reap meanwhile; once the notifier is done, a wait with `min_complete` 0, a reap, a wait bounded by 0 ns, then the wait that may block. Until the fix of the wake lost to a poll it always sent three, whose skips hid the loss of one alone | no wake is lost: if a notify began after the owner's first wait returned, the last one either finds a CQE or doesn't block (a notify whose CQE a reap took since that wait, or one skipped while a CQE was posted, is owed); notifies coalesce: at most two wake CQEs unreaped (two CQEs, which a third post would overrun) | 44 (+12 blocked) |
 | `routing.c` (IOCP router epoch) | **a model** of `iocp.c` (Windows only) | router: two completions of driver d, one batch each, either repost possibly failing onto d's `pending`. Owner: close d (NULL store, wait out an odd `routing`, drain the port and `pending`, free), then open e on the same entry | nothing touches d after it is freed; each record is freed exactly once, by close (posted or pending) or by the router (an orphan); e never gets d's records | 29 |

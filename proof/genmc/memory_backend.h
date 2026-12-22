@@ -13,15 +13,23 @@ struct ratev_driver {
 
 const int ZC_COPIES = 0;
 
+// The driver's fd, and its end: closes.c has a table of files.
+#ifndef FD_OPEN
+#define FD_OPEN() 10
+#define FD_CLOSE(fd) ((void)(fd))
+#endif
+
 struct shared *backend_open(uint32_t entries, int *err) {
     (void)entries;
     (void)err;
     struct ratev_driver *d = malloc(sizeof *d);
-    *d = (struct ratev_driver){.shared.fds = {10, 10}};
+    int fd = FD_OPEN();
+    *d = (struct ratev_driver){.shared.fds = {fd, fd}};
     return &d->shared;
 }
 
 void backend_close(struct shared *d) {
+    FD_CLOSE(d->fds[0]);
     free(d);
 }
 

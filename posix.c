@@ -52,21 +52,7 @@ int error_of(int e) {
 }
 #endif
 
-uint32_t fd_closes[CLOSE_COUNTS];
-
-int ratev_close(int32_t fd) {
-    lock_table();
-    int theirs = any_driver_fd(fd);
-    // A file's last close may block (a socket's SO_LINGER, a terminal's output), and every notify
-    // waits for the lock: a dup makes the one under it not the last. Out of fds it is all the same.
-    int last = theirs ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);
-    // Under the lock, so no driver opens or closes the number between check and close.
-    int result = theirs ? -RATEV_EBADF : close(fd) < 0 ? error_of(errno) : 0;
-    unlock_table();
-    if (last >= 0 && close(last) < 0 && !result) result = error_of(errno);
-    return result;
-}
+#include "closes.h"
 
 void close_rights(const struct mhead *m) {
     int fds[RIGHTS];

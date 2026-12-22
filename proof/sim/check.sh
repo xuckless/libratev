@@ -19,7 +19,7 @@ rm -rf "$out/mutants"; mkdir -p "$out/mutants"
 export build out
 grep -v '^#' proof/sim/mutants.tsv | cut -f1 | xargs -P "$par" -I{} sh -c '
     m=$out/mutants/{}; mkdir "$m"
-    cp uring.c common.c posix.c common.h ratev.h "$m"
+    cp uring.c common.c posix.c closes.h common.h ratev.h "$m"
     row=$(grep "^{}	" proof/sim/mutants.tsv)
     ROW=$row perl -0777 -e "
         (undef, undef, @p) = split /\t/, \$ENV{ROW}, -1;
@@ -30,7 +30,7 @@ grep -v '^#' proof/sim/mutants.tsv | cut -f1 | xargs -P "$par" -I{} sh -c '
             die qq({}: a pattern is in ) . @in . qq( places\n) if @in != 1;
             \$t{\$in[0]} =~ s/\Q\$o\E/\$n/;
         }
-        for \$f (@ARGV) { open F, q(>), \$f or die; print F \$t{\$f} }" "$m/uring.c" "$m/common.c" "$m/posix.c" || exit 1
+        for \$f (@ARGV) { open F, q(>), \$f or die; print F \$t{\$f} }" "$m/uring.c" "$m/common.c" "$m/closes.h" || exit 1
     $build -w -I"$m" -Iproof/sim proof/sim/sim.c socket.c -o "$m/sim" || exit 1
     s=$(printf "%s" "$row" | cut -f2)
     "$m/sim" "$s" "$SIM_STATES" > "$m/log" 2>&1 && r=0 || r=$?

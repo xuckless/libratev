@@ -526,8 +526,8 @@ Owner only (2.1). Makes the following `close` leak nothing, for a process that o
 A driver opens fds for itself ([uring]: the ring and a notify eventfd). Ops on them would break `wait` or `notify`, or let `notify` write into whatever socket reuses a closed number (c2ba72e, 5216a84). So:
 
 - A process-wide bitmap marks every live driver's fds, one bit per fd number below 2^20 (the Linux default `nr_open`). `open` and `close` set and clear the bits together with making and closing the fds, under the table lock.
-- `push` gives -EBADF for any op on the pushing driver's own fds (checked without the lock), and for a CLOSE on any live driver's fds (checked under the lock).
-- `ratev_close` gives -EBADF for any live driver's fds, checked and closed under the lock, so no driver opens or closes that number in between. The file's last reference, whose close may block, goes after the lock, through a dup.
+- `push` gives -EBADF for any op on the pushing driver's own fds (checked without the lock), and for a CLOSE on any live driver's fds (without it too).
+- `ratev_close` gives -EBADF for any live driver's fds, and no driver opens on that number or closes it between the check and the close. Closes on several threads run side by side, and one that blocks (a socket's SO_LINGER, a terminal's output) holds up no other close, notify, or open or close of a driver ([NERFS.md](NERFS.md) #10; driver_test's `lingers` and `closes_race_drivers`; `proof/genmc/closes.c`). [iocp] closes run one at a time, under the lock.
 - A CLOSE is checked again as `wait` starts it, the same way, on [epoll], [kqueue] and [iocp]: a driver opened since the push may have the number, if the caller closed it meanwhile. [uring] the kernel closes it at that `wait` with only push's check behind it. So closing a number twice, by a queued CLOSE and another way, may there close a driver's fd that took it in between, as it may close any other file of the process's: close each fd once (driver_test's `late_close`).
 - Other ops on another driver's fds are allowed: reading another driver's eventfd steals a wake at worst.
 - `open` gives -EMFILE if its fds would land at or above 2^20.

@@ -6,7 +6,9 @@
 28cf55a_reused_fd_close	zc_close	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes	1
 28cf55a_escapes_cancel	zc	            shared->held[target].op = NO_FD;\n	
 28cf55a_escapes_drain	zc_drain	            shared->held[target].op = NO_FD;\n	
-28cf55a_resend_unlocked	zc	    lock_table();\n    // An OPENAT has no fd	    // An OPENAT has no fd	d->pausing += again->how == PAUSES;\n    }\n    unlock_table();	d->pausing += again->how == PAUSES;\n    }
+28cf55a_resend_unlocked	zc	    lock_table();\n    stop_closes();\n    // An OPENAT has no fd	    // An OPENAT has no fd	    let_closes();\n    unlock_table();\n    return result;	    return result;
+resend_not_stopped	zc	    stop_closes();\n    // An OPENAT has no fd	    // An OPENAT has no fd
+resend_misses_named	zc	!is_closing((int)held->op) && 	
 28cf55a_resend_queued	zc	        submit(d, 0, 0, -1);\n        // The queue goes in order, so	        // The queue goes in order, so	result = d->sq_local_tail == __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE) ? 0 : -RATEV_ENOMEM;	result = 0;
 f186468_lone_notify	wake	            int owed = (int32_t)(head - d->waited) >= 0;	            int owed = 0;	    if (min_complete && max_ns) {	    if (1) {
 f186468_lone_notify_eventfd	wake_eventfd	            int owed = (int32_t)(head - d->waited) >= 0;	            int owed = 0;	    if (min_complete && max_ns) {	    if (1) {
@@ -40,8 +42,8 @@ full_escapes_cancel	unix	            shared->held[target].op = NO_FD;\n
 full_reused_fd	unix	__atomic_load_n(closes_of((int)held->op), __ATOMIC_RELAXED) == again->link.closes	1
 full_waits_after_pause	unix	again->how == WAITS ? WAITS : TRIES	WAITS
 # Seeded: SEND_ZC.
-zc_close_uncounted	zc_close	    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);\n    unlock_table();	    unlock_table();
-zc_ratev_close_uncounted	zc	    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);\n    // Under the lock, so	    // Under the lock, so
+zc_close_uncounted	zc_close	    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);\n    end_close(closer);\n    return next_sqe	    end_close(closer);\n    return next_sqe
+zc_ratev_close_uncounted	zc	    __atomic_add_fetch(closes_of(fd), 1, __ATOMIC_RELAXED);\n    // Named, so	    // Named, so
 zc_not_sent_again	zc	int unpinned = 	int unpinned = 0 && 
 zc_sent_again_twice	zc_refused	&& result == -RATEV_ENOMEM && !(held->flags & RATEV_MSG_COPIED);	&& result == -RATEV_ENOMEM;
 zc_left_in_queue	zc_refused	        if (result) d->sq_local_tail--;\n        else if (held	        if (!result && held

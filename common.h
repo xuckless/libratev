@@ -168,16 +168,36 @@ int64_t write_op(int fd, const uint8_t *bytes, size_t len, uint64_t offset);
 // most 32 times a millisecond (NERFS.md #33). posix.c, for every backend of its.
 uint64_t pause_until(uint32_t *pause, uint32_t others);
 
-// How often the library closed fd, by ratev_close or any driver's CLOSE: under `table_lock`,
-// counted before the close, so an unchanged count there means the number names the same file still
+// How often the library closed fd, by ratev_close or any driver's CLOSE: between begin_close and
+// end_close, counted before the close, so an unchanged count there means the number names the same file still
 // (unless the caller closed it another way). posix.c.
 // By fd modulo the table: past Linux's default nr_open two numbers share a count, which only
 // refuses a resend too many. Inline: a push reads it.
+#ifndef CLOSE_COUNTS
 #define CLOSE_COUNTS (1u << 20)
+#endif
 extern uint32_t fd_closes[CLOSE_COUNTS];
 static inline uint32_t *closes_of(int fd) {
     return &fd_closes[(uint32_t)fd % CLOSE_COUNTS];
 }
+
+// A close of any fd goes between these two, on any thread, many at once: closes don't keep each other
+// out, only an open or a close of a driver, and a resend, which must know that no number they are
+// about is closed meanwhile. begin_close names the fd to them, and waits while one of them runs;
+// end_close gets what it gave. posix.c.
+uint32_t *begin_close(int fd);
+void end_close(uint32_t *closer);
+
+// The other side, under `table_lock`: from stop_closes to let_closes no close begins. One that had begun
+// goes on, however long it lingers, and is_closing(fd) says whether any such named fd, then or since
+// finished; await_closes waits for those of a live driver's fds, which only a caller's mistake
+// closes, and which are refused, so it never waits long. forget_closes: a forked child's, which has none
+// of the threads that were closing.
+void stop_closes(void);
+int is_closing(int fd);
+void await_closes(const int fds[2]);
+void let_closes(void);
+void forget_closes(void);
 
 // Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
 // RATEV_MAX_DATA. take keeps up to SPARE_BYTES of them per driver, and up to SPARES of each
@@ -375,7 +395,8 @@ struct shared {
 void lock_table(void);
 void unlock_table(void);
 
-// Under `table_lock`: whether `fd` belongs to a live driver.
+// Whether `fd` belongs to a live driver: for certain under `table_lock` or between begin_close and
+// end_close.
 int any_driver_fd(int fd);
 
 // Under `table_lock`: marks an fd the backend keeps for the whole process, not one driver's

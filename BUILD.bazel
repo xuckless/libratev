@@ -10,9 +10,9 @@ cc_library(
     name = "ratev",
     srcs = ["common.c", "common.h", "socket.c", "version.c"] + select(
         {
-            "@platforms//os:linux": ["uring.c", "epoll.c", "posix.c"],
-            "@platforms//os:macos": ["kqueue.c", "posix.c"],
-            "@platforms//os:freebsd": ["kqueue.c", "posix.c"],
+            "@platforms//os:linux": ["uring.c", "epoll.c", "posix.c", "closes.h"],
+            "@platforms//os:macos": ["kqueue.c", "posix.c", "closes.h"],
+            "@platforms//os:freebsd": ["kqueue.c", "posix.c", "closes.h"],
             "@platforms//os:windows": ["iocp.c"],
         },
         no_match_error = "no libratev backend for this OS yet (docs/CONTRACT.md, \"Writing a backend\")",

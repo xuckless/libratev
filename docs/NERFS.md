@@ -74,10 +74,10 @@ Groups:
 
 ### 10. fd bitmap and checked closes
 
-- **What:** a bitmap marks every live driver's ring and eventfd. `push` refuses any op on the driver's own fds, a CLOSE on any live driver's fds (checked under the global `table_lock`), and `ratev_close` (a binding's every connection close) closes only under that lock.
+- **What:** a bitmap marks every live driver's ring and eventfd. `push` refuses any op on the driver's own fds, a CLOSE on any live driver's fds, and so does `ratev_close` (a binding's every connection close). For no driver to open or close between that check and the close, a close first puts its fd number in a slot of its thread's, then looks whether an open or a close of a driver runs, and waits for it if so. Those hold `table_lock`, say that they run, then read the slots: an open takes no number that one names, a close waits for one that names its own fds (a mistake, refused at once). Closes never wait for each other, and nothing waits for one that lingers.
 - **Protects against:** a CLOSE on a driver's eventfd, after which a socket reuses the number and `notify` writes 8 bytes into a stranger's connection (c2ba72e, 5216a84).
-- **Cost:** a compare per push, and a process-wide mutex per CLOSE op and per connection close; nothing in the steady-state benchmarks. `ratev_close`, and a CLOSE on epoll and kqueue, also dups the fd and closes the dup after the lock, so a close that lingers holds up no other thread: about 0.2 µs more per close (a UDP socket, 200,000 of them, 0.6 to 0.9 µs in all, on a busy machine). est.: matters only under heavy connection churn across many threads.
-- **Where:** `push` (the `driver_fd` and `any_driver_fd` checks), `ratev_close`.
+- **Cost:** a compare per push; per close two atomic writes to its thread's own cache line and a read of a shared one that only driver opens, driver closes and [uring] ops sent again write. Until 3.0 it was a process-wide mutex and a dup per close. Millions of `socket` and close pairs a second, a driver per thread, at 1 / 2 / 4 / 8 threads: [epoll] 0.61 / 0.88 / 0.79 / 0.61 before, 0.67 / 1.19 / 1.60 / 1.39 now, with a bare `close` 0.70 / 1.22 / 1.94 / 1.49. [uring]'s CLOSE is the same before and after. An open or a close of a driver reads as many slots as threads ever closed at once, 1,024 at most; more closing threads than that wait for each other.
+- **Where:** `push` (the `driver_fd` and `any_driver_fd` checks), `closes.h`, `ratev_driver_open` and `ratev_driver_close`. [iocp] `ratev_close` holds the lock.
 - **To reverse:** plain `close(fd)` and no fd checks in `push`. Must hold: no caller ever closes or operates on a driver's fd.
 - **In other languages:** no language gives this. A C or Zig runtime that never exposes its own fds can drop it.
 

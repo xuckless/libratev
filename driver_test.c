@@ -2686,6 +2686,60 @@ static void late_close(int64_t d) {
 }
 
 #ifndef _WIN32
+// Closes on several threads, each number closed twice, as a caller's mistake would, while drivers open,
+// wake themselves and close: no close may hit a driver's fd (CONTRACT.md §12), whose notify would then fail
+// or never end the wait. A closer's socket may be hit by another's second close, so what its closes give
+// says nothing.
+enum { CLOSING = 4, OPENING = 2, OPENS = 300 };
+// TSan calls the mistake what it is, a race, and may lose its symbolizer's pipe to it: once each there.
+#if defined(__SANITIZE_THREAD__)
+#define TIMES 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define TIMES 1
+#endif
+#endif
+#ifndef TIMES
+#define TIMES 2
+#endif
+static int opening;
+static void *close_twice(void *unused) {
+    while (__atomic_load_n(&opening, __ATOMIC_RELAXED)) {
+        int pair[2];
+        if (t_socketpair(pair)) continue;
+        for (int k = 0; k < 2 * TIMES; k++) ratev_close(pair[k / TIMES]);
+    }
+    return unused;
+}
+static void *open_and_wake(void *unused) {
+    const char *name = "closes race a driver's fds";
+    for (int i = 0; i < OPENS; i++) {
+        int64_t d = ratev_driver_open(8);
+        CHECK(name, d >= 0, 1);
+        if (d < 0) break;
+        CHECK(name, ratev_driver_notify(d), 0);
+        uint64_t start = ratev_clock_ns();
+        CHECK(name, ratev_driver_wait_min(d, 1, 0, 5000000000) >= 0, 1);
+        CHECK(name, ratev_clock_ns() - start < 4000000000, 1);
+        CHECK(name, ratev_driver_close(d), 0);
+    }
+    __atomic_sub_fetch(&opening, 1, __ATOMIC_RELAXED);
+    return unused;
+}
+static void closes_race_drivers(void) {
+    // In a child: a second close may hit any file of the process's but a driver's.
+    pid_t child = fork_test();
+    if (child) {
+        joined("closes race a driver's fds", child);
+        return;
+    }
+    pthread_t threads[CLOSING + OPENING];
+    opening = OPENING;
+    for (int i = 0; i < CLOSING + OPENING; i++) pthread_create(&threads[i], NULL, i < OPENING ? open_and_wake : close_twice, NULL);
+    for (int i = 0; i < CLOSING + OPENING; i++) pthread_join(threads[i], NULL);
+    _exit(failures != 0);
+}
+
 // A close that lingers for a second holds up no notify, by ratev_close or a CLOSE.
 struct lingering {
     int fd, pushes;
@@ -2982,6 +3036,7 @@ static void forks(int64_t d) {
     CHECK("fork: the parent's ops", results[1] | results[2], 0);
 }
 #else
+static void closes_race_drivers(void) {}
 static void lingers(int64_t d) {
     (void)d;
 }
@@ -3471,6 +3526,7 @@ int main(void) {
     infos();
     late_close(d);
     lingers(d);
+    closes_race_drivers();
     passed_fds(d);
     broken_pipe();
     interrupted_writes();

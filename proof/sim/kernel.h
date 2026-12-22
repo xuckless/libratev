@@ -76,6 +76,7 @@ static struct world {
     struct { uint64_t id; uint8_t *ptr; size_t size; int8_t op; uint8_t live; } bufs[BUFS];
     int8_t closing_fd;         // the fd ratev_close is closing now
     uint8_t draining, over, reaping, varies;
+    uint8_t named;             // another thread's close has named its fd, and closes it yet
     uint8_t moved;             // the last step was the kernel's
     uint8_t owed;              // a notify no wait that may block has ended for
     struct { uint32_t min, usec; int64_t ns; } wait;
@@ -454,13 +455,13 @@ static int fault(void) {
 }
 
 // What another thread may do while the owner is in the kernel, or on its way: a notify, and, as a reap
-// sends a SEND_ZC again, close its fd and open another file there. Not while the owner has the
-// table's lock.
+// sends a SEND_ZC again, close its fd and open another file there. No notify while the owner has the
+// table's lock, and no close that begins while it stopped them; one that began before goes on.
 static void sim_notify(void);
+static void sim_name(void);
 static void sim_replace(void);
 static void others(void) {
-    if (W.locked) return;
-    if (W.notifies && choose(2)) sim_notify();
+    if (W.notifies && !W.locked && choose(2)) sim_notify();
     if (W.reaping && W.reuses) sim_replace();
 }
 
@@ -615,6 +616,8 @@ static void *sim_mmap(off_t offset) {
 
 static int sim_lock(int on) {
     CHECK(W.locked != on, "the table's lock taken twice");
+    if (on && W.reaping && W.reuses) sim_name();
     W.locked = (uint8_t)on;
+    if (!on && W.named) sim_replace();
     return 0;
 }

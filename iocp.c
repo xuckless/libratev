@@ -1061,6 +1061,17 @@ int backend_reap(struct shared *s, struct ratev_done *out, size_t cap) {
     return (int)n;
 }
 
+// A close holds `table_lock` here, so none is ever under way beside an open.
+void stop_closes(void) {}
+int is_closing(int fd) {
+    (void)fd;
+    return 0;
+}
+void await_closes(const int fds[2]) {
+    (void)fds;
+}
+void let_closes(void) {}
+
 int ratev_close(int32_t fd) {
     if (!winsock()) return -RATEV_ENOSYS;
     lock_table();

@@ -62,7 +62,7 @@ EXAMPLE_BINS := $(if $(WINDOWS),,$(EXAMPLES:%=$(OUT)/examples/%))
 
 all: $(OUT)/libratev.a $(OUT)/libratev.$(SO)
 
-$(OUT)/%.o: %.c ratev.h common.h ratev_deque.h | $(OUT)
+$(OUT)/%.o: %.c ratev.h common.h closes.h ratev_deque.h | $(OUT)
 	$(CC) $(WARN) $(CFLAGS) $(PIC) -c $< -o $@
 
 $(OUT)/libratev.a: $(OBJS)
@@ -72,7 +72,7 @@ $(OUT)/libratev.$(SO): $(OBJS)
 	$(CC) $(CFLAGS) -shared -pthread $^ $(LIBS) -o $@
 
 # From the sources, with the test-only hooks (RATEV_TEST_HOOKS: iocp.c's fault injection).
-$(OUT)/driver_test: driver_test.c test_os.h $(SRCS) ratev.h common.h | $(OUT)
+$(OUT)/driver_test: driver_test.c test_os.h $(SRCS) ratev.h common.h closes.h | $(OUT)
 	$(CC) $(WARN) $(CFLAGS) -DRATEV_TEST_HOOKS -pthread driver_test.c $(SRCS) $(LIBS) -o $@
 
 # deque.c alone: it needs nothing of the driver.
@@ -108,7 +108,7 @@ install: all
 		-e 's|@LIBS@|$(LIBS)|' libratev.pc.in > $(DESTDIR)$(LIBDIR)/pkgconfig/libratev.pc
 
 # libFuzzer needs clang. Leak checks are off: close leaks in-flight ops' data by design.
-$(OUT)/driver_fuzz: driver_fuzz.c test_os.h $(FUZZ_MAIN) $(SRCS) ratev.h common.h | $(OUT)
+$(OUT)/driver_fuzz: driver_fuzz.c test_os.h $(FUZZ_MAIN) $(SRCS) ratev.h common.h closes.h | $(OUT)
 	$(FUZZ_CC) -std=c11 -g -O1 -fsanitize=$(FUZZ_SAN) -fno-sanitize-recover=all -pthread \
 		driver_fuzz.c $(FUZZ_MAIN) $(SRCS) $(LIBS) -o $@
 

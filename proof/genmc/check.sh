@@ -35,7 +35,7 @@ grep '// iocp.c: ' "$here/routing.c" | sed 's#^ *// iocp.c: ##' | while IFS= rea
 done || failed=1
 
 only=${GENMC_ONLY:-}
-for h in returns notify ring wake routing deque_last deque_steal deque_wrap; do
+for h in returns notify closes ring wake routing deque_last deque_steal deque_wrap; do
     [ -z "$only" ] || [ "$only" = "$h" ] || continue
     result=$(check $h "$here" "$root")
     printf '%-8s %-40s %s\n' "$h" "$([ $h = routing ] && echo '(the model)' || echo '(the real code)')" "$result"
@@ -69,6 +69,12 @@ mutant returns common.c 's/free_returns(d, CLOSED);/free_returns(d, NULL);/' "cl
 mutant notify common.c '/^int ratev_driver_notify/,/^}/{/lock_table();/d;}' "notify without the table lock"
 mutant notify common.c 's/d \&\& table\[slot\].generation == generation ? backend_notify/d ? backend_notify/' "notify skips the generation"
 mutant notify memory_backend.h 's/wakes, 1, __ATOMIC_SEQ_CST/wakes, 1, __ATOMIC_RELAXED/' "the model's wake relaxed (OS side)"
+mutant closes common.c 's/    if (!is_closing(d->fds\[0\]) \&\& .*return d;/    return d;/' "open takes a number that is being closed"
+mutant closes closes.h 's/if (!__atomic_load_n(&stopped, __ATOMIC_SEQ_CST)) return/if (1) return/' "a close begins while a driver opens"
+mutant closes closes.h 's/if (!__atomic_load_n(&stopped, __ATOMIC_SEQ_CST)) return/if (!__atomic_load_n(\&stopped, __ATOMIC_ACQUIRE)) return/' "a close looks for it with acquire only"
+mutant closes closes.h 's/__atomic_store_n(&stopped, 1, __ATOMIC_SEQ_CST)/__atomic_store_n(\&stopped, 1, __ATOMIC_RELEASE)/' "stop_closes stores with release only"
+mutant closes closes.h 's/any_driver_fd(fd) ? -RATEV_EBADF : close/0 ? -RATEV_EBADF : close/' "ratev_close doesn't ask whose fd it is"
+mutant closes common.c 's/^    await_closes(d->fds);//' "a driver's close doesn't wait"
 mutant ring uring.c 's/__atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELEASE)/__atomic_store_n(d->sq_tail, d->sq_local_tail, __ATOMIC_RELAXED)/' "sq_tail store relaxed"
 mutant ring uring.c 's/(d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_ACQUIRE))/(d->sq_local_tail - __atomic_load_n(d->sq_head, __ATOMIC_RELAXED))/' "sq_head load relaxed"
 mutant ring uring.c 's/__atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE)/__atomic_load_n(d->cq_tail, __ATOMIC_RELAXED)/' "cq_tail load relaxed"

@@ -147,14 +147,15 @@ static int kept_fds[2] = {-1, -1};
     ensures \result != 0 <==> driver_owned(fd);
 */
 int any_driver_fd(int fd) {
-    return fd >= 0 && (((unsigned)fd < DRIVER_FDS && (driver_fds[fd / 64] >> (fd % 64) & 1)) || fd == kept_fds[0] || fd == kept_fds[1]);
+    return fd >= 0 && (((unsigned)fd < DRIVER_FDS && (__atomic_load_n(&driver_fds[fd / 64], __ATOMIC_RELAXED) >> (fd % 64) & 1)) ||
+                       fd == __atomic_load_n(&kept_fds[0], __ATOMIC_RELAXED) || fd == __atomic_load_n(&kept_fds[1], __ATOMIC_RELAXED));
 }
 
 /*@ assigns kept_fds[0 .. 1];
     ensures kept_fds[0] == fd || kept_fds[1] == fd;
 */
 void keep_driver_fd(int fd) {
-    kept_fds[kept_fds[0] >= 0] = fd;
+    __atomic_store_n(&kept_fds[kept_fds[0] >= 0], fd, __ATOMIC_RELAXED);
 }
 
 // Under `table_lock`: sets or clears the bits of a driver's fds, as it opens or closes.
@@ -167,7 +168,8 @@ static void mark_driver_fds(const struct shared *d, int on) {
         loop variant 2 - i; */
     for (int i = 0; i < 2; i++) {
         uint64_t bit = UINT64_C(1) << (d->fds[i] % 64);
-        driver_fds[d->fds[i] / 64] = on ? driver_fds[d->fds[i] / 64] | bit : driver_fds[d->fds[i] / 64] & ~bit;
+        uint64_t bits = driver_fds[d->fds[i] / 64];
+        __atomic_store_n(&driver_fds[d->fds[i] / 64], on ? bits | bit : bits & ~bit, __ATOMIC_RELAXED);
     }
 }
 
@@ -488,6 +490,7 @@ static void forked(void) {
         __atomic_store_n(&table[slot].owner, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&table[slot].returns, CLOSED, __ATOMIC_RELEASE);
     }
+    forget_closes();
     unlock_table();
 }
 
@@ -500,15 +503,27 @@ static void watch_forks(void) {
 static void watch_forks(void) {}
 #endif
 
-// Open and close make and drop the fds under `table_lock`, so ratev_close and a pushed
+// A driver whose fds no close under way names: one that lingers has freed its number already, and one of a
+// number closed twice would close the driver's. So such a driver is opened again, with the numbers kept until then.
+static struct shared *open_clear(uint32_t entries, int *err) {
+    struct shared *d = backend_open(entries, err);
+    if (!d) return NULL;
+    // Before destroy, which wants a sound driver: no free lent entry yet.
+    d->lent_free = LENT_NONE;
+    if (!is_closing(d->fds[0]) && !is_closing(d->fds[1])) return d;
+    struct shared *clear = open_clear(entries, err);
+    destroy(d);
+    return clear;
+}
+
+// Open and close make and drop the fds under `table_lock` with closes stopped, so ratev_close and a pushed
 // CLOSE never see a driver's fd unmarked while it is the driver's.
 int64_t ratev_driver_open(uint32_t entries) {
     int err = 0;
     lock_table();
     watch_forks();
-    struct shared *d = backend_open(entries, &err);
-    // Before destroy, which wants a sound driver: no free lent entry yet.
-    if (d) d->lent_free = LENT_NONE;
+    stop_closes();
+    struct shared *d = open_clear(entries, &err);
     if (d && (d->fds[0] >= (int)DRIVER_FDS || d->fds[1] >= (int)DRIVER_FDS)) {
         destroy(d);
         d = NULL;
@@ -529,6 +544,7 @@ int64_t ratev_driver_open(uint32_t entries) {
         break;
     }
     if (d && handle < 0) destroy(d);
+    let_closes();
     unlock_table();
     return handle;
 }
@@ -603,7 +619,10 @@ int ratev_driver_close(int64_t handle) {
     if (!d) return -RATEV_EBADF;
     lock_table();
     //@ assert slot_ok((uint32_t)handle);
+    stop_closes();
+    await_closes(d->fds);
     shut(d);
+    let_closes();
     unlock_table();
     return 0;
 }
@@ -992,7 +1011,7 @@ static size_t arrived(const struct held *held) {
 
 // axiom: no op touches the driver's own fds, and none closes any live driver's. An op that
 // only reads another driver's fd steals a wake at worst, so the cheap own check does for
-// those; closes, which are rare, take the lock for the full one. And no unknown opcode.
+// those; closes take the full one. And no unknown opcode.
 /*@ requires \valid_read(d) && \valid_read(op);
     assigns table_lock;
     ensures \result == 0 || \result == -RATEV_EBADF || \result == -RATEV_EINVAL;
@@ -1005,10 +1024,7 @@ static int check_opcode(const struct shared *d, const struct ratev_op *op) {
     if (driver_fd(d, op->fd)) return -RATEV_EBADF;
     if (op->opcode >= RATEV_OPCODES) return -RATEV_EINVAL;
     if (!OPCODES[op->opcode].closes) return 0;
-    lock_table();
-    int theirs = any_driver_fd(op->fd);
-    unlock_table();
-    return theirs ? -RATEV_EBADF : 0;
+    return any_driver_fd(op->fd) ? -RATEV_EBADF : 0;
 }
 
 /*@ predicate reserved(uint64_t user) = user == NOTIFY_USER || TAGGED(user) || (uint32_t)user == POLL_USER;

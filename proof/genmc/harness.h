@@ -79,7 +79,8 @@ static void *first_realloc(void *old, size_t n) {
     return malloc(n);
 }
 
-// socket.c's and posix.c's work, which no harness reaches: GenMC can't make their calls.
+// socket.c's work, which no harness reaches: GenMC can't make its calls.
+#define CLOSE_COUNTS 4
 #include "common.h"
 #define UNREACHED { assert(!"not modelled"); __builtin_unreachable(); }
 int to_sockaddr(const struct ratev_addr *r, void *a, int32_t *l) UNREACHED
@@ -88,7 +89,15 @@ int to_control(const struct ratev_dgram *g, size_t p, uint8_t *c, uint32_t *l) U
 void from_control(const uint8_t *c, uint32_t l, struct ratev_dgram *g) UNREACHED
 int open_flags(uint64_t flags) UNREACHED
 void close_rights(const struct mhead *m) UNREACHED
-uint32_t fd_closes[1];
+int error_of(int e) {
+    return -e;
+}
+// posix.c's closes, which every open and close of a driver stops.
+// A loop that yields waits for another thread: an execution where it would go round again is another's.
+#define CLOSERS 2
+#include <sched.h>
+#define sched_yield() __VERIFIER_assume(0)
+#include "closes.h"
 
 // No harness forks, and GenMC has no pthread_atfork.
 #define pthread_atfork(prepare, parent, child) ((void)(child), 0)
