@@ -491,6 +491,8 @@ static void dispatch(struct ratev_driver *d, const struct kevent *ev) {
                 next = d->ops[i].next;
                 if (WAITS[d->ops[i].opcode] == POLLING && !(d->ops[i].flags & tells)) continue;
                 int32_t r = failed ? error_of((int)ev->data) : attempt(d, i, ev);
+                // FreeBSD refuses a write filter on a pipe nobody reads: to a POLL that is an event.
+                if (r == -RATEV_EPIPE && d->ops[i].opcode == RATEV_POLL) r = RATEV_POLL_ERROR | RATEV_POLL_HUP;
                 if (r == WAIT) continue;
                 drop(d, w, i);
                 finish(d, i, r);
