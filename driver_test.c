@@ -1222,6 +1222,69 @@ static void cut_connect(int64_t d) {
     t_unlink((const char *)at.bytes);
 }
 
+#ifdef __linux__
+#include <sys/un.h>
+// An op to a Unix socket with no room, cut off at the wait that starts it or by a drain. There io_uring
+// would try the op again and again, and no cancel finds it between two tries (ISSUES.md, kernel 2).
+static void cut_full_peer(int64_t d) {
+    static const struct {
+        const char *name;
+        uint32_t opcode, cut; // cut: CLOSE, CANCEL, or NOP for a drain
+    } rows[] = {
+        {"a CONNECT to a full listener, then CLOSE", RATEV_CONNECT, RATEV_CLOSE},
+        {"a CONNECT to a full listener, then CANCEL", RATEV_CONNECT, RATEV_CANCEL},
+        {"a CONNECT to a full listener, then drain", RATEV_CONNECT, RATEV_NOP},
+        {"a SENDTO a full socket, then CLOSE", RATEV_SENDTO, RATEV_CLOSE},
+        {"a SENDTO a full socket, then CANCEL", RATEV_SENDTO, RATEV_CANCEL},
+        {"a SENDTO a full socket, then drain", RATEV_SENDTO, RATEV_NOP},
+        {"a SENDMSG to a full socket, then CLOSE", RATEV_SENDMSG, RATEV_CLOSE},
+        {"a SENDMSG to a full socket, then CANCEL", RATEV_SENDMSG, RATEV_CANCEL},
+        {"a SENDMSG to a full socket, then drain", RATEV_SENDMSG, RATEV_NOP},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *name = rows[i].name;
+        int stream = rows[i].opcode == RATEV_CONNECT, type = stream ? SOCK_STREAM : SOCK_DGRAM;
+        struct ratev_addr at = address(RATEV_AF_UNIX, "full");
+        int peer = stream ? ratev_listen(&at, sizeof at, 0) : ratev_bind_datagram(&at, sizeof at);
+        CHECK(name, peer >= 0, 1);
+        struct sockaddr_un to = {.sun_family = AF_UNIX};
+        memcpy(to.sun_path, at.bytes, at.len);
+        // Until it has no room for another client's: one alone may be out of room of its own.
+        int clients[64], n = 0, went = 1;
+        while (went && n < 63) {
+            clients[n] = socket(AF_UNIX, type | SOCK_NONBLOCK, 0);
+            went = stream ? connect(clients[n], (struct sockaddr *)&to, sizeof to) == 0 : 0;
+            while (!stream && sendto(clients[n], "x", 1, 0, (struct sockaddr *)&to, sizeof to) == 1) went = 1;
+            n++;
+        }
+        CHECK(name, went, 0);
+        int fd = clients[n++] = socket(AF_UNIX, type, 0);
+        uint8_t in[1 + sizeof(struct ratev_dgram)] = "x";
+        size_t payload = stream ? 0 : 1;
+        memcpy(in + payload, &at, sizeof at);
+        struct ratev_op op = {.user = 1, .opcode = rows[i].opcode, .fd = fd}, cut = {.user = 2, .opcode = rows[i].cut, .fd = fd, .addr = 1};
+        CHECK(name, ratev_driver_push(d, &op, in, payload + (rows[i].opcode == RATEV_SENDMSG ? sizeof(struct ratev_dgram) : sizeof at)), 0);
+        if (rows[i].cut == RATEV_NOP) {
+            CHECK(name, ratev_driver_drain(d, 2000), 0);
+        } else {
+            int32_t results[3] = {0, NOT_YET, NOT_YET};
+            CHECK(name, ratev_driver_push(d, &cut, NULL, 0), 0);
+            until(d, results, 2, 0, NULL, 0);
+            CHECK(name, results[1], -RATEV_ECANCELED);
+            CHECK(name, results[2] == 0 || (rows[i].cut == RATEV_CANCEL && results[2] == -RATEV_EALREADY), 1);
+            n -= rows[i].cut == RATEV_CLOSE;
+        }
+        while (n) CHECK(name, ratev_close(clients[--n]), 0);
+        CHECK(name, ratev_close(peer), 0);
+        t_unlink((const char *)at.bytes);
+    }
+}
+#else
+static void cut_full_peer(int64_t d) {
+    (void)d;
+}
+#endif
+
 static void bad_addresses(int64_t d) {
     struct ratev_addr none = {.family = RATEV_AF_NONE}, alien = {.family = 99}, long_path = {.family = RATEV_AF_UNIX, .len = 200};
     uint8_t in[256];
@@ -2771,6 +2834,7 @@ int main(void) {
     pinning();
     pending_connect(d);
     cut_connect(d);
+    cut_full_peer(d);
     datagrams(d);
     datagram_meta(d);
     bad_addresses(d);

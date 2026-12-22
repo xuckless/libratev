@@ -190,6 +190,15 @@ Groups:
 - **To reverse:** a pool of blocking threads in `epoll.c` and `kqueue.c` that runs the call and posts the completion with a notify. Must hold: the op's held buffer stays the driver's until the pool's call returns, and CLOSE and cancel wait for it.
 - **In other languages:** tokio runs every file op on its blocking pool on every backend; Go parks the goroutine and blocks an OS thread.
 
+### 32. Ops to a Unix address run in a kernel worker
+
+- **What:** on io_uring, a CONNECT, SENDTO or SENDMSG that names a Unix address is submitted with `IOSQE_ASYNC`, so a kernel worker runs it, even when it could end at once.
+- **Protects against:** an op that no cancel, CLOSE or drain can cut off while the peer has no room ([ISSUES.md](ISSUES.md), kernel 2).
+- **Cost:** one at a time, a 64-byte SENDTO 0.69 → 3.6 µs of CPU, a CONNECT with its socket, accept and closes 3.1 → 6.5 µs (3 interleaved rounds, medians). And ops pushed together may run in any order, which the contract never promised. IP addresses, and SEND on a connected Unix socket, are untouched.
+- **Where:** `flags_to` in `uring.c`.
+- **To reverse:** once the kernel's cancel finds a request between two tries. Or send with `MSG_DONTWAIT` first and give only an -EAGAIN to a worker, as reap sends a SEND_ZC again: the same checks against a cancel and a closed fd in between.
+- **In other languages:** none does it; a runtime that cancels such an op on io_uring has the hang.
+
 ## Not used
 
 ### 26. No zero-copy send

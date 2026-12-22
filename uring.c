@@ -324,6 +324,14 @@ int backend_room(struct shared *d, const struct ratev_op *op) {
     return free_sqes((struct ratev_driver *)d) > (uint32_t)OPCODES[op->opcode].closes ? 0 : -RATEV_EBUSY;
 }
 
+// The SQE flags of an op to the address at `addr` (AF_UNSPEC while it is a receive's room). One to a
+// Unix socket goes to a kernel worker at once: while the peer is full, a CONNECT or a send there
+// fails and yet polls as ready, so the ring would try it again and again, and a cancel finds nothing
+// between two tries (ISSUES.md, kernel 2).
+static uint8_t flags_to(const uint8_t *addr) {
+    return ((const struct sockaddr *)addr)->sa_family == AF_UNIX ? IOSQE_ASYNC : 0;
+}
+
 void backend_queue(struct shared *shared, const struct ratev_op *op, struct held *held) {
     struct ratev_driver *d = (struct ratev_driver *)shared;
     struct io_uring_sqe *sqe = next_sqe(d);
@@ -376,7 +384,10 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
         sqe->off = (uint64_t)(uintptr_t)held->bytes;
         break;
     case IN_LEN: case OUT_LEN: sqe->len = len; break;
-    case IN_PEER: sqe->off = len; break;
+    case IN_PEER:
+        sqe->off = len;
+        sqe->flags = flags_to(held->bytes);
+        break;
     // The head's msghdr names its sockaddr and the payload after it.
     // SENDMSG's and RECVMSG's name their control messages too.
     case IN_MSG: case OUT_MSG: case IN_META: case OUT_META: {
@@ -388,6 +399,7 @@ void backend_queue(struct shared *shared, const struct ratev_op *op, struct held
                                  .msg_control = mh && mh->control_len ? mh->control : NULL, .msg_controllen = mh ? mh->control_len : 0};
         sqe->addr = (uint64_t)(uintptr_t)&m->hdr;
         sqe->len = 1;
+        if (m->hdr.msg_name) sqe->flags = flags_to(head->addr);
         break;
     }
     case IN_TIME: sqe->len = 1; sqe->off = 0; break;

@@ -132,7 +132,8 @@ Before is main at 9a8b0b7, after is 2.7 on it. 2.6 itself, in the same rounds: 6
 | `LINK_TIMEOUT`, `TIMEOUT_REMOVE`, `TIMEOUT_MULTISHOT` | 5.5–6.4 | not applicable | A runtime's timers can live in its own structure bounding the wait (ratio: a wheel per worker, ratio's [`bench/README.md`](https://github.com/xuckless/ratio/blob/main/bench/README.md), "Timers"); an op's deadline is a timer and a CANCEL |
 | `IOSQE_IO_HARDLINK` | 5.5 | **used** | CLOSE's fd cancel runs first, whatever it finds |
 | `IOSQE_CQE_SKIP_SUCCESS` | 5.17 | **measured, rejected** | On the CLOSE cancel, whose CQE reap drops anyway. A churn of connected TCP pairs, each made and then closed by two CLOSEs (`bench/driver_ops.c churn`, 9 rounds): user cycles per close 561 → 552 at 2 closes a wait, 412 → 403 at 32, 401 → 396 at 256 (−1 to −2%, spreads 4%), and ns per close 11692 → 11609, 11555 → 11552, 11916 → 11791, all inside the spread. One CQE is nothing beside a TCP close |
-| `IOSQE_IO_DRAIN`, `IOSQE_ASYNC`, `POLL_ADD_MULTI`, `READ_MULTISHOT`, `REGISTER_EVENTFD`, `PERSONALITY`, `SYNC_CANCEL`, `REGISTER_QUERY` | — | not applicable | Ordering barriers, forced worker offload, readiness multishot, CQ notification to another loop, credentials, blocking cancel; `QUERY` (6.18) could replace the version markers in the open probe once the oldest supported kernel has it |
+| `IOSQE_ASYNC` | 5.6 | **used** | Only for a CONNECT, SENDTO or SENDMSG to a Unix address, which a cancel can't find otherwise ([ISSUES.md](ISSUES.md), kernel 2; [nerf #32](NERFS.md#32-ops-to-a-unix-address-run-in-a-kernel-worker)) |
+| `IOSQE_IO_DRAIN`, `POLL_ADD_MULTI`, `READ_MULTISHOT`, `REGISTER_EVENTFD`, `PERSONALITY`, `SYNC_CANCEL`, `REGISTER_QUERY` | — | not applicable | Ordering barriers, readiness multishot, CQ notification to another loop, credentials, blocking cancel; `QUERY` (6.18) could replace the version markers in the open probe once the oldest supported kernel has it |
 
 ## What is left, by size
 

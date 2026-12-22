@@ -8,6 +8,10 @@ Problems met in the kernel and in the tools that prove the driver. Each entry ha
 
    **Worked around:** ACCEPT is sent with `IORING_ACCEPT_DONTWAIT` (Linux 6.10+) and returns -EAGAIN at once, and a binding's accept (ratio's `TcpListener::accept`) then waits on READABLE, a non-exclusive `POLL_ADD`. Every waiter wakes, so a cancelled one can't swallow the wakeup. `driver_test` runs the race as a regression row. Reported as [axboe/liburing#1704](https://github.com/axboe/liburing/issues/1704).
 
+2. **A cancel finds nothing of a CONNECT or a send to a Unix socket with no room, and the op stays in flight** (Linux 7.3.9). To a listener whose backlog is full, or a datagram socket whose queue is, the call fails with -EAGAIN while the caller's own socket polls as ready. So io_uring tries it again as task work, over a hundred times, before it gives it to a worker, where it blocks. Between two tries the request is neither waiting on a poll nor in a worker: `IORING_OP_ASYNC_CANCEL` by user gives -ENOENT, one by fd (`IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL`) finds none, and the request then waits for good. Repro: fill the queue, then submit the CONNECT, or a SENDMSG that names the peer, and its cancel in one enter: missed every time, 30 of 30. A send on a connected datagram socket isn't affected: its poll waits for the peer.
+
+   So a CANCEL, a CLOSE or a `ratev_driver_drain` right after such an op left it in flight, and a drain with no timeout never returned. **Worked around:** `uring.c` sends an op to a Unix address with `IOSQE_ASYNC` (`flags_to`), so a worker has it from the start, and a cancel finds it there. The cost is [NERFS.md](NERFS.md) #32. driver_test's `cut_full_peer`; found by `proof/sim/real.c` ([DRIVER_PROOFS.md](DRIVER_PROOFS.md#the-simulated-kernel)). Not reported yet.
+
 ## Proof tool issues
 
 Problems met in the tools that prove the C driver (Frama-C WP, `make prove`, [DRIVER_PROOFS.md](DRIVER_PROOFS.md)). None is reported yet: the Why3 tracker is on Inria's GitLab, which needs an account.
