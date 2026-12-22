@@ -50,6 +50,24 @@ push_flags	push	killed	if (kind == IN_PATH && (check_path(data, data_len) || che
 push_halves	push	killed	    if (kind == HOW && (!op->len || op->len > (RATEV_SHUT_READ | RATEV_SHUT_WRITE))) return -RATEV_EINVAL;\n	
 push_half_none	push	killed	if (kind == HOW && (!op->len || op->len >	if (kind == HOW && (op->len >
 push_half_third	push	killed	op->len > (RATEV_SHUT_READ | RATEV_SHUT_WRITE))	op->len > 4)
+push_events	push	killed	if (kind == EVENTS && (!op->len || (op->len & ~POLL_ASKS)))	if (0)
+push_events_none	push	killed	if (kind == EVENTS && (!op->len || (op->len & ~POLL_ASKS)))	if (kind == EVENTS && (op->len & ~POLL_ASKS))
+push_events_width	push	killed	if (kind == EVENTS && (!op->len || (op->len & ~POLL_ASKS)))	if (kind == EVENTS && (!op->len || ((uint32_t)op->len & ~POLL_ASKS)))
+wait_bound	ratev_driver_wait	killed	ratev_driver_wait_min(handle, min_complete, 0, -1);\n}	ratev_driver_wait_min(handle, min_complete, 0, 0);\n}
+wait_min_swap	ratev_driver_wait_min	killed	return d ? backend_wait(d, min_complete, min_usec, max_ns)	return d ? backend_wait(d, min_usec, min_complete, max_ns)
+reap_room	ratev_driver_reap	killed	return d ? backend_reap(d, out, cap)	return d ? backend_reap(d, out, cap + 1)
+poll_dead	ratev_driver_poll	killed	    if (!d) return -RATEV_EBADF;\n    int waited	    int waited
+poll_error_first	ratev_driver_poll	killed	    // Also after an error:	    if (waited < 0) return waited;\n    // Also after an error:
+poll_error_hides	ratev_driver_poll	killed	return got || waited >= 0 ? got : waited;	return waited >= 0 ? got : waited;
+poll_error_lost	ratev_driver_poll	killed	return got || waited >= 0 ? got : waited;	return got;
+poll_count	ratev_driver_poll	killed	return got || waited >= 0 ? got : waited;	return got ? got : waited;
+info_size	ratev_driver_info	killed	if (!info || size < sizeof *info) return -RATEV_EINVAL;	if (!info) return -RATEV_EINVAL;
+info_null	ratev_driver_info	killed	if (!info || size < sizeof *info) return -RATEV_EINVAL;	if (size < sizeof *info) return -RATEV_EINVAL;
+info_restart	write_info	killed	    if (!d->timed) d->idle_ns = 0;	    d->idle_ns = 0;
+info_untimed	write_info	killed	    d->timed = 1;\n	
+trust_wait_shared	ratev_driver_poll	killed	/*@ requires SHARED_OK(d);\n    ensures SHARED_OK(d);\n    ensures wait_min_complete	/*@ requires SHARED_OK(d);\n    ensures wait_min_complete
+trust_reap_shared	ratev_driver_poll	killed	    ensures SHARED_OK(d);\n    ensures 0 <= \result <= cap;\n    ensures reap_cap	    ensures 0 <= \result <= cap;\n    ensures reap_cap
+trust_reap_cap	ratev_driver_poll	killed	    ensures 0 <= \result <= cap;\n    ensures reap_cap	    ensures 0 <= \result;\n    ensures reap_cap
 push_at	push	killed	(size_t)len, id, at, &m);	(size_t)len, id, 0, &m);
 enqueue_exists	split:enqueue	killed	    if (held && held->bytes) return -RATEV_EEXIST;\n	
 enqueue_busy	split:enqueue	killed	    if (lent && lent->phase == HELD) return -RATEV_EBUSY;\n	
