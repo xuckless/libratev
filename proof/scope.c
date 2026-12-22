@@ -147,9 +147,9 @@ static const struct scope *scope;
 // An op's bytes, from the OS's side. A SEND_ZC's completion (MORE) and its notification come in
 // either order, and it ends with both; one that failed at once has no notification.
 enum op_state { NONE, RUNNING, NOTIFY_LEFT, RESULT_LEFT, DONE, OP_STATES };
-enum event { SENT, FAILED, MORE, NOTIFICATION, EVENTS };
-static const char *const EVENT_NAMES[EVENTS] = {"ok", "error", "ok, notification to come", "notification"};
-static const enum op_state NEXT[OP_STATES][EVENTS] = {
+enum event { SENT, FAILED, MORE, NOTIFICATION, HAPPENINGS };
+static const char *const EVENT_NAMES[HAPPENINGS] = {"ok", "error", "ok, notification to come", "notification"};
+static const enum op_state NEXT[OP_STATES][HAPPENINGS] = {
     [RUNNING] = {DONE, DONE, NOTIFY_LEFT, RESULT_LEFT}, // MORE and NOTIFICATION: a SEND_ZC's only
     [NOTIFY_LEFT] = {[NOTIFICATION] = DONE},
     [RESULT_LEFT] = {[MORE] = DONE},
@@ -260,8 +260,8 @@ int backend_room(struct shared *d, const struct ratev_op *op) {
 // The OS gets the op: from here its bytes are the OS's.
 void backend_queue(struct shared *d, const struct ratev_op *op, struct held *held) {
     if (!held) {
-        CHECK(op->opcode == RATEV_CANCEL, "an op with data queued without a held slot");
-        ((struct ratev_driver *)d)->cancelled = 1;
+        CHECK(op->opcode == RATEV_CANCEL || op->opcode == RATEV_POLL, "an op with data queued without a held slot");
+        if (op->opcode == RATEV_CANCEL) ((struct ratev_driver *)d)->cancelled = 1;
         return;
     }
     int row = 0;
@@ -297,10 +297,13 @@ enum pace { ALL, ONE, STUCK, PACES };
 static const char *const PACE_NAMES[PACES] = {"all ops end at the first wait", "one op ends a wait", "no op ends in time"};
 static enum pace pace;
 
-int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
+// What the OS does at the next ratev_driver_poll: one step of one op, or, user 0, nothing: drain's waits.
+static struct { uint64_t user; enum event event; } coming;
+
+int backend_wait(struct shared *d, uint32_t min_complete, uint32_t min_usec, int64_t max_ns) {
     (void)min_usec, (void)max_ns;
-    struct shared *d = owned(handle);
-    CHECK(d, "drain waits on a dead handle");
+    // A poll's is interrupted, always: what is ready it must give all the same.
+    if (coming.user) return -RATEV_EINTR;
     if (!min_complete) return 0;
     struct model *m = model_of(d);
     int ended = 0;
@@ -319,13 +322,15 @@ int ratev_driver_wait_min(int64_t handle, uint32_t min_complete, uint32_t min_us
     CHECK(ended, "drain waits for ever");
     return 0;
 }
-int ratev_driver_wait(int64_t handle, uint32_t min_complete) {
-    return ratev_driver_wait_min(handle, min_complete, 0, -1);
-}
-// `complete` reaped it.
-int ratev_driver_reap(int64_t handle, struct ratev_done *out, size_t cap) {
-    (void)out, (void)cap;
-    return owned(handle) ? 0 : -RATEV_EBADF;
+// What drain waited for, `complete` reaped already.
+int backend_reap(struct shared *d, struct ratev_done *out, size_t cap) {
+    if (!coming.user) return 0;
+    struct model *m = model_of(d);
+    complete(m, coming.user, coming.event);
+    if (coming.event == NOTIFICATION) return 0; // the driver's own, which no caller sees
+    CHECK(cap == 1, "poll reaps with other room than its caller's");
+    *out = (struct ratev_done){coming.user, m->ops[coming.user].result, 0};
+    return 1;
 }
 
 // ---- What must hold after every call. ---------------------------------------------------
@@ -455,7 +460,7 @@ static const struct {
     [PUSH] = {"push", "user", "op", 0},
     [PUSH_BUF] = {"push_buf", "user", "op", "id"},
     [PUSH_BUF_AT] = {"push_buf_at 64", "user", "op", "id"},
-    [COMPLETE] = {"the OS completes, and reap", "user", "with", 0},
+    [COMPLETE] = {"the OS completes, and poll", "user", "with", 0},
     [TAKE] = {"take", "user", 0, 0},
     [TAKE_MSG] = {"take_msg", "user", 0, 0},
     [TAKE_BUF] = {"take_buf", "user", 0, 0},
@@ -472,7 +477,7 @@ static void list_acts(void) {
     int ids = 2 * SLOTS, rows = sizeof ROWS / sizeof *ROWS;
     const int ARGS[CALLS][3] = {
         [PUSH] = {scope->users, rows}, [PUSH_BUF] = {scope->users, rows, ids},
-        [PUSH_BUF_AT] = {scope->users, rows, ids}, [COMPLETE] = {SLOTS - 1, EVENTS},
+        [PUSH_BUF_AT] = {scope->users, rows, ids}, [COMPLETE] = {SLOTS - 1, HAPPENINGS},
         [TAKE] = {SLOTS - 1}, [TAKE_MSG] = {SLOTS - 1}, [TAKE_BUF] = {SLOTS - 1}, [TAKE_BUF_MSG] = {SLOTS - 1},
         [ALLOC] = {sizeof SIZES / sizeof *SIZES}, [FREE] = {ids}, [RETURN] = {ids}, [RETURN_OFF_THREAD] = {ids}, [DRAIN] = {PACES},
     };
@@ -583,11 +588,16 @@ static void run(struct act act, int fail) {
         if (!got) CHECK(op->state == RUNNING && op->lent == (lease ? (int)(id % SLOTS) : -1) && (!lease || op->bytes == lease->bytes + at), "pushed, and the OS has no op of it");
         break;
     }
-    case COMPLETE:
-        CHECK(owned(m->handle), "the owner's handle");
+    case COMPLETE: {
         // A give-back freed at the start can't have ended it: the OS has it.
-        complete(m, user, act.b);
+        struct ratev_done done = {0};
+        coming.user = user, coming.event = act.b;
+        want = act.b == NOTIFICATION ? -RATEV_EINTR : 1;
+        got = ratev_driver_poll(m->handle, &done, 1, 1, 0, -1);
+        coming.user = 0;
+        CHECK(got < 1 || (done.user == user && done.result == op->result), "poll gives another completion than the op's");
         break;
+    }
     case TAKE: case TAKE_MSG: {
         uint8_t out[128];
         struct ratev_msg msg;
@@ -663,7 +673,7 @@ static void run(struct act act, int fail) {
     if (!replaying) audit();
 }
 
-// Calls that must be refused in any state, and change nothing. Those of the owner only with no
+// Calls that must be refused in any state, or have nothing to do, and change nothing. Those of the owner only with no
 // give-back waiting, which they would free.
 static void refused(void) {
     for (int k = 0; k < scope->drivers; k++) {
@@ -680,6 +690,16 @@ static void refused(void) {
         thread_id = 2;
         CHECK(ratev_driver_close(m->handle) == -RATEV_EBADF && ratev_driver_take(m->handle, 1, NULL, 0) == -RATEV_EBADF, "another thread's call");
         thread_id = 1;
+        struct ratev_done done;
+        struct ratev_info info;
+        thread_id = 2;
+        CHECK(ratev_driver_poll(m->handle, &done, 1, 0, 0, 0) == -RATEV_EBADF && ratev_driver_info(m->handle, &info, sizeof info) == -RATEV_EBADF, "another thread's poll or info");
+        thread_id = 1;
+        CHECK(ratev_driver_info(m->handle, &info, sizeof info - 1) == -RATEV_EINVAL && ratev_driver_info(m->handle, NULL, sizeof info) == -RATEV_EINVAL, "info with no room");
+        CHECK(ratev_driver_poll(m->handle, NULL, 0, 0, 0, 0) == 0 && ratev_driver_info(m->handle, &info, sizeof info) == sizeof info, "poll or info, with nothing to give");
+        // A POLL holds no data, whatever its user holds.
+        const struct ratev_op poll = {.user = 1, .fd = 3, .opcode = RATEV_POLL, .len = RATEV_POLL_READ}, no_events = {.user = 1, .fd = 3, .opcode = RATEV_POLL};
+        CHECK(ratev_driver_push(m->handle, &poll, NULL, 0) == 0 && ratev_driver_push(m->handle, &no_events, NULL, 0) == -RATEV_EINVAL, "push of a POLL");
         CHECK(ratev_driver_take(m->handle, alias, NULL, 0) == -RATEV_ENOENT, "take of another user");
         CHECK(ratev_driver_take_buf(m->handle, alias, &id, &bytes, &size) == -RATEV_ENOENT, "take_buf of another user");
         CHECK(m->ops[1].state == NONE || ratev_driver_push(m->handle, &op, NULL, 0) == -RATEV_EEXIST, "push over a held slot");

@@ -46,13 +46,14 @@ goal of that repro.
 
 **The last commit fully proved is c643884 (ABI 2.7)**: `make prove`, `make prove-vacuity`, `make mutants` and `make genmc`
 all passed on it. Proofs run at milestones, on a finished driver, not on each change, so later code is tested, fuzzed and
-explored by `make sim`, not proved. "Proved" below is of that commit, but for what this list names. A change to a function
+explored by `make sim` and `make scope`, not proved. "Proved" below is of that commit, but for what this list names. A change to a function
 that has a contract, or that a GenMC harness runs, adds a line here; the next milestone clears the list. No contract, mutant
 or harness is dropped meanwhile.
 
 | Since | Functions | What has run |
 |---|---|---|
 | The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
+| `make scope` (f1ca553) | `common.c`: `held_slot`, `lent_room`, whose contracts are trusted | Their tables' first size got a name, `FIRST_CAP`; no code changed. |
 | 2.8 | `common.c`: `push` (POLL's events); new there: `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | `make prove` (3,466 of 3,466 goals), `make prove-vacuity` (0 of 63 probes proved) and `make eva` passed. `make mutants` was stopped after 50 of its 169 rows, all as expected; none of 2.8's 18 rows has run. |
 | 2.8 | `uring.c`: `backend_wait`, `backend_reap` | `make genmc` passed, before this was rebased on the simulator's changes and a redundant check left the clock's path of `backend_wait`. |
 
@@ -499,11 +500,12 @@ beyond the scope below. `proof/scope.c` compiles the real `common.c` against a b
 
 The calls: open, close and reopen; fork, going on in the child; push, `push_buf` and `push_buf_at` of SEND, RECV,
 SEND_ZC and RECVFROM; the OS completing an op, with success or an error, and a SEND_ZC's completion and notification in
-either order, with their reap; `take`, `take_msg`, `take_buf`, `take_buf_msg`; `buf_alloc` in two pool classes;
+either order, with their reap, by a `ratev_driver_poll` whose wait a signal ended; `take`, `take_msg`, `take_buf`, `take_buf_msg`; `buf_alloc` in two pool classes;
 `buf_free` and `buf_return` of live, stale and doubled ids, `buf_return` from another thread too (between calls, not
 during one: races are GenMC's); drain, while all ops end, one at a time, or none before the deadline. Each call is run
 again with each of its allocations failing, and with the queue full. In each new state it also makes the calls that must be
-refused: another thread's, a closed handle's, a forged id's, another driver's id, another user of a held slot.
+refused, another thread's, a closed handle's, a forged id's, another driver's id, another user of a held slot, a POLL of no events,
+and those that must leave everything as it was: a POLL, `ratev_driver_info`, a poll with nothing to give.
 
 **The scope.** Two states that differ only in block addresses and serials are one state, so a search can end. These did:
 each covers every sequence of calls **of any length** within its bounds.
@@ -525,7 +527,7 @@ UBSan, where a read of a freed block shows even if no table does.
 What makes merging states sound: `scrub()` overwrites every field no call may read, so a read of one changes a result;
 and each slot's next serial is checked to be above all it gave, so only an id's being live or dead matters.
 
-**Mutants.** 39 changes to `common.c` (`proof/scope_mutants.tsv`), all caught within 7 calls: a slot not cleared, a block
+**Mutants.** 42 changes to `common.c` (`proof/scope_mutants.tsv`), all caught within 7 calls: a slot not cleared, a block
 put in the pool twice or in the wrong class, bytes lent without a release, a freed buffer's held slot left, growth that
 doesn't zero, a failed growth taken for a slot, a full table grown, nodes lost, close freeing what the OS has. Two
 survived the first version, and each was a hole in the checker: it never asked for a buffer past a full table, and did

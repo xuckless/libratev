@@ -38,3 +38,6 @@ returns_never	    take_returns(d, NULL);\n
 close_serial	    uint32_t slot = d->slot;\n    lent_serials[slot] = d->lent_serial;\n	    uint32_t slot = d->slot;\n
 drain_running	if (d->held[i].phase == FREED) {	if (d->held[i].phase != IN_OS) {
 fork_serial	that the parent has lent.\n        lent_serials[slot] = d->lent_serial;	that the parent has lent.
+poll_error_first	    // Also after an error: what	    if (waited < 0) return waited;\n    // Also after an error: what
+poll_error_hides	return got || waited >= 0 ? got : waited;	return waited >= 0 ? got : waited;
+poll_reaps_twice	    int got = backend_reap(d, out, cap);	    backend_reap(d, out, cap);\n    int got = backend_reap(d, out, cap);
