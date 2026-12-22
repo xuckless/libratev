@@ -44,7 +44,7 @@ probe, and 151 mutants of the code and the contracts must each fail their proof.
 | `held_slot`, `lent_room` (they `realloc`), `take_returns`' frame | **trusted**, with the reason, and in the Eva run |
 | `open`, the `push` wrappers, `drain`, the locks, the socket helpers, `posix.c`, `version.c` | **Eva** only: no contract, every alarm explained |
 | The lock-free code: the return stack, notify, the io_uring ring indices and wake, IOCP's router | **GenMC**: every RC11 execution of small harnesses over the real code (a model for IOCP's router), with 20 mutants caught |
-| `uring.c`, the io_uring backend | **explored, not proved**: every sequence of a few calls and of a simulated kernel's choices, up to stated bounds, on the real code; 65 bugs put in, all found (`make sim`) |
+| `uring.c`, the io_uring backend | **explored, not proved**: every sequence of a few calls and of a simulated kernel's choices, up to stated bounds, on the real code; 72 bugs put in, all found (`make sim`) |
 | `deque.c`: the work-stealing deque, an optional module ([docs/DEQUE.md](docs/DEQUE.md)) | **proved**: its 5 functions' sequential contracts and every access (WP), and its memory orders under **GenMC** (owner and thieves on the real code, 11 mutants caught) |
 | The backends' own code (`uring.c`, `epoll.c`, `kqueue.c`, `iocp.c`) | **not proved**: tests, the fuzzer under ASan and UBSan, and TSan |
 

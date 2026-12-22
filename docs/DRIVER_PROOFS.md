@@ -54,7 +54,7 @@ or harness is dropped meanwhile.
 |---|---|---|
 | The simulator (784c121) | `uring.c`: `backend_queue`, `backend_wait`; new there: `flags_to` | Only GenMC covers `uring.c`; not run since on that commit. |
 | 2.8 | `common.c`: `push` (POLL's events); new there: `ratev_driver_wait_min`, `ratev_driver_wait`, `ratev_driver_reap`, `ratev_driver_poll`, `write_info`, `ratev_driver_info` | `make prove` (3,466 of 3,466 goals), `make prove-vacuity` (0 of 63 probes proved) and `make eva` passed. `make mutants` was stopped after 50 of its 169 rows, all as expected; none of 2.8's 18 rows has run. |
-| 2.8 | `uring.c`: `backend_wait`, `backend_reap` | `make genmc` passed, before this was rebased on the simulator's changes. |
+| 2.8 | `uring.c`: `backend_wait`, `backend_reap` | `make genmc` passed, before this was rebased on the simulator's changes and a redundant check left the clock's path of `backend_wait`. |
 
 ## Status
 
@@ -886,6 +886,9 @@ other op; no op waits on after its CANCEL ran, or after a CLOSE of its fd; every
 what is ready past its bounds; an fd that came with a message is closed, and none of the caller's; no SIGPIPE; drain
 ends whenever the ops left can be cancelled, and leaves nothing; close frees every buffer but those the kernel has and the lent ones.
 
+`ratev_driver_poll` is watched inside: `sim.c` stands between `common.c` and the two hooks, so what a wait owes is checked as it returns, what
+a reap must give as it starts, and the call's own result against both: one wait and one reap, and an error only with nothing reaped.
+
 ### Bounds
 
 Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, refusals and signals of the kernel's;
@@ -898,11 +901,14 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
 | `zc_close` | SEND_ZC, CLOSE, close | 3 | 0 | 1 | 1 | 4 | 4,681,430 | 133,661,757 | 26 |
 | `zc_close_refused` | SEND_ZC, CLOSE | 2 | 0 | 3 | 1 | 4 | 196,393 | 3,494,673 | 22 |
 | `zc_drain` | SEND_ZC, RECV, drain | 2 | 0 | 1 | 0 | 4 | 2,227 | 2,847,885 | 16 |
-| `wake` | NOP, notify, polls; the indices wrap past 2^32 | 2 | 3 | 1 | 0 | 4 | 7,919 | 495,614 | 20 |
-| `wake_eventfd` | the same with `RATEV_URING_OFF=msg_ring`, close | 2 | 3 | 1 | 0 | 4 | 5,693 | 537,619 | 21 |
-| `timed`, `timed_old` | NOP, RECV, `wait_min`'s bounds; the second with no `min_wait_usec` | 2 | 1 | 1 | 0 | 4 | 7,524 each | 355,769 | 12 |
+| `wake` | NOP, notify, polls, `ratev_driver_poll`; the indices wrap past 2^32 | 2 | 3 | 1 | 0 | 4 | 7,919 | 991,942 | 20 |
+| `wake_eventfd` | the same with `RATEV_URING_OFF=msg_ring`, close | 2 | 3 | 1 | 0 | 4 | 5,693 | 1,042,366 | 21 |
+| `wake_gauged` | `wake` and POLL, with the clock of blocked time running (`ratev_driver_info`) | 2 | 3 | 1 | 0 | 4 | 22,953 | 3,174,020 | 20 |
+| `timed`, `timed_old` | NOP, RECV, `wait_min`'s bounds, `ratev_driver_poll`; the second with no `min_wait_usec` | 2 | 1 | 1 | 0 | 4 | 7,524 each | 436,348 at most | 12 |
+| `timed_gauged` | `timed` with the clock running | 2 | 1 | 1 | 0 | 4 | 7,208 | 471,254 | 12 |
+| `polls` | POLL, READABLE, RECV, CLOSE, CANCEL, `ratev_driver_poll` with room for one and for all, close; errors unasked | 2 | 1 | 1 | 1 | 2 | 1,275,350 | 87,691,899 | 26 |
 | `overflow` | NOP, SEND_ZC, reaps of one; the indices wrap | 3 | 1 | 1 | 0 | 2 | 2,803,126 | 72,119,566 | 29 |
-| `streams` | READ, WRITE, RECV, SEND, CONNECT, READABLE, SHUTDOWN, CANCEL, close; short counts | 2 | 0 | 1 | 0 | 4 | 10,622 | 124,480 | 11 |
+| `streams` | READ, WRITE, RECV, SEND, CONNECT, READABLE, SHUTDOWN, CANCEL, close; short counts | 2 | 0 | 1 | 0 | 4 | 11,245 | 131,882 | 11 |
 | `cuts` | RECV, a Unix CONNECT, READABLE, CLOSE, CANCEL, two files | 3 | 0 | 0 | 1 | 4 | 3,181,334 | 71,930,757 | 24 |
 | `datagrams` | SENDTO, RECVFROM, RECV_DGRAM, SENDMSG, RECVMSG, CANCEL; short counts | 2 | 0 | 1 | 0 | 4 | 23,117 | 231,431 | 13 |
 | `unix` | CONNECT, SENDTO, SENDMSG to Unix addresses, RECVFROM, CANCEL, drain | 2 | 0 | 0 | 0 | 4 | 1,173 | 646,556 | 12 |
@@ -912,7 +918,7 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
 | `twins` | RECV, TIMEOUT, ops sharing a user, CANCELs of the driver's users | 3 | 1 | 0 | 0 | 4 | 280,028 | 5,488,930 | 22 |
 | `drains` | RECV, SEND, TIMEOUT, CONNECT, READABLE, drain | 2 | 0 | 1 | 0 | 4 | 2,360 | 4,083,025 | 11 |
 
-13.4 million states and 351 million steps in all. A CLOSE may also name an fd with no file. The kernel's CQ is twice its SQ; it is smaller here (4 and 2), so that it overflows sooner.
+14.7 million states and 444 million steps in all. A CLOSE may also name an fd with no file. The kernel's CQ is twice its SQ; it is smaller here (4 and 2), so that it overflows sooner.
 
 ### What it found
 
@@ -926,10 +932,10 @@ Four SQEs in each. *Pushes* counts CANCELs and CLOSEs too; *faults* are errors, 
 
 ### Mutants
 
-Each of the 65 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
+Each of the 72 rows of `proof/sim/mutants.tsv` is a bug put into the driver, which its scenario must find. The first 15
 undo the fixes made to `uring.c` in 28cf55a, 421b9ce, f186468, 012f10f and 65f1623, all found by hand or by the fuzzer before the simulator existed: a SEND_ZC sent again
 to a reused number ("SEND #0, pushed on file 0, reaches file 1", 5 steps), escaping its CANCEL (4 steps) or a drain ("drain waits for good", 2 steps),
-a lone notify lost over a poll and a reap (3 steps). Three undo the fixes above, and 47 are seeded.
+a lone notify lost over a poll and a reap (3 steps). Three undo the fixes above, and 54 are seeded.
 
 ### Adding an op
 

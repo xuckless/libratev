@@ -82,4 +82,3 @@ poll_error_lost	wake	return got || waited >= 0 ? got : waited;	return got;
 poll_blocks	timed	int waited = backend_wait(d, min_complete, min_usec, max_ns);	int waited = backend_wait(d, min_complete, min_usec, -1);
 gauge_keeps_wake	wake_gauged	uint32_t want = d->rewake ? 0 : min_complete;	uint32_t want = min_complete;
 gauge_blocks_ready	wake_gauged	__atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head < want;	1; want += __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head >= want;
-gauge_unsubmitted	timed_gauged	free_sqes(d) < d->sq_entries || 	

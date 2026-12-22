@@ -471,7 +471,7 @@ int backend_wait(struct shared *shared, uint32_t min_complete, uint32_t min_usec
         int sent = submit(d, 0, 0, -1);
         if (sent < 0) return sent;
         first += sent;
-        block = free_sqes(d) < d->sq_entries || __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head < want;
+        block = __atomic_load_n(d->cq_tail, __ATOMIC_ACQUIRE) - *d->cq_head < want;
     }
     uint64_t since = timed && block ? ratev_clock_ns() : 0;
     int rest = block ? submit(d, want, min_usec, max_ns) : 0;
