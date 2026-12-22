@@ -227,6 +227,7 @@ struct io {
     uint64_t user;
     uint32_t opcode;
     HANDLE handle;      // what CancelIoEx cancels: the op's fd, or the AFD device
+    HANDLE polled;      // the socket's duplicate that AFD polls, or NULL (afd_poll)
     uint8_t *bytes;     // where the op's held bytes begin, or NULL
     uint8_t *block;     // the whole block they are in (a lent buffer's, for push_buf_at), or NULL:
                         // the record's own once its driver closed
@@ -392,6 +393,16 @@ static struct io *io_of(struct link *l) {
     return (struct io *)((char *)l - offsetof(struct io, link));
 }
 
+static void close_polled(struct io *io) {
+    if (io->polled) CloseHandle(io->polled);
+    io->polled = NULL;
+}
+
+static void free_io(struct io *io) {
+    close_polled(io);
+    free(io);
+}
+
 // Frees a record whose driver has closed, with the CANCELs waiting on it and its buffer:
 // the held table that kept the buffer is gone.
 static void free_orphan(struct io *io) {
@@ -401,7 +412,7 @@ static void free_orphan(struct io *io) {
         io->cancels = next;
     }
     free(io->block);
-    free(io);
+    free_io(io);
 }
 
 // The router: hands each completion of the shared port to its driver's port, or frees
@@ -662,16 +673,19 @@ static int32_t wsa_started(uint32_t opcode, int ok) {
 
 // Polls socket `s` through AFD for `events` (and its local close), as READABLE, POLL and a Unix
 // CONNECT wait: STARTED, or the op's result, or -ENOTSOCK if `s` has no AFD base handle.
+// Each poll has a duplicate of the socket to itself. Of several polls pending on one handle, AFD
+// completes the first with the others' events, and the others never (driver_test, polls_together).
 static int32_t afd_poll(struct io *io, SOCKET s, ULONG events) {
     SOCKET base;
     DWORD n;
     if (WSAIoctl(s, SIO_BASE_HANDLE, NULL, 0, &base, sizeof base, &n, NULL, NULL) != 0) return -RATEV_ENOTSOCK;
     HANDLE device = afd_device();
     if (!device) return -RATEV_ENOSYS;
+    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)base, GetCurrentProcess(), &io->polled, 0, FALSE, DUPLICATE_SAME_ACCESS)) return error_of((int)GetLastError());
     io->afd = 1;
     io->handle = device;
     io->poll = (struct afd_poll){.timeout.QuadPart = INT64_MAX, .handles = 1};
-    io->poll.handle[0].handle = (HANDLE)base;
+    io->poll.handle[0].handle = io->polled;
     io->poll.handle[0].events = events | AFD_POLL_LOCAL_CLOSE;
     return started(io->opcode, NtDeviceIoControlFile(device, NULL, NULL, &io->ov, (IO_STATUS_BLOCK *)&io->ov.Internal,
                                                      IOCTL_AFD_POLL, &io->poll, sizeof io->poll, &io->poll, sizeof io->poll));
@@ -821,7 +835,7 @@ static void finish(struct ratev_driver *d, struct io *io, int32_t result) {
         free(io->cancels);
         io->cancels = next;
     }
-    free(io);
+    free_io(io);
 }
 
 // CANCEL: the target is the op with data under `target` if one is in flight, else the
@@ -897,7 +911,11 @@ static void start(struct ratev_driver *d, const struct queued *q) {
         // the OS aborts what is left, each op with an error of its own (a socket's recv:
         // STATUS_CONNECTION_ABORTED): it is cut off, -ECANCELED (CONTRACT.md §10). The number is
         // checked again, as push checked it: a driver opened since may have it.
-        for (struct link *l = d->ios.next; l != &d->ios; l = l->next) if (io_of(l)->fd == op->fd) CancelIoEx(io_of(l)->handle, &io_of(l)->ov);
+        for (struct link *l = d->ios.next; l != &d->ios; l = l->next) {
+            if (io_of(l)->fd != op->fd) continue;
+            CancelIoEx(io_of(l)->handle, &io_of(l)->ov);
+            close_polled(io_of(l)); // or the socket would stay open until its poll is reaped
+        }
         int32_t r = ratev_close(op->fd);
         for (struct link *l = d->ios.next; l != &d->ios && r == 0; l = l->next) io_of(l)->cut |= io_of(l)->fd == op->fd;
         complete(d, op->user, r, held);
@@ -946,7 +964,7 @@ static void start(struct ratev_driver *d, const struct queued *q) {
         link_tail(&d->ios, &io->link);
         return;
     }
-    free(io);
+    free_io(io);
     complete(d, op->user, r, held);
 }
 
