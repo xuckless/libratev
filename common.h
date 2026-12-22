@@ -168,7 +168,13 @@ uint64_t pause_until(uint32_t *pause, uint32_t others);
 // How often the library closed fd, by ratev_close or any driver's CLOSE: under `table_lock`,
 // counted before the close, so an unchanged count there means the number names the same file still
 // (unless the caller closed it another way). posix.c.
-uint32_t *closes_of(int fd);
+// By fd modulo the table: past Linux's default nr_open two numbers share a count, which only
+// refuses a resend too many. Inline: a push reads it.
+#define CLOSE_COUNTS (1u << 20)
+extern uint32_t fd_closes[CLOSE_COUNTS];
+static inline uint32_t *closes_of(int fd) {
+    return &fd_closes[(uint32_t)fd % CLOSE_COUNTS];
+}
 
 // Op buffers come in size classes: class k holds 2^(MIN_SHIFT + k) bytes, up to
 // RATEV_MAX_DATA. take keeps up to SPARE_BYTES of them per driver, and up to SPARES of each

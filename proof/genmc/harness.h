@@ -88,7 +88,7 @@ int to_control(const struct ratev_dgram *g, size_t p, uint8_t *c, uint32_t *l) U
 void from_control(const uint8_t *c, uint32_t l, struct ratev_dgram *g) UNREACHED
 int open_flags(uint64_t flags) UNREACHED
 void close_rights(const struct mhead *m) UNREACHED
-uint32_t *closes_of(int fd) UNREACHED
+uint32_t fd_closes[1];
 
 // No harness forks, and GenMC has no pthread_atfork.
 #define pthread_atfork(prepare, parent, child) ((void)(child), 0)
