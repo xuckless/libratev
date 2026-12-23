@@ -1,0 +1,8 @@
+# Code WP rightly proves dead: only another thread gets there, and WP has one (GenMC runs it: proof/genmc).
+# function, smoke goal (its statement's number in Frama-C 33.0's normalised source), why.
+# proof/vacuity.sh wants exactly these: any other is a contradiction, and one that lives again is a stale row.
+ratev_deque_pop	typed_ratev_deque_pop_wp_smoke_dead_code_s54	the CAS on top lost: a thief took the last id
+ratev_deque_pop	typed_ratev_deque_pop_wp_smoke_dead_code_s60	the return after it
+ratev_deque_steal	typed_ratev_deque_steal_wp_smoke_dead_code_s83	the CAS on top lost: another thief, or the owner's pop, took the id
+ratev_deque_steal	typed_ratev_deque_steal_wp_smoke_dead_code_s88	the return after it
+ratev_deque_len	typed_ratev_deque_len_wp_smoke_dead_code_s100	bottom read below top: a pop between the two loads

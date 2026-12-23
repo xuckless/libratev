@@ -572,6 +572,9 @@ A proof can pass for the wrong reason. Each claim above passed three checks:
    ghosts that count the calls could not change, while the ensures said they did. All after such a call proved. Eight mutants
    that survived showed it, at the first run of 2.8's rows. Both contracts have their `assigns` now, the goals prove without the contradiction, and the eight
    are killed. The code was right all along.
+   Five goals are proved dead and should be, all in the deque: where `pop` and `steal` lose the CAS on `top` (two each), and where `len`
+   reads `bottom` below `top`. Only another thread gets there, and WP has one. They are listed by name in `proof/doomed.tsv`, and the check
+   fails on any other, or if one of them stops being dead. So WP says nothing of those branches; GenMC does (`deque_last.c`).
 2. **Mutants.** Each row below is one change to `common.c`, proved with the same flags. Every one must fail some
    goal; a mutant that still proves is a hole in the contract.
 3. **Behaviour.** No refactor below changes what the driver does: `make test`, the fuzzer (150 s each on
@@ -1119,6 +1122,7 @@ contracts alone (`PROVE_DEQUE_SEQ_FCT`, 53 goals, all proved).
 `make prove-vacuity` puts `assert \false` first in each of the six: none is proved. For the five deque functions the
 probe is weak, as their requires allow a NULL `q`; `round_trip`'s requires `deque_ok` outright, so its probe is the
 one that shows `deque_ok` is satisfiable, and that `land_mask` (below) contradicts nothing WP knows.
+The smoke tests find five statements dead, all behind a race one thread can't lose (`proof/doomed.tsv`).
 
 What WP doesn't show: that the ids in `[top, bottom)` sit in distinct slots, which needs `mask + 1` a power of two and
 `x & mask == x % (mask + 1)`, a law over all 64-bit `x` no prover here has. So the contracts state each operation's
@@ -1151,11 +1155,11 @@ all. Every result code must be one the API lists.
 
 | Harness | Threads and bounds | What it is for | Executions (RC11) |
 |---|---|---|---|
-| `deque_last.c` | owner: push 1, pop. One thief: one steal. Capacity 2 | the classic race for the last id: the owner's pop against a steal | 8 |
+| `deque_last.c` | owner: push 1, pop. One thief: one steal, then len. Capacity 2 | the classic race for the last id: the owner's pop against a steal; and `len` amid a pop, which may read `bottom` below `top` | 25 |
 | `deque_steal.c` | owner: push 1, push 2, pop, push 3, pop. Two thieves, two steals each. Capacity 4 | steals racing each other on `top`, and the owner's pops racing them for the last id | 64,163, 12 s |
 | `deque_wrap.c` | owner: push 1 .. 3, pop, push 4. One thief, two steals. Capacity 2 | wrap-around: `bottom` passes the array twice, a push may find it full (the id is then never taken), and a slot is reused right after a steal frees it, while that steal may still be reading it | 87 |
 
-All three pass. `make genmc` runs them after the driver's, and then their mutants, all 11 caught:
+All three pass. `make genmc` runs them after the driver's, and then their mutants, all 12 caught:
 
 | Harness | Mutant | GenMC reports |
 |---|---|---|
@@ -1170,6 +1174,7 @@ All three pass. `make genmc` runs them after the driver's, and then their mutant
 | deque_last | steal's `bottom` load acquire → relaxed | assert |
 | deque_wrap | steal reads its slot after the CAS | race (the owner reuses the slot) |
 | deque_wrap | push fills one past capacity | assert (an id overwritten, lost) |
+| deque_last | `len` takes `bottom` below `top` for a full deque | assert |
 
 The second row is why pop's decrement is release. The paper's push ends with a release fence and a relaxed store of
 `bottom`, and that fence also covers pop's later relaxed stores of `bottom`; this push stores `bottom` with release

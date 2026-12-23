@@ -6,7 +6,8 @@
 # hold vacuously.
 # Then WP's own smoke tests, over the sources as they are: \false after each call, in each branch and
 # loop. One proved means a contract there contradicts itself or what it is called with, and that all
-# after it proves whatever it says: the entry's probe can't see that.
+# after it proves whatever it says: the entry's probe can't see that. Those of proof/doomed.tsv alone
+# are proved, and must be: code only another thread reaches.
 # Usage, from the repository root: proof/vacuity.sh OUT FILE FRAMA_C_COMMAND... -- FUNCTION...
 set -e
 out=$1; file=$2; shift 2
@@ -28,4 +29,7 @@ probes=$(grep -c '^\[wp\] \[[A-Za-z]*\] [a-z]*_.*_assert' "$dir/vacuity.log" || 
 grep -Eq 'Proved goals: +0 / ' "$dir/vacuity.log" || { echo "vacuity: a probe proved \\false"; exit 1; }
 $cmd "$file" -wp-fct "$fns" -wp-no-rte -wp-timeout 1 -wp-smoke-tests -wp-smoke-timeout 10 > "$dir/smoke.log" 2>&1
 grep -E 'Doomed|Smoke Tests' "$dir/smoke.log" || { echo "vacuity: no smoke tests"; exit 1; }
-! grep -q Doomed "$dir/smoke.log" || { echo "vacuity: a contract contradicts itself"; exit 1; }
+sed -n 's/.*(Doomed) \([a-z0-9_]*\).*/\1/p' "$dir/smoke.log" | sort > "$dir/doomed"
+awk -F '\t' -v fns="$fns" 'index("," fns ",", "," $1 ",") { print $2 }' proof/doomed.tsv | sort > "$dir/expected"
+[ "$(grep -c Doomed "$dir/smoke.log")" -eq "$(wc -l < "$dir/doomed")" ] || { echo "vacuity: a doomed goal not read"; exit 1; }
+diff "$dir/expected" "$dir/doomed" || { echo "vacuity: a contract contradicts itself (>), or a row of proof/doomed.tsv is stale (<)"; exit 1; }

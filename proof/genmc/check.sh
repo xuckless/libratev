@@ -104,5 +104,6 @@ mutant deque_wrap deque.c '/^int ratev_deque_steal/,/^}/s/__atomic_thread_fence(
 mutant deque_last deque.c '/^int ratev_deque_steal/,/^}/s/__atomic_load_n(&q->bottom, __ATOMIC_ACQUIRE)/__atomic_load_n(\&q->bottom, __ATOMIC_RELAXED)/' "steal's bottom load relaxed"
 mutant deque_wrap deque.c '/^int ratev_deque_steal/,/^}/{/uint64_t x = __atomic_load_n/d;s/    \*id = x;/    *id = __atomic_load_n(\&q->slots[(uint64_t)t \& q->mask], __ATOMIC_RELAXED);/;}' "steal reads its slot after the CAS"
 mutant deque_wrap deque.c 's/if ((uint64_t)(b - t) > q->mask) return/if ((uint64_t)(b - t) > (uint64_t)q->mask + 1) return/' "push fills one past capacity"
+mutant deque_last deque.c 's/return n < 0 ? 0 : /return /' "len takes bottom below top for full"
 
 exit $failed
