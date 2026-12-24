@@ -1,6 +1,6 @@
 # libratev
 
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0"></a>
+<a href="#licence"><img src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-blue" alt="MIT OR Apache-2.0"></a>
 
 **A universal C I/O driver, formally proven. One completion ABI over io_uring, epoll, kqueue and IOCP, for any
 runtime with any async discipline.** Push an op, wait, reap its completion, take its bytes. What sits on top is
@@ -107,4 +107,14 @@ FreeBSD and Windows. The ABI is stable within a major version.
 
 **The driver is frozen at 3.2**: it changes for a bug, for a fix of the kernel bugs it works around ([ISSUES.md](docs/ISSUES.md)), or for a new io_uring, epoll or kqueue feature worth having.
 
-Copyright 2026 xuckless. Apache 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).
+## Licence
+
+Copyright 2026 xuckless. MIT OR Apache-2.0, at your choice: [LICENSE-MIT](LICENSE-MIT), or
+[LICENSE-APACHE](LICENSE-APACHE) with [NOTICE](NOTICE).
+
+Except five files the proofs use, which hold code from elsewhere and stay under its licence, the GNU LGPL 2.1
+([proof/LICENSE-LGPL-2.1](proof/LICENSE-LGPL-2.1)). None is compiled into the library or installed with it:
+
+- `proof/include/sys/socket.h`, `proof/include/netinet/in.h`, `proof/include/sched.h` and `proof/cmsg_align.c`:
+  from the GNU C Library, LGPL-2.1-or-later
+- `proof/machdep.yaml`: from Frama-C, LGPL-2.1-only

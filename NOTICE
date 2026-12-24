@@ -1,4 +1,6 @@
 libratev
 Copyright 2026 xuckless
 
-Licensed under the Apache License, Version 2.0. See LICENSE.
+Licensed under the MIT licence or the Apache License, Version 2.0, at your
+choice. See LICENSE-MIT and LICENSE-APACHE. Five files under proof/ are under
+the GNU LGPL 2.1 instead: README.md, "Licence", names them.
