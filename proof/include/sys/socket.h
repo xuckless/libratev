@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copyright (C) 1991-2026 Free Software Foundation, Inc.
+// Copied from the GNU C Library 2.43: struct msghdr and struct cmsghdr, CMSG_DATA, CMSG_FIRSTHDR, CMSG_NXTHDR,
+// __CMSG_PADDING and the code of __cmsg_nxthdr, from sysdeps/unix/sysv/linux/bits/socket.h.
+// Changed for libratev in December 2026: laid out anew, attributes left out, ACSL contracts added.
+// This file is under the GNU LGPL, version 2.1 or later, not libratev's own licence: proof/LICENSE-LGPL-2.1.
+
 // Frama-C/WP and Eva only: Frama-C's sys/socket.h with glibc's control messages instead of its
 // own. Frama-C's struct cmsghdr has a 4-byte length (12 bytes, data at +12), glibc's a size_t
 // (16 bytes, data at +16): a bound proved over the first would not hold for the second. So the

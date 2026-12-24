@@ -1,3 +1,9 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Copyright (C) CEA (Commissariat à l'énergie atomique et aux énergies alternatives)
+# Copied from Frama-C 33.0: share/machdeps/machdep_gcc_x86_64.yaml, which has no notice of its own. The
+# licence and the holder are those of Frama-C's LICENSE and of the script that writes these files.
+# Changed for libratev in December 2026: char is unsigned (char_is_unsigned, __CHAR_UNSIGNED__), and the name.
+# This file is not under libratev's own licence: proof/LICENSE-LGPL-2.1.
 alignof_aligned: 16
 alignof_double: 8
 alignof_float: 4
