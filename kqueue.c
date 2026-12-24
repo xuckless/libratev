@@ -67,6 +67,15 @@ static const enum waits WAITS[RATEV_OPCODES] = {
 #define MAX_ENTRIES 32768
 // kevent changes batched per call, and events taken per call.
 #define CHANGES 64
+// macOS takes 13 us to say that nothing is ready at a timeout of zero, and 0.3 us at KEVENT_FLAG_IMMEDIATE, which only
+// kevent64 takes. A kqueue is for one of the two calls alone, so there every call is kevent64.
+#ifdef __APPLE__
+typedef struct kevent64_s event;
+#define SET(ev, ident, filter, flags, fflags, data, udata) EV_SET64(ev, ident, filter, flags, fflags, data, udata, 0, 0)
+#else
+typedef struct kevent event;
+#define SET(ev, ident, filter, flags, fflags, data, udata) EV_SET(ev, ident, filter, flags, fflags, data, (void *)(udata))
+#endif
 // Ops wait only on fds below this, as the driver's own fds are (common.c); one above
 // completes with -EBADF.
 #define WATCH_FDS (1u << 20)
@@ -129,15 +138,24 @@ struct ratev_driver {
     // There is always room for one per live op, so finishing never fails.
     struct ratev_done *done;
     size_t done_head, done_len, done_cap;
-    struct kevent changes[CHANGES];
+    event changes[CHANGES];
     int nchanges;
-    struct kevent events[CHANGES];
-    struct kevent receipts[CHANGES];
+    event events[CHANGES];
+    event receipts[CHANGES];
     // A notify arrived and hasn't yet ended a wait.
     int woken;
 };
 
 static const struct timespec ZERO;
+
+// kevent, on either system; &ZERO never waits. macOS before 10.11 ignores the flag, so the timeout goes with it.
+static int ask(int fd, const event *changes, int nchanges, event *events, int nevents, const struct timespec *timeout) {
+#ifdef __APPLE__
+    return kevent64(fd, changes, nchanges, events, nevents, timeout == &ZERO ? KEVENT_FLAG_IMMEDIATE : 0, timeout);
+#else
+    return kevent(fd, changes, nchanges, events, nevents, timeout);
+#endif
+}
 
 static int32_t cancel(struct ratev_driver *d, uint64_t user);
 static void cut_timing(struct ratev_driver *d, uint32_t i);
@@ -171,13 +189,13 @@ static void drop(struct ratev_driver *d, struct watch *w, uint32_t i) {
     if (w->tail == i) w->tail = prev;
 }
 
-static void dispatch(struct ratev_driver *d, const struct kevent *ev);
+static void dispatch(struct ratev_driver *d, const event *ev);
 
 // Hands the kernel the pending changes without waiting. Each asks for a receipt, so the
 // call takes none of the kqueue's events; a change that failed fails its ops.
 static void flush(struct ratev_driver *d) {
     for (int k = 0; k < d->nchanges; k++) d->changes[k].flags |= EV_RECEIPT;
-    int n = kevent(kq(d), d->changes, d->nchanges, d->receipts, d->nchanges, &ZERO);
+    int n = ask(kq(d), d->changes, d->nchanges, d->receipts, d->nchanges, &ZERO);
     for (int k = 0; n < 0 && k < d->nchanges; k++) {
         d->receipts[k] = d->changes[k];
         d->receipts[k].flags |= EV_ERROR;
@@ -192,7 +210,7 @@ static void flush(struct ratev_driver *d) {
 static void change(struct ratev_driver *d, uintptr_t ident, short filter, unsigned short flags, unsigned fflags,
                    intptr_t data, uintptr_t udata) {
     if (d->nchanges == CHANGES) flush(d);
-    EV_SET(&d->changes[d->nchanges], ident, filter, flags, fflags, data, (void *)udata);
+    SET(&d->changes[d->nchanges], ident, filter, flags, fflags, data, udata);
     d->nchanges++;
 }
 
@@ -324,7 +342,7 @@ static ssize_t read_stream(int fd, uint8_t *bytes, size_t len) {
 
 // Tries op i: at its start or after a pause (ev NULL), or again once its filter fired.
 // Gives its result, or WAIT, LATER or TIMED. One arm per opcode.
-static int32_t attempt(struct ratev_driver *d, uint32_t i, const struct kevent *ev) {
+static int32_t attempt(struct ratev_driver *d, uint32_t i, const event *ev) {
     struct op *o = &d->ops[i];
     switch (o->opcode) {
     case RATEV_NOP:
@@ -514,7 +532,7 @@ static int32_t cancel(struct ratev_driver *d, uint64_t user) {
 
 // One event from kevent: a wake, a timer that ends a TIMEOUT or a pause, or a filter whose ops are tried again. An
 // EV_ERROR event, a change that failed, fails the ops behind it; a receipt does nothing.
-static void dispatch(struct ratev_driver *d, const struct kevent *ev) {
+static void dispatch(struct ratev_driver *d, const event *ev) {
     int failed = (ev->flags & EV_ERROR) != 0;
     if (failed && ev->data == 0) return;
     switch (ev->filter) {
@@ -589,9 +607,9 @@ struct shared *backend_open(uint32_t entries, int *err) {
     d->entries = entries;
     d->free = NONE;
     d->shared.fds[0] = d->shared.fds[1] = kqueue();
-    struct kevent wake;
-    EV_SET(&wake, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kq(d) < 0 || fcntl(kq(d), F_SETFD, FD_CLOEXEC) < 0 || kevent(kq(d), &wake, 1, NULL, 0, NULL) < 0) {
+    event wake;
+    SET(&wake, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0);
+    if (kq(d) < 0 || fcntl(kq(d), F_SETFD, FD_CLOEXEC) < 0 || ask(kq(d), &wake, 1, NULL, 0, NULL) < 0) {
         *err = error_of(errno);
         backend_close(&d->shared);
         return NULL;
@@ -601,9 +619,9 @@ struct shared *backend_open(uint32_t entries, int *err) {
 }
 
 int backend_notify(struct shared *s) {
-    struct kevent wake;
-    EV_SET(&wake, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-    return kevent(s->fds[0], &wake, 1, NULL, 0, NULL) < 0 ? error_of(errno) : 0;
+    event wake;
+    SET(&wake, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0);
+    return ask(s->fds[0], &wake, 1, NULL, 0, NULL) < 0 ? error_of(errno) : 0;
 }
 
 int backend_room(struct shared *s, const struct ratev_op *op) {
@@ -674,7 +692,7 @@ int backend_wait(struct shared *s, uint32_t min_complete, uint32_t min_usec, int
         block = block && min_complete > ready && now < until;
         uint64_t left = now < until ? until - now : 0;
         struct timespec span = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
-        int n = kevent(kq(d), d->changes, d->nchanges, d->events, CHANGES, !block ? &ZERO : until == UINT64_MAX ? NULL : &span);
+        int n = ask(kq(d), d->changes, d->nchanges, d->events, CHANGES, !block ? &ZERO : until == UINT64_MAX ? NULL : &span);
         int err = errno;
         if (block && d->shared.timed) d->shared.idle_ns += ratev_clock_ns() - now;
         if (n < 0) {
