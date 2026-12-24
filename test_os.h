@@ -204,9 +204,11 @@ static inline void t_close(int fd) {
     ratev_close(fd);
 }
 
+// A set size: one that macOS may grow has room again a while after it was full.
 static inline void t_fill(int fd) {
     static char junk[65536];
-    int flags = fcntl(fd, F_GETFL);
+    int flags = fcntl(fd, F_GETFL), size = sizeof junk;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     for (int sent = 1; sent; usleep(50000))
         for (sent = 0; send(fd, junk, sizeof junk, 0) > 0;) sent = 1;
