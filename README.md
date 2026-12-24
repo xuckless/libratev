@@ -27,7 +27,7 @@ What that costs, and how to take each cost back, is in [docs/NERFS.md](docs/NERF
 
 ## What is proved
 
-**Of the driver as it stands: ABI 3.2, frozen.** Every proof and check below ran on it and passed, on 2026-12-22.
+**Of the driver at ABI 3.2, frozen.** Every proof and check below ran on it and passed, on 2026-12-22. Since then only `kqueue.c` changed, which no proof covers.
 
 Frama-C/WP with Alt-Ergo 2.6 only (Z3 proved false goals here: [docs/ISSUES.md](docs/ISSUES.md)), no `admit`, no
 cache: `make prove` proves every goal again on each run. Each proved function's preconditions must pass a vacuity
@@ -105,6 +105,6 @@ The proofs and checks, all in the Makefile: `make prove`, `make prove-vacuity`, 
 ABI 3.2, numbered on from the driver it was inside ratio ([what each version changed](docs/CONTRACT.md#2-version)). CI builds and tests it on Linux (io_uring and epoll), macOS,
 FreeBSD and Windows. The ABI is stable within a major version.
 
-**The driver is frozen at 3.2**: it changes for a bug, for a fix of the kernel bugs it works around ([ISSUES.md](docs/ISSUES.md)), or for a new io_uring or epoll feature worth having.
+**The driver is frozen at 3.2**: it changes for a bug, for a fix of the kernel bugs it works around ([ISSUES.md](docs/ISSUES.md)), or for a new io_uring, epoll or kqueue feature worth having.
 
 Copyright 2026 xuckless. Apache 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).

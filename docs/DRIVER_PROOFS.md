@@ -44,7 +44,7 @@ goal of that repro.
 
 ## Proof debt
 
-**None: the driver as it stands (ABI 3.2, frozen) is the one proved.** `make prove`, `make prove-vacuity`, `make mutants`,
+**None: what is proved of ABI 3.2 is unchanged since.** Only `kqueue.c`, which has no proof, changed after it. `make prove`, `make prove-vacuity`, `make mutants`,
 `make eva`, `make genmc`, `make sim` and `make scope` all passed on it on 2026-12-22. A later change to a function that has a
 contract, or that a GenMC harness runs, adds a line here, and the next milestone clears the list.
 
@@ -119,7 +119,7 @@ not checked by either; tests, the fuzzer under ASan and UBSan, and GenMC where n
 |---|---|---|---|
 | `uring.c` | `sys_setup`, `sys_enter`, `probe_write_flags`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `free_sqes`, `next_sqe`, `submit`, `resend`, `backend_wait`, `backend_reap`, `ratev_test_uring_features` | explored to a bound, not proved ([The simulated kernel](#the-simulated-kernel)); the ring's atomics GenMC's (`ring.c`, `wake.c`) | It talks to the kernel through rings the kernel writes into shared memory (`mmap` of `io_uring_setup`'s fd), which neither WP nor Eva can model without a model of io_uring first; `proof/sim` has one, for running, not proving. Its hooks' contracts in `common.c` are trusted. |
 | `epoll.c` | `ep`, `finish`, `drop`, `time_op`, `untime`, `arm`, `watch`, `nonblocking`, `result`, `msghdr_of`, `received`, `attempt`, `attempt_run`, `cancel`, `ready`, `ep_open`, `ep_close`, `ep_notify`, `ep_room`, `ep_queue`, `ep_wait`, `ep_reap`, `backend`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap`, `ratev_test_unchoose` | none | Frama-C's libc has no `epoll`, `eventfd` or `timerfd`; not attempted. |
-| `kqueue.c` | `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `receive`, `read_stream`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
+| `kqueue.c` | `ask`, `driver`, `kq`, `finish`, `drop`, `flush`, `arm`, `watch`, `nonblocking`, `result`, `receive`, `read_stream`, `attempt`, `cancel`, `dispatch`, `backend_open`, `backend_close`, `backend_notify`, `backend_room`, `backend_queue`, `backend_wait`, `backend_reap` | none | macOS and the BSDs; Frama-C's libc has no `kqueue`. |
 | `iocp.c` | every function | none; the router's protocol GenMC's model (`routing.c`) | Windows. |
 
 ## Stage 0: what is proved
